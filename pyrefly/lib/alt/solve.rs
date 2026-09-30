@@ -20,7 +20,6 @@ use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::gradual_size;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::sentinel::Sentinel;
 use pyrefly_types::shaped_array::IntTuple;
@@ -8429,8 +8428,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name =
-                        IdentityIgnored(Some((self.module().name(), (*ta.name).clone())));
+                    f.set_display_name((self.module().name(), (*ta.name).clone()));
                 }
                 Some(aliased_type)
             }
