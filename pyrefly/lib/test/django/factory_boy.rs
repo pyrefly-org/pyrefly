@@ -215,3 +215,141 @@ admin = AdminUserFactory()
 assert_type(admin, User)
 "#,
 );
+
+factory_boy_testcase!(
+    bug = "factory-boy declaration decorators type the first parameter as the factory",
+    test_post_generation_receives_model,
+    r#"
+from typing import assert_type
+
+import factory
+from django.db import models
+from factory.django import DjangoModelFactory
+
+class Tag(models.Model):
+    name = models.CharField(max_length=10)
+
+class Item(models.Model):
+    name = models.CharField(max_length=10)
+    tags = models.ManyToManyField(Tag)
+
+class ItemFactory(DjangoModelFactory):
+    class Meta:
+        model = Item
+
+    name = factory.lazy_attribute(lambda o: "item")
+
+    @factory.post_generation
+    def tags(self, create, extracted, **kwargs):
+        assert_type(self, Item)  # E: assert_type(Self@ItemFactory, Item) failed
+        assert_type(create, bool)  # E: assert_type(Unknown, bool) failed
+        self.tags.add(Tag())  # E: Object of class `PostGeneration` has no attribute `add`
+        assert_type(self.name, str)  # E: assert_type(LazyAttribute, str) failed
+
+    @factory.post_generation
+    def annotated(obj: Item, create: bool, extracted: list[Tag] | None, **kwargs: object) -> None:  # E: `annotated` method self type `Item` is not a superclass of class `ItemFactory`
+        assert_type(obj, Item)
+"#,
+);
+
+factory_boy_testcase!(
+    bug = "factory-boy declaration decorators type the first parameter as the factory",
+    test_post_generation_uses_inherited_model,
+    r#"
+from typing import assert_type
+
+import factory
+
+class Item:
+    name: str
+
+class ItemFactory(factory.Factory):
+    class Meta:
+        model = Item
+
+class SpecialItemFactory(ItemFactory):
+    @factory.post_generation
+    def rename(self, create, extracted, **kwargs):
+        assert_type(self, Item)  # E: assert_type(Self@SpecialItemFactory, Item) failed
+"#,
+);
+
+factory_boy_testcase!(
+    bug = "factory-boy declaration decorators type the first parameter as the factory",
+    test_post_generation_without_model,
+    r#"
+from typing import Any, assert_type
+
+import factory
+
+class BaseFactory(factory.Factory):
+    @factory.post_generation
+    def hook(self, create, extracted, **kwargs):
+        assert_type(self, Any)  # E: assert_type(Self@BaseFactory, Any) failed
+        self.anything.goes()  # E: Object of class `BaseFactory` has no attribute `anything`
+"#,
+);
+
+factory_boy_testcase!(
+    bug = "factory-boy declaration decorators type the first parameter as the factory",
+    test_declaration_decorators_do_not_receive_factory,
+    r#"
+from typing import Any, assert_type
+
+import factory
+
+class User:
+    name: str
+
+class UserFactory(factory.Factory):
+    class Meta:
+        model = User
+
+    class Params:
+        is_admin = False
+
+    @factory.lazy_attribute
+    def role(self):
+        assert_type(self, Any)  # E: assert_type(Self@UserFactory, Any) failed
+        return "admin" if self.is_admin else "user"  # E: Object of class `UserFactory` has no attribute `is_admin`
+
+    @factory.lazy_attribute_sequence
+    def email(self, n):
+        assert_type(self, Any)  # E: assert_type(Self@UserFactory, Any) failed
+        assert_type(n, int)  # E: assert_type(Unknown, int) failed
+        return f"{self.name}{n}@example.com"  # E: Object of class `UserFactory` has no attribute `name`
+
+    @factory.container_attribute
+    def path(self, containers):
+        assert_type(self, Any)  # E: assert_type(Self@UserFactory, Any) failed
+        assert_type(containers, tuple[Any, ...])  # E: assert_type(Unknown, tuple[Any, ...]) failed
+        return "path"
+
+    @factory.sequence
+    def code(n):
+        assert_type(n, int)  # E: assert_type(Self@UserFactory, int) failed
+        return str(n)
+
+    @factory.iterator
+    def color():
+        yield "red"
+
+    @factory.lazy_attribute
+    def annotated(obj: User) -> str:  # E: `annotated` method self type `User` is not a superclass of class `UserFactory`
+        return obj.name
+"#,
+);
+
+factory_boy_testcase!(
+    test_declaration_decorators_outside_factory,
+    r#"
+from typing import Self, assert_type
+
+import factory
+
+class NotAFactory:
+    @factory.post_generation
+    def hook(self, create, extracted, **kwargs):
+        assert_type(self, Self)
+"#,
+);
