@@ -787,16 +787,15 @@ impl Indexer<'_> {
     }
 
     /// Whether a module referenced from `handle` belongs to the project: it is under the project
-    /// root, and not in a site-packages directory there, such as a virtual environment's.
+    /// root, and not in an installed package there, such as one in a virtual environment. An
+    /// editable install's root holds project code, not an installed package.
     fn in_project(&self, module: &Module, handle: &Handle) -> bool {
         let path = module.path().as_path();
         path.starts_with(self.project_root)
             && !self
                 .transaction
                 .get_config(handle)
-                .iter()
-                .flat_map(|config| config.site_package_path())
-                .any(|root| path.starts_with(root))
+                .is_some_and(|config| config.is_third_party_path(path, None))
     }
 
     /// The package of a module referenced from `handle`, whose site-packages are searched for
@@ -1136,7 +1135,10 @@ mod tests {
                 env.sys_info(),
             ));
         }
-        let env = env.with_site_package_paths(vec![site_packages, snapshots.join("site-packages")]);
+        // As with `pip install -e`, the interpreter reports the project root as an editable root.
+        let env = env
+            .with_site_package_paths(vec![site_packages, snapshots.join("site-packages")])
+            .with_editable_paths(vec![input_dir.clone()]);
         let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
         let mut transaction = state.new_transaction(Require::Exports, None);
         let scip = ScipWriter::new(
@@ -1303,6 +1305,7 @@ mod tests {
         class_nohint,
         comprehensions,
         dunder_vars,
+        editable_install,
         empty_project_name_version,
         enclosing_range_class,
         enclosing_range_function,
