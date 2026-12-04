@@ -409,3 +409,42 @@ class Invoice(DateTimeMixin):
         verbose_name_plural = "Invoices"
 "#,
 );
+
+django_testcase!(
+    bug = "Managers built with `from_queryset` do not have the queryset's methods",
+    test_manager_from_queryset,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self.filter(is_published=True)
+
+class CustomManager(models.Manager["Book"]):
+    def custom(self) -> int:
+        return 1
+
+BookManager = models.Manager.from_queryset(BookQuerySet)
+
+class SubclassedManager(models.Manager.from_queryset(BookQuerySet)):
+    def subclassed(self) -> int:
+        return 1
+
+class Book(models.Model):
+    is_published = models.BooleanField(default=False)
+
+    objects = BookManager()
+    inline = models.Manager.from_queryset(BookQuerySet)()
+    subclass = SubclassedManager()
+    custom = CustomManager.from_queryset(BookQuerySet)()
+
+Book.objects.published()  # E: Object of class `Manager` has no attribute `published`
+Book.inline.published()  # E: Object of class `Manager` has no attribute `published`
+Book.subclass.published()  # E: Object of class `SubclassedManager` has no attribute `published`
+Book.custom.published()  # E: Object of class `CustomManager` has no attribute `published`
+assert_type(Book.objects.all(), models.QuerySet[Book, Book])
+assert_type(Book.subclass.subclassed(), int)
+assert_type(Book.custom.custom(), int)
+"#,
+);
