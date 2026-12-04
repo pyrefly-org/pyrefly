@@ -99,3 +99,14 @@ def f(u: int | list[int], t: T, n: NoHash, e: Eq, fr: Frozen, tup: tuple[list[in
     return t
 "#,
 );
+
+testcase!(
+    test_module_is_hashable,
+    r#"
+import sys
+
+def f():
+    {sys}
+    {sys: 1}
+"#,
+);

@@ -2406,9 +2406,13 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     .mk_class_type(self.type_order.stdlib().object().clone()),
                 u,
             ),
-            (Type::Module(_), Type::ClassType(cls)) if cls.is(KnownClass::TypesModuleType) => {
-                Ok(())
-            }
+            (Type::Module(_), want) => self.is_subset_eq(
+                &self
+                    .solver
+                    .heap
+                    .mk_class_type(self.type_order.stdlib().module_type().clone()),
+                want,
+            ),
             // Property accessors retain function signatures internally, but class-side values
             // are instances of the nominal descriptor class.
             (_, Type::ClassType(_))
