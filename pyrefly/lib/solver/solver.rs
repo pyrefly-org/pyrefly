@@ -13,6 +13,7 @@ use std::cell::RefMut;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::iter;
 use std::mem;
 use std::sync::Arc;
 
@@ -1765,6 +1766,61 @@ impl Solver {
                         return Err(SubsetError::Other);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check declared TypeVar bounds and constraints against inferred upper bounds.
+    /// Return an error only when provable disjointness rules out every declared alternative.
+    pub(super) fn reject_provably_disjoint_typevar_upper_bounds<Ans: LookupAnswer>(
+        &self,
+        vars: &[Var],
+        type_order: TypeOrder<Ans>,
+    ) -> Result<(), SubsetError> {
+        if vars.is_empty() {
+            return Ok(());
+        }
+        let variables = self.variables.lock();
+        let bounds = vars
+            .iter()
+            .filter_map(|var| match &*variables.get(*var) {
+                // Variables with lower bounds use the existing inference checks. For example,
+                // matching `(str) -> Never` against `Callable[[T], T]` with `T: int` gives
+                // `Never <: T`, `T <: str`, and `T <: int`. The solution `T = Never` is valid
+                // even though `int` and `str` are disjoint.
+                Variable::Quantified {
+                    quantified,
+                    bounds,
+                    bound_override,
+                } if bounds.lower.is_empty() && !bounds.upper.is_empty() => {
+                    let declared_alternatives =
+                        match effective_restriction(quantified, bound_override) {
+                            Restriction::Bound(declared) => {
+                                Either::Left(iter::once(declared.clone()))
+                            }
+                            Restriction::Constraints(constraints) => {
+                                Either::Right(constraints.clone().into_iter())
+                            }
+                            Restriction::Unrestricted | Restriction::ShapeExtension(_) => {
+                                return None;
+                            }
+                        };
+                    Some((declared_alternatives, bounds.upper.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        drop(variables);
+        // Unrelated classes can still have a common subclass, so only reject a
+        // provably empty intersection rather than requiring assignability.
+        for (mut declared_alternatives, upper_bounds) in bounds {
+            if declared_alternatives.all(|declared| {
+                upper_bounds
+                    .iter()
+                    .any(|inferred| type_order.is_provably_disjoint(&declared, inferred))
+            }) {
+                return Err(SubsetError::Other);
             }
         }
         Ok(())

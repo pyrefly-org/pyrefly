@@ -2367,7 +2367,13 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 // Take the first successful match.
                 for (u, vs) in ordered_us {
                     let all_vs = l_vs.iter().copied().chain(vs).collect::<Vec<_>>();
-                    match self.with_snapshot(&all_vs, |me| me.is_subset_eq(l, u)) {
+                    match self.with_snapshot(&all_vs, |me| {
+                        me.is_subset_eq(l, u)?;
+                        // Contravariant callable parameters can supply only upper bounds, so
+                        // check those against declared bounds before accepting this alternative.
+                        me.solver
+                            .reject_provably_disjoint_typevar_upper_bounds(&all_vs, me.type_order)
+                    }) {
                         SubsetWithSnapshotResult::Ok => return Ok(()),
                         SubsetWithSnapshotResult::Err(e) => {
                             if error.is_none() {
