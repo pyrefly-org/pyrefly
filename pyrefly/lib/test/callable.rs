@@ -1936,6 +1936,156 @@ assert_type(g(""), str | list[str])
 );
 
 testcase!(
+    test_callable_union_respects_typevar_bound,
+    r#"
+from typing import Any, Callable, TypeVar, assert_type, cast
+
+T = TypeVar("T", bound=int)
+
+def infer(f: Callable[[T, int], None] | Callable[[Any, T], None]) -> T:
+    return cast(T, None)
+
+def infer_reversed(f: Callable[[Any, T], None] | Callable[[T, int], None]) -> T:
+    return cast(T, None)
+
+def callback(x: str, y: int) -> None: ...
+def boolean_callback(x: str, y: bool) -> None: ...
+def both_valid(x: bool, y: int) -> None: ...
+def neither_valid(x: str, y: bytes) -> None: ...
+
+assert_type(infer(callback), int)
+assert_type(infer_reversed(callback), int)
+assert_type(infer(boolean_callback), bool)
+# Keep the first successful match when both alternatives satisfy the bound.
+assert_type(infer(both_valid), bool)
+infer(neither_valid)  # E: is not assignable to parameter
+    "#,
+);
+
+testcase!(
+    test_callable_union_respects_typevar_union_bound,
+    r#"
+from typing import Any, Callable, assert_type
+
+def infer[T: int | bytes](
+    f: Callable[[T, int], None] | Callable[[Any, T], None],
+) -> T: ...
+
+def int_callback(x: str, y: int) -> None: ...
+def bytes_callback(x: str, y: bytes) -> None: ...
+def boolean_callback(x: str, y: bool) -> None: ...
+def union_callback(x: str, y: int | bytes) -> None: ...
+def invalid_callback(x: str, y: str) -> None: ...
+
+assert_type(infer(int_callback), int)
+assert_type(infer(bytes_callback), bytes)
+# A union bound permits strict subtypes of its members and the union itself.
+assert_type(infer(boolean_callback), bool)
+assert_type(infer(union_callback), int | bytes)
+infer(invalid_callback)  # E: is not assignable to parameter
+    "#,
+);
+
+testcase!(
+    test_callable_union_respects_typevar_constraints,
+    r#"
+from typing import Any, Callable, TypeVar, assert_type, cast
+
+T = TypeVar("T", int, bytes)
+
+def infer(f: Callable[[T, int], None] | Callable[[Any, T], None]) -> T:
+    return cast(T, None)
+
+def infer_reversed(f: Callable[[Any, T], None] | Callable[[T, int], None]) -> T:
+    return cast(T, None)
+
+def callback(x: str, y: int) -> None: ...
+def bytes_callback(x: str, y: bytes) -> None: ...
+def bytes_first(x: bytes, y: int) -> None: ...
+def unknown_callback(x: Any, y: int) -> None: ...
+def neither_valid(x: str, y: str) -> None: ...
+
+assert_type(infer(callback), int)
+assert_type(infer_reversed(callback), int)
+assert_type(infer(bytes_callback), bytes)
+# A surviving constraint keeps the first valid alternative eligible.
+assert_type(infer(bytes_first), bytes)
+assert_type(infer(unknown_callback), Any)
+infer(neither_valid)  # E: is not assignable to parameter
+    "#,
+);
+
+testcase!(
+    test_callable_union_constraints_share_one_viable_alternative,
+    r#"
+from typing import Any, Callable, assert_type
+
+def infer[T: (int, bytes)](
+    f: Callable[[T, T], None] | Callable[[Any, T], None],
+) -> T: ...
+
+def callback(x: int, y: bytes) -> None: ...
+
+# Each parameter admits a constraint, but no constraint satisfies both parameters.
+assert_type(infer(callback), bytes)
+    "#,
+);
+
+testcase!(
+    test_callable_union_bound_failure_restores_other_typevars,
+    r#"
+from typing import Any, Callable, assert_type
+
+def infer[T: int, U](
+    f: Callable[[list[U], T, int], None] | Callable[[Any, Any, T], None],
+    value: U,
+) -> tuple[T, U]: ...
+
+def callback(x: list[str], y: str, z: int) -> None: ...
+
+# The rejected alternative's `U = str` must not affect inference from `value`.
+assert_type(infer(callback, 0), tuple[int, int])
+    "#,
+);
+
+testcase!(
+    test_callable_union_bound_allows_never_lower_bound,
+    r#"
+from typing import Callable, Never, assert_type
+
+def infer[T: int](f: Callable[[T], T] | Callable[[], int]) -> list[T]: ...
+def callback(x: str) -> Never: ...
+
+# The zero-argument alternative cannot accept this callback.
+# T = Never satisfies the declared int bound and the inferred str upper bound.
+assert_type(infer(callback), list[Never])
+    "#,
+);
+
+// Unrelated classes may have a common subclass. Both alternatives remain possible here;
+// choosing between them is https://github.com/pyrefly-org/pyrefly/issues/5892.
+testcase!(
+    test_callable_union_bound_allows_common_subclass,
+    r#"
+from typing import Any, Callable, Concatenate
+
+class Context: ...
+class Owner: ...
+class Both(Owner, Context): ...
+
+def infer[C: Context, **P](
+    f: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+) -> Callable[Concatenate[C, P], None]: ...
+
+def callback(owner: Owner, ctx: Context, i: int) -> None: ...
+
+# The first alternative can use C = Both and P = [ctx: Context, i: int].
+# The returned callable exposes C followed by both parameters from P.
+infer(callback)(Both(), Context(), 42)
+    "#,
+);
+
+testcase!(
     test_callable_returns_callable_returns_callable,
     r#"
 from typing import assert_type, Callable
