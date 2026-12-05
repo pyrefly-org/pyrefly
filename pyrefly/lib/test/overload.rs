@@ -3278,6 +3278,29 @@ def g(x: Any):
     "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5847
+testcase!(
+    test_never_overload_any_ambiguity,
+    r#"
+from datetime import datetime, timedelta
+from typing import Any, Never, assert_type, overload
+
+@overload
+def f(x: int) -> int: ...
+@overload
+def f(x: str) -> int: ...
+@overload
+def f(x: object) -> Never: ...
+def f(x) -> Any: ...
+
+def g(x: Any):
+    assert_type(f(x), int)
+
+def h(a: datetime, b: datetime):
+    assert_type(a - b, timedelta)
+    "#,
+);
+
 testcase!(
     bug = "`int` should not be considered a subtype of `float`",
     test_int_float_ambiguity,
