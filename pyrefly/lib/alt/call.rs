@@ -4079,9 +4079,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoCall::Expression(rule)) => {
                 self.apply_django_expression_call(result, rule, &args, &kws, errors)
             }
+            Some(DjangoCall::Annotate) => {
+                self.apply_django_annotate_call(result, django_annotate_call)
+            }
             _ => result,
         };
-        let result = self.apply_django_annotate_call(result, django_annotate_call);
+        let result = match django_call {
+            Some(DjangoCall::Annotate | DjangoCall::Projection) => {
+                self.specialize_django_projection_call(result, &callee.ty, &args, &kws, errors)
+            }
+            _ => result,
+        };
         let result = self.apply_django_aggregate_call(result, django_aggregate_call);
         self.apply_polars_call_specialization(result, polars_call)
     }
