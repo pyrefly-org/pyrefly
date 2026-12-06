@@ -2493,3 +2493,15 @@ from foo import C
 v = C().d  # E: Missing argument `extra` in function `foo.D.__get__`  # E: Expected a callable, got `int`
 "#,
 );
+
+testcase!(
+    test_abc_descriptor_inheritance,
+    TestEnv::new().enable_bad_descriptor_inheritance_error(),
+    r#"
+from abc import ABC
+
+class A(ABC):
+    def __get__(self, instance: object | None, owner: type[object]) -> int:
+        return 1
+"#,
+);
