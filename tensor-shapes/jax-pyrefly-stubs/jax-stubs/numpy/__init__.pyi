@@ -1452,7 +1452,7 @@ def arcsin[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def arcsinh[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def arctan[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def arctanh[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
-def around[Shape: _Shape = [], ScalarT: np.generic = Any](
+def around[Shape: _Shape = [], ScalarT: np.number = Any](
     a: _TypedArrayLike[Shape, ScalarT], decimals: int = 0
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def asin[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
@@ -1504,7 +1504,7 @@ def log2[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def modf[Shape: _Shape = []](
     x: _ArrayLike[Shape], /
 ) -> tuple[_Array[Shape], _Array[Shape]]: ...
-def negative[Shape: _Shape = [], ScalarT: np.generic = Any](
+def negative[Shape: _Shape = [], ScalarT: np.number = Any](
     x: _TypedArrayLike[Shape, ScalarT], /
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def positive[Shape: _Shape = [], ScalarT: np.generic = Any](
@@ -1515,10 +1515,10 @@ def radians[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def real[Shape: _Shape = []](val: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def reciprocal[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
 def rint[Shape: _Shape = []](x: _ArrayLike[Shape], /) -> _Array[Shape]: ...
-def round[Shape: _Shape = [], ScalarT: np.generic = Any](
+def round[Shape: _Shape = [], ScalarT: np.number = Any](
     a: _TypedArrayLike[Shape, ScalarT], decimals: int = 0
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sign[Shape: _Shape = [], ScalarT: np.generic = Any](
+def sign[Shape: _Shape = [], ScalarT: np.number = Any](
     x: _TypedArrayLike[Shape, ScalarT], /
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def signbit[Shape: _Shape = []](
@@ -3230,8 +3230,19 @@ def argsort[Shape: _Shape = [], Axis: Flag[int | None] = -1](
     order: None = None,
     stable: bool = True,
     descending: bool = False,
-    dtype: DTypeLike | None = None,
+    dtype: None = None,
 ) -> _Array[sort_shape(Shape, Axis), np.dtype[np.integer]]: ...
+@overload
+def argsort[Shape: _Shape = [], Axis: Flag[int | None] = -1, ScalarT: np.generic = Any](
+    a: _ArrayLike[Shape],
+    axis: Axis = -1,
+    *,
+    kind: None = None,
+    order: None = None,
+    stable: bool = True,
+    descending: bool = False,
+    dtype: _TypedDType[ScalarT],
+) -> _Array[sort_shape(Shape, Axis), np.dtype[ScalarT]]: ...
 @overload
 def argsort(
     a: _ArrayLike[Any],
@@ -3241,8 +3252,19 @@ def argsort(
     order: None = None,
     stable: bool = True,
     descending: bool = False,
-    dtype: DTypeLike | None = None,
+    dtype: None = None,
 ) -> _Array[IntTuple, np.dtype[np.integer]]: ...
+@overload
+def argsort(
+    a: _ArrayLike[Any],
+    axis: int | None = -1,
+    *,
+    kind: None = None,
+    order: None = None,
+    stable: bool = True,
+    descending: bool = False,
+    dtype: DTypeLike,
+) -> _Array[IntTuple]: ...
 def sort_complex[Shape: _Shape = []](
     a: _ArrayLike[Shape],
 ) -> _Array[Shape, np.dtype[np.complexfloating]]: ...
@@ -3313,76 +3335,100 @@ def searchsorted[N: IntVar, Shape: _Shape = []](
     *,
     method: str = "scan",
 ) -> _Array[Shape, np.dtype[np.integer]]: ...
+
+type _IntFillValue = None | int | np.integer | Sequence[int | np.integer]
+
 @overload
 def nonzero[Size: IntVar](
     a: _ArrayLike[Any],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> tuple[_Array[[Size], np.dtype[np.integer]], ...]: ...
 @overload
 def nonzero(
     a: _ArrayLike[Any],
     *,
     size: int | None = None,
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> tuple[_Array[IntTuple, np.dtype[np.integer]], ...]: ...
+@overload
+def nonzero(
+    a: _ArrayLike[Any],
+    *,
+    size: int | None = None,
+    fill_value: Any,
+) -> tuple[_Array[IntTuple], ...]: ...
 @overload
 def flatnonzero[Size: IntVar](
     a: _ArrayLike[Any],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size], np.dtype[np.integer]]: ...
 @overload
 def flatnonzero(
     a: _ArrayLike[Any],
     *,
     size: int | None = None,
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[IntTuple, np.dtype[np.integer]]: ...
+@overload
+def flatnonzero(
+    a: _ArrayLike[Any],
+    *,
+    size: int | None = None,
+    fill_value: Any,
+) -> _Array[IntTuple]: ...
 @overload
 def argwhere[N: IntVar, Size: IntVar](
     a: _ShapedArrayLike[[N]],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size, 1], np.dtype[np.integer]]: ...
 @overload
 def argwhere[M: IntVar, N: IntVar, Size: IntVar](
     a: _ShapedArrayLike[[M, N]],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size, 2], np.dtype[np.integer]]: ...
 @overload
 def argwhere[L: IntVar, M: IntVar, N: IntVar, Size: IntVar](
     a: _ShapedArrayLike[[L, M, N]],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size, 3], np.dtype[np.integer]]: ...
 @overload
 def argwhere[K: IntVar, L: IntVar, M: IntVar, N: IntVar, Size: IntVar](
     a: _ShapedArrayLike[[K, L, M, N]],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size, 4], np.dtype[np.integer]]: ...
 @overload
 def argwhere[Size: IntVar](
     a: _ArrayLike[Any],
     *,
     size: Int[Size],
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[[Size, int], np.dtype[np.integer]]: ...
 @overload
 def argwhere(
     a: _ArrayLike[Any],
     *,
     size: int | None = None,
-    fill_value: Any = None,
+    fill_value: _IntFillValue = None,
 ) -> _Array[IntTuple, np.dtype[np.integer]]: ...
+@overload
+def argwhere(
+    a: _ArrayLike[Any],
+    *,
+    size: int | None = None,
+    fill_value: Any,
+) -> _Array[IntTuple]: ...
 def nan_to_num[Shape: _Shape = [], ScalarT: np.generic = Any](
     x: _TypedArrayLike[Shape, ScalarT],
     copy: bool = True,

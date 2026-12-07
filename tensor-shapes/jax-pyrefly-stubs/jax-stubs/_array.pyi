@@ -812,16 +812,23 @@ class Array[Shape: _Shape = _Shape, DType: _DType = _DType]:
     def nonzero[Size: IntVar](
         self,
         *,
-        fill_value: Any = None,
+        fill_value: None | int | np.integer | Sequence[int | np.integer] = None,
         size: Int[Size],
     ) -> tuple[Array[[Size], np.dtype[np.integer]], ...]: ...
     @overload
     def nonzero(
         self,
         *,
-        fill_value: Any = None,
+        fill_value: None | int | np.integer | Sequence[int | np.integer] = None,
         size: int | None = None,
     ) -> tuple[Array[IntTuple, np.dtype[np.integer]], ...]: ...
+    @overload
+    def nonzero(
+        self,
+        *,
+        fill_value: Any,
+        size: int | None = None,
+    ) -> tuple[Array[IntTuple], ...]: ...
     @overload
     def searchsorted[OtherShape: _Shape = []](
         self,

@@ -9,6 +9,7 @@ import numpy as np
 from jax._array import (
     Array as _Array,
     ArrayLike as _ArrayLike,
+    BoolArrayLike as _BoolArrayLike,
     TypedArrayLike as _TypedArrayLike,
 )
 from jax._shapes import glu_shape, one_hot_shape, reduce_shape
@@ -26,7 +27,12 @@ type _Axis = int | tuple[int, ...] | None
 # `glu` splits the specified axis in half.
 # `logsumexp` and `logmeanexp` perform reductions over the specified axis.
 # `one_hot` inserts a new dimension with `num_classes` at the specified axis.
-def relu[Shape: _Shape = [], ScalarT: np.generic = Any](
+@overload
+def relu[Shape: _Shape = []](
+    x: _BoolArrayLike[Shape],
+) -> _Array[Shape, np.dtype[np.integer]]: ...
+@overload
+def relu[Shape: _Shape = [], ScalarT: np.number = Any](
     x: _TypedArrayLike[Shape, ScalarT],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def relu6[Shape: _Shape = []](x: _ArrayLike[Shape]) -> _Array[Shape]: ...

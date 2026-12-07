@@ -166,7 +166,7 @@ def rfftn[
     s: S = None,
     axes: Axes = None,
     norm: str | None = None,
-) -> _Array[rfftn_shape(Shape, S, Axes), np.dtype[np.complexfloating]]: ...
+) -> _Array[rfftn_shape(Shape, S, Axes)]: ...
 def irfftn[
     Shape: _Shape = [],
     S: Flag[_Axis] = None,
@@ -176,7 +176,7 @@ def irfftn[
     s: S = None,
     axes: Axes = None,
     norm: str | None = None,
-) -> _Array[irfftn_shape(Shape, S, Axes), np.dtype[np.floating]]: ...
+) -> _Array[irfftn_shape(Shape, S, Axes)]: ...
 
 # Frequency helpers
 def fftfreq[N: Int](

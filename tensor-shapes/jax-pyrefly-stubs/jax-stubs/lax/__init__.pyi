@@ -3,12 +3,14 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import builtins
 from typing import Any, Callable, Hashable, Literal, overload, Sequence
 
 import numpy as np
 from jax._array import (
     Array as _Array,
     ArrayLike as _ArrayLike,
+    FloatArrayLike as _FloatArrayLike,
     TypedArrayLike as _TypedArrayLike,
 )
 from jax._shapes import (
@@ -84,7 +86,7 @@ from shape_extensions import (
 from . import linalg as linalg
 
 type _Shape = IntTuple
-type _Scalar = int | float | complex
+type _Scalar = int | float | builtins.complex
 type _Axis = int | tuple[int, ...] | None
 # Rank-changing rules require statically nonempty named axes.
 type _NonEmptyAxisName = str | int | tuple[Hashable, *tuple[Hashable, ...]]
@@ -92,162 +94,162 @@ type _ShapedArrayLike[Shape: _Shape] = _Array[Shape] | np.ndarray[Shape]
 
 # Unary elementwise operators
 def abs[Shape: _Shape = []](x: _ArrayLike[Shape]) -> _Array[Shape]: ...
-def acos[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def acos[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def acosh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def acosh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def acospi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def acospi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def asin[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def asin[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def asinh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def asinh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def asinpi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def asinpi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def atan[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def atan[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def atanh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def atanh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def atanpi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def atanpi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def bessel_i0e[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def bessel_i0e[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def bessel_i1e[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def bessel_i1e[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def bitwise_not[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def bitwise_not[Shape: _Shape = [], ScalarT: np.integer | np.bool_ = Any](
+    x: _TypedArrayLike[Shape, ScalarT, int],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def cbrt[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def cbrt[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def ceil[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def ceil[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def clz[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def clz[Shape: _Shape = [], ScalarT: np.integer = Any](
+    x: _TypedArrayLike[Shape, ScalarT, int],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def conj[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def conj[Shape: _Shape = []](
+    x: _TypedArrayLike[Shape, np.inexact, builtins.complex],
+) -> _Array[Shape, np.dtype[np.complexfloating]]: ...
+def cos[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def cos[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def cosh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def cosh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def cospi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def cospi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def digamma[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def digamma[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def erf[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def erf[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def erf_inv[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def erf_inv[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def erfc[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def erfc[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def exp[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def exp[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def exp2[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def exp2[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def exp2m1[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def exp2m1[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def expm1[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def expm1[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
-) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def floor[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def floor[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def imag[Shape: _Shape = []](x: _ArrayLike[Shape]) -> _Array[Shape]: ...
-def integer_pow[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], y: int
+def integer_pow[Shape: _Shape = [], ScalarT: np.number = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], y: int
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def is_finite[Shape: _Shape = []](
-    x: _ArrayLike[Shape],
+    x: _FloatArrayLike[Shape],
 ) -> _Array[Shape, np.dtype[np.bool_]]: ...
-def lgamma[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def lgamma[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def log[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def log[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def log1p[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def log1p[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def log2[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def log2[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
     *,
     accuracy: Tolerance | AccuracyMode | None = None,
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def log2p1[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def log2p1[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def logistic[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def logistic[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def neg[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def neg[Shape: _Shape = [], ScalarT: np.number = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def one_minus_square[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def one_minus_square[Shape: _Shape = [], ScalarT: np.number = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def population_count[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def population_count[Shape: _Shape = [], ScalarT: np.integer = Any](
+    x: _TypedArrayLike[Shape, ScalarT, int],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 def real[Shape: _Shape = []](x: _ArrayLike[Shape]) -> _Array[Shape]: ...
-def reciprocal[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def reciprocal[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def round[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], rounding_method: Any = ...
+def round[Shape: _Shape = [], ScalarT: np.floating = Any](
+    x: _TypedArrayLike[Shape, ScalarT, float], rounding_method: Any = ...
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def rsqrt[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def rsqrt[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sign[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def sign[Shape: _Shape = [], ScalarT: np.number = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sin[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def sin[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sinh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def sinh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sinpi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def sinpi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def sqrt[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def sqrt[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def square[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def square[Shape: _Shape = [], ScalarT: np.number = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def tan[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def tan[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def tanh[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT], *, accuracy: Any = None
+def tanh[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex], *, accuracy: Any = None
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
-def tanpi[Shape: _Shape = [], ScalarT: np.generic = Any](
-    x: _TypedArrayLike[Shape, ScalarT],
+def tanpi[Shape: _Shape = [], ScalarT: np.inexact = Any](
+    x: _TypedArrayLike[Shape, ScalarT, builtins.complex],
 ) -> _Array[Shape, np.dtype[ScalarT]]: ...
 
 # Binary elementwise operators with strict rank-matching broadcasting
