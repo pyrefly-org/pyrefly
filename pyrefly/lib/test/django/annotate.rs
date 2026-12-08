@@ -437,7 +437,6 @@ for message in Message.objects.annotate(count=models.Count("recipient__subscript
 // Recent django-stubs name each field's type parameters differently and give them defaults.
 // `ScoreField` also reverses their order, so only `Field`'s second argument is its read type.
 django_testcase!(
-    bug = "The output field type is looked up by the parameter name `_GT`",
     test_annotate_output_field_read_type_from_field_base,
     r#"
 from typing import Generic, TypeVar, assert_type
@@ -462,7 +461,7 @@ for book in Book.objects.annotate(
     wrapped=models.ExpressionWrapper(models.F("pages"), output_field=ScoreField()),
     tally=Tally("pk"),
 ):
-    assert_type(book.wrapped, int)
-    assert_type(book.tally, int)
+    assert_type(book.wrapped, str)
+    assert_type(book.tally, str)
 "#,
 );
