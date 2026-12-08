@@ -2188,8 +2188,7 @@ impl ConfigFile {
         configure_errors.extend(validate(&self.search_path_from_file, "search-path"));
 
         if let ConfigSource::File(path) = &self.source {
-            configure_errors
-                .into_map(|e| ConfigError::warn(e.context(format!("{}", path.display()))))
+            configure_errors.into_map(|e| ConfigError::warn(e).with_location(path.clone(), None))
         } else {
             configure_errors.into_map(ConfigError::warn)
         }
@@ -2403,7 +2402,7 @@ impl ConfigFile {
         }
         let config_path = config_path.absolutize();
         let (config, errors) = f(&config_path);
-        let errors = errors.into_map(|err| err.context(format!("{}", config_path.display())));
+        let errors = errors.into_map(|err| err.with_default_path(&config_path));
         (config, errors)
     }
 
