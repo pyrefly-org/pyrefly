@@ -2266,7 +2266,7 @@ impl ConfigFile {
                     .map_err(|e| {
                         toml_parse_config_error::<PyProject>(
                             &config_str,
-                            &e,
+                            e,
                             config_path,
                             &["tool", "pyrefly"],
                         )
@@ -2290,7 +2290,7 @@ impl ConfigFile {
                 Ok((None, ConfigSource::Marker(path)))
             } else {
                 let config = ConfigFile::parse_config(&config_str).map_err(|e| {
-                    toml_parse_config_error::<ConfigFile>(&config_str, &e, config_path, &[])
+                    toml_parse_config_error::<ConfigFile>(&config_str, e, config_path, &[])
                 })?;
                 Ok((
                     Some(
@@ -2676,16 +2676,15 @@ pub fn toml_error_span<T: DeserializeOwned>(
     })
 }
 
-/// Build a located `ConfigError` for a TOML parse failure. Each
-/// `toml_edit::de::Error` in the chain contributes its single-line `.message()`
-/// rather than its multi-line ASCII gutter, which editors cannot render.
+/// Retain the parser's source excerpt for the terminal and build a short,
+/// located diagnostic for editors.
 fn toml_parse_config_error<T: DeserializeOwned>(
     config_str: &str,
-    err: &anyhow::Error,
+    err: anyhow::Error,
     config_path: &Path,
     table_path: &[&str],
 ) -> ConfigError {
-    let range = toml_error_span::<T>(config_str, err, table_path).map(|span| {
+    let range = toml_error_span::<T>(config_str, &err, table_path).map(|span| {
         LinedBuffer::new(Arc::new(config_str.to_owned())).display_range_from_bytes(span)
     });
     let msg = err
@@ -2695,7 +2694,9 @@ fn toml_parse_config_error<T: DeserializeOwned>(
             None => cause.to_string(),
         })
         .join(": ");
-    ConfigError::error_message(msg).with_location(config_path.to_path_buf(), range)
+    ConfigError::error(err)
+        .with_diagnostic_message(msg)
+        .with_location(config_path.to_path_buf(), range)
 }
 
 /// A path to a leaf value within a TOML document: table keys interleaved with
@@ -3859,7 +3860,9 @@ mod tests {
             !msg.contains("  |") && msg.contains("unclosed table"),
             "{msg}"
         );
-        assert!(errors[0].to_string().contains(":3:"), "{}", errors[0]);
+        let terminal_message = errors[0].to_string();
+        assert!(terminal_message.contains(": TOML parse error at line 3, column "));
+        assert!(terminal_message.contains("\n3 | [tool.pyrefly\n"));
 
         fs::write(
             &path,

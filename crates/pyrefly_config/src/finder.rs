@@ -45,6 +45,7 @@ pub struct ConfigErrorLocation {
 pub struct ConfigError {
     severity: Severity,
     msg: String,
+    diagnostic_message: Option<String>,
     location: Option<ConfigErrorLocation>,
     /// Whether the error reports that the running Pyrefly is not the version that the project
     /// requires, which the CLI check reports with its own exit code.
@@ -54,13 +55,7 @@ pub struct ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.location {
-            Some(ConfigErrorLocation {
-                path,
-                range: Some(range),
-            }) => write!(f, "{}:{}: {}", path.display(), range.start, self.msg),
-            Some(ConfigErrorLocation { path, range: None }) => {
-                write!(f, "{}: {}", path.display(), self.msg)
-            }
+            Some(location) => write!(f, "{}: {}", location.path.display(), self.msg),
             None => f.write_str(&self.msg),
         }
     }
@@ -75,6 +70,7 @@ impl ConfigError {
         Self {
             severity: Severity::Error,
             msg,
+            diagnostic_message: None,
             location: None,
             is_version_mismatch: false,
         }
@@ -84,6 +80,7 @@ impl ConfigError {
         Self {
             severity: Severity::Warn,
             msg: format!("{msg:#}"),
+            diagnostic_message: None,
             location: None,
             is_version_mismatch: false,
         }
@@ -93,9 +90,15 @@ impl ConfigError {
         Self {
             severity: Severity::Error,
             msg: format!("{msg:#}"),
+            diagnostic_message: None,
             location: None,
             is_version_mismatch: true,
         }
+    }
+
+    pub(crate) fn with_diagnostic_message(mut self, message: String) -> Self {
+        self.diagnostic_message = Some(message);
+        self
     }
 
     pub fn with_location(mut self, path: PathBuf, range: Option<DisplayRange>) -> Self {
@@ -130,6 +133,9 @@ impl ConfigError {
 
     pub fn context(mut self, context: String) -> Self {
         self.msg = format!("{context}: {}", self.msg);
+        if let Some(message) = &mut self.diagnostic_message {
+            *message = format!("{context}: {message}");
+        }
         self
     }
 
@@ -146,7 +152,10 @@ impl ConfigError {
     }
 
     pub fn get_message(&self) -> String {
-        self.msg.clone()
+        self.diagnostic_message
+            .as_ref()
+            .unwrap_or(&self.msg)
+            .clone()
     }
 }
 
