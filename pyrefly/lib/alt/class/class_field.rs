@@ -5928,10 +5928,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.get_class_member_with_defining_class(cls.class_object(), name)
             .map(|member| {
                 FoundClassAttribute::declared(
-                    self.as_instance_attribute(
+                    self.specialize_django_request_user(
+                        &member.defining_class,
                         name,
-                        member.value.as_ref(),
-                        &Instance::of_class(cls),
+                        self.as_instance_attribute(
+                            name,
+                            member.value.as_ref(),
+                            &Instance::of_class(cls),
+                        ),
                     ),
                     member.defining_class,
                 )
