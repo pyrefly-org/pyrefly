@@ -50,6 +50,7 @@ use pyrefly_util::globs::Glob;
 use pyrefly_util::globs::Globs;
 use pyrefly_util::globs::HiddenDirFilter;
 use pyrefly_util::interned_path::InternedPath;
+use pyrefly_util::lined_buffer::LinedBuffer;
 use pyrefly_util::lock::RwLock;
 use pyrefly_util::prelude::VecExt;
 use pyrefly_util::telemetry::SubTaskTelemetry;
@@ -2257,14 +2258,25 @@ impl ConfigFile {
         fn read_path(
             config_path: &Path,
             extended_config_paths: &mut Vec<PathBuf>,
-        ) -> anyhow::Result<(Option<ConfigFile>, ConfigSource)> {
-            let config_str = fs_anyhow::read_to_string(config_path)?;
+        ) -> Result<(Option<ConfigFile>, ConfigSource), ConfigError> {
+            let config_str = fs_anyhow::read_to_string(config_path).map_err(ConfigError::error)?;
             let path = config_path.to_path_buf();
             if config_path.file_name() == Some(OsStr::new(ConfigFile::PYPROJECT_FILE_NAME)) {
-                let (config, has_python_tools) = ConfigFile::parse_pyproject_toml(&config_str)?;
+                let (config, has_python_tools) = ConfigFile::parse_pyproject_toml(&config_str)
+                    .map_err(|e| {
+                        toml_parse_config_error::<PyProject>(
+                            &config_str,
+                            &e,
+                            config_path,
+                            &["tool", "pyrefly"],
+                        )
+                    })?;
                 match config {
                     Some(config) => Ok((
-                        Some(with_extends(config_path, config, extended_config_paths)?),
+                        Some(
+                            with_extends(config_path, config, extended_config_paths)
+                                .map_err(ConfigError::error)?,
+                        ),
                         ConfigSource::File(path),
                     )),
                     None if has_python_tools => Ok((None, ConfigSource::PythonToolMarker(path))),
@@ -2277,12 +2289,14 @@ impl ConfigFile {
                 // We'll create a file with default options but treat config_root as the project root.
                 Ok((None, ConfigSource::Marker(path)))
             } else {
+                let config = ConfigFile::parse_config(&config_str).map_err(|e| {
+                    toml_parse_config_error::<ConfigFile>(&config_str, &e, config_path, &[])
+                })?;
                 Ok((
-                    Some(with_extends(
-                        config_path,
-                        ConfigFile::parse_config(&config_str)?,
-                        extended_config_paths,
-                    )?),
+                    Some(
+                        with_extends(config_path, config, extended_config_paths)
+                            .map_err(ConfigError::error)?,
+                    ),
                     ConfigSource::File(path),
                 ))
             }
@@ -2294,7 +2308,7 @@ impl ConfigFile {
                 match read_path(config_path, &mut extended_config_paths) {
                     Ok(result) => result,
                     Err(e) => {
-                        errors.push(ConfigError::error(e));
+                        errors.push(e);
                         (None, ConfigSource::FailedParse(config_path.to_path_buf()))
                     }
                 };
@@ -2649,15 +2663,39 @@ fn duplicate_alias_hint(config_str: &str, config_path: &[&str], message: &str) -
 /// renamed, and only runs once parsing has already failed on a (tiny) config,
 /// so the repeated re-parses are negligible. If probing can't pin down a value
 /// (e.g. a syntax error means the document doesn't even parse), we fall back to
-/// whatever span the parser reported directly.
+/// whatever span the parser reported directly. Only leaves under `table_path`
+/// (e.g. `tool.pyrefly` in `pyproject.toml`) are probed.
 pub fn toml_error_span<T: DeserializeOwned>(
     config_str: &str,
     err: &anyhow::Error,
+    table_path: &[&str],
 ) -> Option<std::ops::Range<usize>> {
-    probe_toml_error_span::<T>(config_str).or_else(|| {
+    probe_toml_error_span::<T>(config_str, table_path).or_else(|| {
         err.downcast_ref::<toml_edit::de::Error>()
             .and_then(toml_edit::de::Error::span)
     })
+}
+
+/// Build a located `ConfigError` for a TOML parse failure. Each
+/// `toml_edit::de::Error` in the chain contributes its single-line `.message()`
+/// rather than its multi-line ASCII gutter, which editors cannot render.
+fn toml_parse_config_error<T: DeserializeOwned>(
+    config_str: &str,
+    err: &anyhow::Error,
+    config_path: &Path,
+    table_path: &[&str],
+) -> ConfigError {
+    let range = toml_error_span::<T>(config_str, err, table_path).map(|span| {
+        LinedBuffer::new(Arc::new(config_str.to_owned())).display_range_from_bytes(span)
+    });
+    let msg = err
+        .chain()
+        .map(|cause| match cause.downcast_ref::<toml_edit::de::Error>() {
+            Some(toml_err) => toml_err.message().to_owned(),
+            None => cause.to_string(),
+        })
+        .join(": ");
+    ConfigError::error_message(msg).with_location(config_path.to_path_buf(), range)
 }
 
 /// A path to a leaf value within a TOML document: table keys interleaved with
@@ -2668,12 +2706,21 @@ enum TomlPathSeg {
     Index(usize),
 }
 
-fn probe_toml_error_span<T: DeserializeOwned>(config_str: &str) -> Option<std::ops::Range<usize>> {
+fn probe_toml_error_span<T: DeserializeOwned>(
+    config_str: &str,
+    table_path: &[&str],
+) -> Option<std::ops::Range<usize>> {
     // The immutable document carries the source spans; a mutable clone is what
     // we edit while probing (editing discards spans, so paths bridge the two).
     let document = toml_edit::Document::parse(config_str.to_owned()).ok()?;
+    let mut table: &dyn toml_edit::TableLike = document.as_table();
+    let mut prefix = Vec::with_capacity(table_path.len());
+    for &key in table_path {
+        table = table.get(key)?.as_table_like()?;
+        prefix.push(TomlPathSeg::Key(key.to_owned()));
+    }
     let mut leaves = Vec::new();
-    collect_toml_leaves(document.as_table(), &mut Vec::new(), &mut leaves);
+    collect_toml_leaves(table, &mut prefix, &mut leaves);
     // A valid value's removal can never fix a failure elsewhere, so the first
     // leaf whose removal makes parsing succeed is the culprit. Removing a bad
     // required setting instead surfaces a "missing field" error, so we never
@@ -3748,7 +3795,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err),
+            toml_error_span::<ConfigFile>(config_str, &err, &[]),
             Some(value_start..value_start + "\"true\"".len())
         );
     }
@@ -3761,7 +3808,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"yes\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err),
+            toml_error_span::<ConfigFile>(config_str, &err, &[]),
             Some(value_start..value_start + "\"yes\"".len())
         );
     }
@@ -3773,7 +3820,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err),
+            toml_error_span::<ConfigFile>(config_str, &err, &[]),
             Some(value_start..value_start + "\"true\"".len())
         );
     }
@@ -3787,9 +3834,43 @@ mod tests {
         let err = ConfigFile::parse_pyproject_toml(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<PyProject>(config_str, &err),
+            toml_error_span::<PyProject>(config_str, &err, &[]),
             Some(value_start..value_start + "\"true\"".len())
         );
+    }
+
+    #[test]
+    fn test_from_file_pyproject_toml_errors_have_location_and_clean_message() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(ConfigFile::PYPROJECT_FILE_NAME);
+
+        fs::write(&path, "[project]\nname = \"demo\"\n[tool.pyrefly\n").unwrap();
+        let (config, errors) = ConfigFile::from_file(&path);
+        assert!(matches!(config.source, ConfigSource::FailedParse(_)));
+        assert_eq!(errors.len(), 1);
+        let loc = errors[0].location().expect("expected error location");
+        assert_eq!(loc.path, path.absolutize());
+        assert_eq!(
+            loc.range.as_ref().unwrap().start.line_within_file().get(),
+            3
+        );
+        let msg = errors[0].get_message();
+        assert!(
+            !msg.contains("  |") && msg.contains("unclosed table"),
+            "{msg}"
+        );
+        assert!(errors[0].to_string().contains(":3:"), "{}", errors[0]);
+
+        fs::write(
+            &path,
+            "[tool.pyrefly]\npreset = \"strict\"\npytorch-efficiency-lints = \"true\"\n",
+        )
+        .unwrap();
+        let (_, errors) = ConfigFile::from_file(&path);
+        assert_eq!(errors.len(), 1);
+        let range = errors[0].location().unwrap().range.as_ref().unwrap();
+        assert_eq!(range.to_string(), "3:28-34");
+        assert!(errors[0].get_message().contains("expected a boolean"));
     }
 
     #[test]
