@@ -281,27 +281,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         None
     }
 
-    /// Specialize the inherited request field while preserving explicit subclass overrides.
-    pub(crate) fn specialize_django_request_user(
-        &self,
-        defining_class: &Class,
-        name: &Name,
-        mut attribute: ClassAttribute,
-    ) -> ClassAttribute {
-        if name.as_str() == "user"
-            && defining_class.is(KnownClass::DjangoHttpRequest)
-            && let ClassAttribute::ReadWrite { read_type, .. } = &mut attribute
-            && let Some(user) = self.django_user_model()
-            && let Some(Type::ClassDef(anonymous)) = self.try_get_from_export(
-                ModuleName::from_str("django.contrib.auth.models"),
-                Name::new_static("AnonymousUser"),
-            )
-        {
-            *read_type = self.union(self.instantiate(&user), self.instantiate(anonymous));
-        }
-        attribute
-    }
-
     /// Resolve aggregate values with the same expression rules as model annotations.
     pub(crate) fn infer_django_aggregate_call(
         &self,
@@ -1345,6 +1324,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls: &ClassType,
         name: &Name,
     ) -> Option<ClassAttribute> {
+        if name.as_str() == "user"
+            && let Some(member) =
+                self.get_class_member_with_defining_class(cls.class_object(), name)
+            && member.defining_class.is(KnownClass::DjangoHttpRequest)
+        {
+            let mut attribute =
+                self.as_instance_attribute(name, member.value.as_ref(), &Instance::of_class(cls));
+            if let ClassAttribute::ReadWrite { read_type, .. } = &mut attribute
+                && let Some(user) = self.django_user_model()
+                && let Some(Type::ClassDef(anonymous)) = self.try_get_from_export(
+                    ModuleName::from_str("django.contrib.auth.models"),
+                    Name::new_static("AnonymousUser"),
+                )
+            {
+                *read_type = self.union(self.instantiate(&user), self.instantiate(anonymous));
+                return Some(attribute);
+            }
+        }
         match cls.django_specialization()? {
             DjangoSpecialization::Expression { .. } => None,
             DjangoSpecialization::Field {

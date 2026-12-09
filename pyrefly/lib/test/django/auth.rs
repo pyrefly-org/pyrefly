@@ -60,12 +60,12 @@ get_user_model(1)  # E: Expected 0 positional arguments, got 1
 
 def check_request(request: HttpRequest) -> str:
     assert_type(request.user, User | AnonymousUser)
-    assert request.user.is_authenticated
+    assert request.user.is_authenticated is True
     assert_type(request.user, User)
     return request.user.my_label
 
 def check_anonymous(request: HttpRequest) -> None:
-    if request.user.is_anonymous:
+    if request.user.is_anonymous is True:
         assert_type(request.user, AnonymousUser)
     else:
         assert_type(request.user, User)
@@ -202,7 +202,7 @@ from django.contrib.auth import get_user_model
 from django.http import HttpRequest
 
 def check(request: HttpRequest) -> None:
-    assert request.user.is_authenticated
+    assert request.user.is_authenticated is True
     request.user.my_label
 
 get_user_model()().my_label

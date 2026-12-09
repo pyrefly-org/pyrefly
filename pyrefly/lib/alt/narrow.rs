@@ -1612,10 +1612,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             // If `allow_never_collapse` is not set, we only filter union or overload members
             // to avoid inferring `Never` excessively
-            AtomicNarrowOp::IsInstance(_, _)
-            | AtomicNarrowOp::IsNotInstance(_, _)
-            | AtomicNarrowOp::IsTruthy
-            | AtomicNarrowOp::IsFalsy
+            AtomicNarrowOp::IsInstance(_, _) | AtomicNarrowOp::IsNotInstance(_, _)
                 if base.is_union()
                     || matches!(base, Type::Overloaded(_))
                     || allow_never_collapse =>
