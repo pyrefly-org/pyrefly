@@ -12,13 +12,13 @@ use std::sync::atomic::Ordering;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::thread_pool::ThreadCount;
 
-use crate::config::error_kind::ErrorKind;
-use crate::config::finder::ConfigFinder;
 use crate::state::load::FileContents;
 use crate::state::require::Require;
 use crate::state::state::State;

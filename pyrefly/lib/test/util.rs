@@ -948,7 +948,7 @@ impl TestEnv {
         self
     }
 
-    pub fn with_django_settings_module(mut self, module: &str) -> Self {
+    pub(crate) fn with_django_settings_module(mut self, module: &str) -> Self {
         self.django_settings_module = Some(ModuleName::from_str(module));
         self
     }
