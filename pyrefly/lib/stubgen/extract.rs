@@ -962,13 +962,19 @@ fn extract_assign_name(
         .and_then(|idx| ctx.answers.get_type_at(idx))
         .and_then(|ty| format_type(&ty, ctx));
 
+    // Keep assignments without inferred types when no literal value is available.
+    if annotation.is_none() && value.is_none() {
+        ctx.uses_incomplete = true;
+        annotation = Some("Incomplete".to_owned());
+    }
+
     // A bare assignment in a class body is an implicit class variable.
     if in_class && let Some(ann) = &annotation {
         ctx.typing_imports.insert("ClassVar");
         annotation = Some(format!("ClassVar[{ann}]"));
     }
 
-    (annotation.is_some() || value.is_some()).then(|| StubVariable {
+    Some(StubVariable {
         name: name.to_owned(),
         annotation,
         value,
