@@ -2663,9 +2663,17 @@ fn duplicate_alias_hint(config_str: &str, config_path: &[&str], message: &str) -
 /// renamed, and only runs once parsing has already failed on a (tiny) config,
 /// so the repeated re-parses are negligible. If probing can't pin down a value
 /// (e.g. a syntax error means the document doesn't even parse), we fall back to
-/// whatever span the parser reported directly. Only leaves under `table_path`
-/// (e.g. `tool.pyrefly` in `pyproject.toml`) are probed.
+/// whatever span the parser reported directly.
 pub fn toml_error_span<T: DeserializeOwned>(
+    config_str: &str,
+    err: &anyhow::Error,
+) -> Option<std::ops::Range<usize>> {
+    toml_error_span_in_table::<T>(config_str, err, &[])
+}
+
+/// Like `toml_error_span`, but only probes leaves under `table_path`
+/// (e.g. `tool.pyrefly` in `pyproject.toml`).
+fn toml_error_span_in_table<T: DeserializeOwned>(
     config_str: &str,
     err: &anyhow::Error,
     table_path: &[&str],
@@ -2684,7 +2692,7 @@ fn toml_parse_config_error<T: DeserializeOwned>(
     config_path: &Path,
     table_path: &[&str],
 ) -> ConfigError {
-    let range = toml_error_span::<T>(config_str, &err, table_path).map(|span| {
+    let range = toml_error_span_in_table::<T>(config_str, &err, table_path).map(|span| {
         LinedBuffer::new(Arc::new(config_str.to_owned())).display_range_from_bytes(span)
     });
     let msg = err
@@ -3796,7 +3804,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err, &[]),
+            toml_error_span::<ConfigFile>(config_str, &err),
             Some(value_start..value_start + "\"true\"".len())
         );
     }
@@ -3809,7 +3817,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"yes\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err, &[]),
+            toml_error_span::<ConfigFile>(config_str, &err),
             Some(value_start..value_start + "\"yes\"".len())
         );
     }
@@ -3821,7 +3829,7 @@ mod tests {
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<ConfigFile>(config_str, &err, &[]),
+            toml_error_span::<ConfigFile>(config_str, &err),
             Some(value_start..value_start + "\"true\"".len())
         );
     }
@@ -3835,7 +3843,7 @@ mod tests {
         let err = ConfigFile::parse_pyproject_toml(config_str).unwrap_err();
         let value_start = config_str.find("\"true\"").unwrap();
         assert_eq!(
-            toml_error_span::<PyProject>(config_str, &err, &[]),
+            toml_error_span::<PyProject>(config_str, &err),
             Some(value_start..value_start + "\"true\"".len())
         );
     }

@@ -118,7 +118,7 @@ impl Range {
 }
 
 fn toml_parse_error_range(contents: &str, err: &anyhow::Error) -> (i32, i32, i32, i32) {
-    let Some(span) = toml_error_span::<ConfigFile>(contents, err, &[]) else {
+    let Some(span) = toml_error_span::<ConfigFile>(contents, err) else {
         return (1, 1, 1, 1);
     };
     // Delegate byte-offset -> (line, column) conversion to `LinedBuffer` so the
