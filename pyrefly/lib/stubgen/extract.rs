@@ -1154,3 +1154,61 @@ fn expr_source_text(module_info: &Module, range: TextRange) -> String {
         text.to_owned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stubgen::emit::emit_stub;
+    use crate::test::util::TestEnv;
+
+    #[test]
+    fn test_stubgen_assignments_without_inferred_types() {
+        let (state, handle) = TestEnv::one(
+            "main",
+            "if False:\n    COMPUTED = object()\n    LITERAL = 1\n",
+        )
+        .to_state();
+        let transaction = state.transaction();
+        let handle = handle("main");
+        let answers = transaction.get_answers(&handle).unwrap();
+        let ast = transaction.get_ast(&handle).unwrap();
+        let module_info = transaction.get_module_info(&handle).unwrap();
+        let type_env = transaction.type_env(&handle);
+        let config = ExtractConfig {
+            include_private: false,
+            include_docstrings: false,
+        };
+        let Stmt::If(if_stmt) = &ast.body[0] else {
+            panic!("Expected an if statement");
+        };
+        // The binder omits this body. Extract it directly to test missing inferred types.
+        for (in_class, expected) in [
+            (
+                false,
+                "from _typeshed import Incomplete\n\nCOMPUTED: Incomplete\nLITERAL = 1\n",
+            ),
+            (
+                true,
+                "from typing import ClassVar\nfrom _typeshed import Incomplete\n\nCOMPUTED: ClassVar[Incomplete]\nLITERAL = 1\n",
+            ),
+        ] {
+            let mut ctx = ExtractionContext {
+                answers: &answers,
+                type_env: &type_env,
+                module_info: &module_info,
+                config: &config,
+                uses_incomplete: false,
+                typing_imports: BTreeSet::new(),
+                function_map: &HashMap::new(),
+                dunder_all: &None,
+            };
+            let items = extract_stmts(&if_stmt.body, &mut ctx, in_class, false);
+            let stub = ModuleStub {
+                items,
+                uses_incomplete: ctx.uses_incomplete,
+                typing_imports: ctx.typing_imports,
+            };
+            pretty_assertions::assert_str_eq!(expected, emit_stub(&stub));
+        }
+    }
+}
