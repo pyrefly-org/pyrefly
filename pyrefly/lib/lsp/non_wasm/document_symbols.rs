@@ -25,7 +25,7 @@ impl<'a> Transaction<'a> {
     /// When `limit_cell_idx` is `Some`, only symbols whose range falls within that
     /// notebook cell are returned (mirroring semantic-token cell filtering).
     #[allow(deprecated)] // The `deprecated` field
-    pub fn symbols(
+    pub(crate) fn symbols(
         &self,
         handle: &Handle,
         limit_cell_idx: Option<usize>,
@@ -278,7 +278,7 @@ fn recurse_stmt_adding_symbols(
     }
 }
 
-pub fn flatten_to_symbol_information(
+pub(crate) fn flatten_to_symbol_information(
     symbols: Vec<DocumentSymbol>,
     uri: &lsp_types::Uri,
 ) -> Vec<lsp_types::SymbolInformation> {

@@ -7,7 +7,11 @@
 
 use std::sync::Arc;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
+use pyrefly_types::class::Class;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::TypeParams;
 use ruff_text_size::Ranged;
@@ -21,16 +25,12 @@ use crate::binding::base_class::BaseClassGeneric;
 use crate::binding::base_class::BaseClassGenericKind;
 use crate::binding::binding::KeyLegacyTypeParam;
 use crate::binding::binding::KeyTParams;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::class::Class;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Calculate class type parameters in the case where we were able to predetermine
     /// syntactically (from looking at the base class expressions) that there are no legacy type variables.
-    pub fn calculate_class_tparams_no_legacy(
+    pub(crate) fn calculate_class_tparams_no_legacy(
         &self,
         name: &Identifier,
         scoped_type_params: Option<&TypeParams>,
@@ -40,7 +40,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.finalize_class_tparams(name.range, tparams, errors)
     }
 
-    pub fn calculate_class_tparams(
+    pub(crate) fn calculate_class_tparams(
         &self,
         name: &Identifier,
         scoped_type_params: Option<&TypeParams>,
@@ -153,7 +153,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///
     /// Returns the shared `Arc` rather than its contents, so a caller needing
     /// ownership can `dupe` it without the answer being cloned.
-    pub fn get_class_tparams<'b>(&'b self, class: &'b Class) -> Option<&'b Arc<TParams>> {
+    pub(crate) fn get_class_tparams<'b>(&'b self, class: &'b Class) -> Option<&'b Arc<TParams>> {
         if !class.has_tparams(self) {
             return None;
         }

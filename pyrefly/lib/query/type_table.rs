@@ -31,22 +31,22 @@ use pyrefly_util::lined_buffer::PythonASTRange;
 use serde::Serialize;
 use xxhash_rust::xxh64::Xxh64;
 
-use super::TypeShapeContext;
-use super::TypeShapeTrait;
-use super::literal_value_shape_name;
-use super::qname_to_string;
-use super::typed_dict_traits;
+use crate::query::TypeShapeContext;
+use crate::query::TypeShapeTrait;
+use crate::query::literal_value_shape_name;
+use crate::query::qname_to_string;
+use crate::query::typed_dict_traits;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocatedTypeTableRef {
-    pub location: PythonASTRange,
+    pub(crate) location: PythonASTRange,
     #[serde(rename = "type")]
-    pub type_index: usize,
+    pub(crate) type_index: usize,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum IndexedTypeShapeKind {
+pub(crate) enum IndexedTypeShapeKind {
     Named {
         name: String,
         args: Vec<usize>,
@@ -75,8 +75,8 @@ pub enum IndexedTypeShapeKind {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct SerializedTypeTableEntry {
     #[serde(flatten)]
-    pub kind: IndexedTypeShapeKind,
-    pub hash: u64,
+    pub(crate) kind: IndexedTypeShapeKind,
+    pub(crate) hash: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -96,7 +96,7 @@ pub(super) struct TypeTableBuilder {
 }
 
 impl TypeTableBuilder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
             seen: HashMap::new(),
@@ -122,7 +122,7 @@ impl TypeTableBuilder {
         self.entries[index].hash
     }
 
-    pub(super) fn into_type_table(self) -> Vec<SerializedTypeTableEntry> {
+    pub(crate) fn into_type_table(self) -> Vec<SerializedTypeTableEntry> {
         self.entries
             .into_iter()
             .map(|entry| SerializedTypeTableEntry {
@@ -452,7 +452,7 @@ pub(super) fn type_to_indexed_shape(
         Type::SuperInstance(super_instance) => {
             let (start_class, obj) = &**super_instance;
             let object = match obj {
-                SuperObj::Instance(class_type) | SuperObj::Class(class_type) => {
+                SuperObj::Instance(class_type, _) | SuperObj::Class(class_type, _) => {
                     Type::ClassType(class_type.clone())
                 }
             };

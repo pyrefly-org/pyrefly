@@ -229,7 +229,8 @@ impl<K: Ord, V> TaskHeap<K, V> {
         Ok(())
     }
 
-    pub fn work_without_cancellation(&self, f: impl FnMut(K, V)) {
+    #[cfg(test)]
+    fn work_without_cancellation(&self, f: impl FnMut(K, V)) {
         let _ = self.work(f);
     }
 }

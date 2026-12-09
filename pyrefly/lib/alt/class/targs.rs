@@ -8,10 +8,34 @@
 use std::sync::Arc;
 
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Required;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::gradual_size;
+use pyrefly_types::display::TypeDisplayContext;
 use pyrefly_types::function::Function;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::AnchorIndex;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedIdentity;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::QuantifiedOrigin;
+use pyrefly_types::quantified::TypeVarLike;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::Forall;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Substitution;
+use pyrefly_types::types::TArgs;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::commas_iter;
 use pyrefly_util::display::count;
 use pyrefly_util::prelude::SliceExt;
@@ -21,32 +45,11 @@ use ruff_text_size::TextRange;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::class::targs_cursor::TArgsCursor;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::shape::type_as_intvar_solution;
 use crate::solver::solver::QuantifiedHandle;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Required;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::literal::Lit;
-use crate::types::quantified::AnchorIndex;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::QuantifiedIdentity;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::QuantifiedOrigin;
-use crate::types::tuple::Tuple;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::types::Forall;
-use crate::types::types::Forallable;
-use crate::types::types::Substitution;
-use crate::types::types::TArgs;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 /// Format a generic entity for implicit-any error messages, e.g.
 /// `` class `Foo[T, *Ts]` `` (or `` class `Foo` `` when there are no tparams).
@@ -65,7 +68,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Silently promotes a Class to a ClassType, using default type arguments. It is up to the
     /// caller to ensure they are not calling this method on a TypedDict class, which should be
     /// promoted to TypedDict instead of ClassType.
-    pub fn promote_nontypeddict_silently_to_classtype(&self, cls: &Class) -> ClassType {
+    pub(crate) fn promote_nontypeddict_silently_to_classtype(&self, cls: &Class) -> ClassType {
         ClassType::new(
             cls.dupe(),
             self.get_class_tparams(cls)
@@ -140,7 +143,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// specialize(list, [int]) == list[int]
     /// promote(list) == list[Any]
     /// instantiate(list) == list[T]
-    pub fn specialize(
+    pub(crate) fn specialize(
         &self,
         cls: &Class,
         targs: Vec<Type>,
@@ -150,7 +153,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.specialize_impl(cls, targs, range, true, errors)
     }
 
-    pub fn specialize_in_base_class(
+    pub(crate) fn specialize_in_base_class(
         &self,
         cls: &Class,
         targs: Vec<Type>,
@@ -179,7 +182,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         forall.apply_targs(targs)
     }
 
-    pub fn specialize_forall(
+    pub(crate) fn specialize_forall(
         &self,
         forall: Forall<Forallable>,
         targs: Vec<Type>,
@@ -189,7 +192,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.specialize_forall_impl(forall, targs, range, true, errors)
     }
 
-    pub fn specialize_forall_in_base_class(
+    pub(crate) fn specialize_forall_in_base_class(
         &self,
         forall: Forall<Forallable>,
         targs: Vec<Type>,
@@ -212,7 +215,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// specialize(list, [int]) == list[int]
     /// promote(list) == list[Any]
     /// instantiate(list) == list[T]
-    pub fn promote(&self, cls: &Class, range: TextRange, errors: &ErrorCollector) -> Type {
+    pub(crate) fn promote(&self, cls: &Class, range: TextRange, errors: &ErrorCollector) -> Type {
         self.promote_impl(cls, range, errors, None)
     }
 
@@ -254,7 +257,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.type_of_instance(cls, targs)
     }
 
-    pub fn promote_forall(
+    pub(crate) fn promote_forall(
         &self,
         forall: Forall<Forallable>,
         range: TextRange,
@@ -279,7 +282,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Version of `promote` that does not potentially raise errors.
     /// Should only be used for unusual scenarios.
-    pub fn promote_silently(&self, cls: &Class) -> Type {
+    pub(crate) fn promote_silently(&self, cls: &Class) -> Type {
         let targs = self
             .get_class_tparams(cls)
             .map_or_else(TArgs::default, |tparams| {
@@ -308,11 +311,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// specialize(list, [int]) == list[int]
     /// promote(list) == list[Any]
     /// instantiate(list) == list[T]
-    pub fn instantiate(&self, cls: &Class) -> Type {
+    pub(crate) fn instantiate(&self, cls: &Class) -> Type {
         self.type_of_instance(cls, self.targs_of_tparams(cls))
     }
 
-    pub fn instantiate_type_var_tuple(&self) -> (TParams, Type) {
+    pub(crate) fn instantiate_type_var_tuple(&self) -> (TParams, Type) {
         // Synthetic quantified with no user-visible source location. The anchor is
         // TextRange::default() as a sentinel for "no source position". Alpha-equivalence
         // in TypeEqCtx handles pairing with other synthetic quantifieds correctly.
@@ -336,7 +339,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         (tparams, tuple_ty)
     }
 
-    pub fn instantiate_unbounded_tuple(&self) -> (TParams, Type) {
+    pub(crate) fn instantiate_unbounded_tuple(&self) -> (TParams, Type) {
         // Synthetic quantified with no user-visible source location. The anchor is
         // TextRange::default() as a sentinel for "no source position". Alpha-equivalence
         // in TypeEqCtx handles pairing with other synthetic quantifieds correctly.
@@ -362,12 +365,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// classes, this is the type of an instance of this class. Unless you specifically need the
     /// ClassType inside the Type and know you don't have a TypedDict, you should instead use
     /// AnswersSolver::instantiate() to get an instance type.
-    pub fn as_class_type_unchecked(&self, class: &Class) -> ClassType {
+    pub(crate) fn as_class_type_unchecked(&self, class: &Class) -> ClassType {
         ClassType::new(class.dupe(), self.targs_of_tparams(class))
     }
 
     /// Instantiates a class or typed dictionary with fresh variables for its type parameters.
-    pub fn instantiate_fresh_class(&self, cls: &Class) -> (QuantifiedHandle, Type) {
+    pub(crate) fn instantiate_fresh_class(&self, cls: &Class) -> (QuantifiedHandle, Type) {
         let ty = self.instantiate(cls);
         match self.get_class_tparams(cls) {
             Some(tparams) => self
@@ -377,12 +380,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn instantiate_fresh_forall(&self, forall: Forall<Forallable>) -> (QuantifiedHandle, Type) {
+    pub(crate) fn instantiate_fresh_forall(
+        &self,
+        forall: Forall<Forallable>,
+    ) -> (QuantifiedHandle, Type) {
         self.solver()
             .fresh_quantified(&forall.tparams, forall.body.as_type(), self.uniques, self)
     }
 
-    pub fn instantiate_fresh_function(
+    pub(crate) fn instantiate_fresh_function(
         &self,
         tparams: &TParams,
         func: Function,
@@ -400,7 +406,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn instantiate_fresh_callable(
+    pub(crate) fn instantiate_fresh_callable(
         &self,
         tparams: &TParams,
         c: Callable,
@@ -709,7 +715,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         "`ParamSpec` cannot be used for type parameter".to_owned(),
                     )
                 } else {
-                    let restriction = param.restriction(self);
                     // Match the cheap `arg` literal shape before materializing the
                     // parameter's upper bound, so only an integer literal argument
                     // pays for computing the bound.
@@ -724,35 +729,78 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         } else {
                             arg.clone()
                         };
-                    if validate_restriction && restriction.is_restricted() {
-                        let tcc = &|| {
-                            TypeCheckContext::of_kind(TypeCheckKind::TypeVarSpecialization(
-                                param.name().clone(),
-                            ))
-                        };
-                        // In a legacy type alias, one old-style TypeVar can be specialized with
-                        // another, which we handle by checking their upper bounds against each other.
-                        let arg_for_check = {
-                            let arg = arg.clone();
-                            arg.transform(&mut |x| match x {
-                                Type::TypeVar(tv) => {
-                                    *x = tv.upper_bound(self, self.heap);
-                                }
-                                Type::TypeLevelDslCall(call) => {
-                                    *x = call.type_for_generic_bound_check(self)
-                                }
-                                _ => {}
-                            })
-                        };
-                        self.check_type(
-                            &arg_for_check,
-                            &param.upper_bound(self, self.heap),
-                            range,
-                            errors,
-                            tcc,
-                        );
+                    if validate_restriction {
+                        self.validate_restriction(&arg, param, range, errors);
                     }
                     arg
+                }
+            }
+        }
+    }
+
+    fn validate_restriction(
+        &self,
+        arg: &Type,
+        param: &Quantified,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) {
+        let tcc = &|| {
+            TypeCheckContext::of_kind(TypeCheckKind::TypeVarSpecialization(param.name().clone()))
+        };
+        // In a legacy type alias, one old-style TypeVar can be specialized with
+        // another, which we handle by checking their upper bounds against each other.
+        let arg_for_check = || {
+            let arg = arg.clone();
+            arg.transform(&mut |x| match x {
+                Type::TypeVar(tv) => {
+                    *x = tv.upper_bound(self, self.heap);
+                }
+                Type::TypeLevelDslCall(call) => *x = call.type_for_generic_bound_check(self),
+                _ => {}
+            })
+        };
+        match param.restriction(self) {
+            Restriction::Unrestricted => {}
+            Restriction::Bound(_) | Restriction::ShapeExtension(_) => {
+                self.check_type(
+                    &arg_for_check(),
+                    &param.upper_bound(self, self.heap),
+                    range,
+                    errors,
+                    tcc,
+                );
+            }
+            Restriction::Constraints(cs) => {
+                let is_constraint = |ty: &Type| cs.iter().any(|c| self.is_consistent(ty, c));
+                // A type variable argument can later be specialized to any of its own
+                // constraints, so each of them must be one of `cs`. A bounded or unrestricted
+                // type variable can be specialized to a subtype of a constraint, so it is invalid.
+                let has_valid_constraints = |restriction: &Restriction| {
+                    matches!(restriction, Restriction::Constraints(arg_cs)
+                        if arg_cs.iter().all(is_constraint))
+                };
+                let is_valid = match arg {
+                    Type::TypeVar(tv) => has_valid_constraints(tv.restriction(self)),
+                    Type::Quantified(q) => has_valid_constraints(q.restriction(self)),
+                    _ => is_constraint(&arg_for_check()),
+                };
+                if !is_valid {
+                    let cs = cs.map(|c| self.for_display(c.clone()));
+                    let arg = self.for_display(arg.clone());
+                    let ctx =
+                        TypeDisplayContext::new(self, &cs.iter().chain([&arg]).collect::<Vec<_>>());
+                    self.error(
+                        errors,
+                        range,
+                        ErrorKind::BadSpecialization,
+                        format!(
+                            "Expected one of constraints {} of type variable `{}`, got `{}`",
+                            commas_iter(|| cs.iter().map(|c| format!("`{}`", ctx.display(c)))),
+                            param.name(),
+                            ctx.display(&arg)
+                        ),
+                    );
                 }
             }
         }

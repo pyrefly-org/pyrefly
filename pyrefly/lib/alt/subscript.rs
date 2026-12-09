@@ -6,12 +6,14 @@
  */
 
 use num_traits::ToPrimitive;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::lit_int::LitInt;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::tuple::Tuple;
+use pyrefly_types::types::Type;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprSlice;
 use ruff_text_size::Ranged;
@@ -20,14 +22,12 @@ use ruff_text_size::TextRange;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
-use crate::types::types::Type;
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// When indexing/slicing tuples with literals, try to infer a more precise type
-    pub fn infer_tuple_subscript(
+    pub(crate) fn infer_tuple_subscript(
         &self,
         tuple: Tuple,
         index: &Expr,
@@ -61,7 +61,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn infer_int_tuple_subscript(
+    pub(crate) fn infer_int_tuple_subscript(
         &self,
         int_tuple: &IntTuple,
         index: &Expr,
@@ -424,7 +424,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn subscript_str_literal(
+    pub(crate) fn subscript_str_literal(
         &self,
         value: &str,
         base_type: &Type,
@@ -609,7 +609,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn subscript_bytes_literal(
+    pub(crate) fn subscript_bytes_literal(
         &self,
         bytes: &[u8],
         index_expr: &Expr,

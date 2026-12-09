@@ -33,7 +33,7 @@ use crate::error_kind::Severity;
 ///         }
 ///     },
 /// );
-pub fn visit_ini_sections<F, P>(ini: &Ini, section_filter: F, mut section_processor: P)
+pub(crate) fn visit_ini_sections<F, P>(ini: &Ini, section_filter: F, mut section_processor: P)
 where
     F: Fn(&str) -> bool,
     P: FnMut(&str, &Ini),
@@ -46,7 +46,7 @@ where
 }
 
 /// Convert a comma-separated string to a vector of strings
-pub fn string_to_array(value: &Option<String>) -> Vec<String> {
+pub(crate) fn string_to_array(value: &Option<String>) -> Vec<String> {
     match value {
         Some(value) => value
             .split(',')
@@ -58,7 +58,7 @@ pub fn string_to_array(value: &Option<String>) -> Vec<String> {
 }
 
 /// Get a boolean value from the config, with a default value if not present
-pub fn get_bool_or_default(config: &Ini, section: &str, key: &str) -> bool {
+pub(crate) fn get_bool_or_default(config: &Ini, section: &str, key: &str) -> bool {
     config
         .getboolcoerce(section, key)
         .ok()
@@ -94,7 +94,7 @@ pub fn get_bool_or_default(config: &Ini, section: &str, key: &str) -> bool {
 /// other environment variables are left as-is. Unlike mypy (which expands them
 /// per run) a migrated config is checked in, so they have no portable
 /// migration-time meaning.
-pub fn expand_config_file_dir(path: &str) -> String {
+pub(crate) fn expand_config_file_dir(path: &str) -> String {
     let rest = match path.strip_prefix("$MYPY_CONFIG_FILE_DIR") {
         Some(rest) => rest,
         None => return path.to_owned(),
@@ -117,20 +117,20 @@ pub fn expand_config_file_dir(path: &str) -> String {
 }
 
 #[derive(Default)]
-pub struct MypyErrorConfigFlags {
-    pub warn_return_any: bool,
-    pub warn_redundant_casts: bool,
-    pub disallow_untyped_defs: bool,
-    pub disallow_incomplete_defs: bool,
-    pub disallow_any_generics: bool,
-    pub disallow_any_explicit: bool,
-    pub strict: bool,
-    pub report_deprecated_as_note: bool,
-    pub allow_redefinition: bool,
+pub(crate) struct MypyErrorConfigFlags {
+    pub(crate) warn_return_any: bool,
+    pub(crate) warn_redundant_casts: bool,
+    pub(crate) disallow_untyped_defs: bool,
+    pub(crate) disallow_incomplete_defs: bool,
+    pub(crate) disallow_any_generics: bool,
+    pub(crate) disallow_any_explicit: bool,
+    pub(crate) strict: bool,
+    pub(crate) report_deprecated_as_note: bool,
+    pub(crate) allow_redefinition: bool,
 }
 
 /// Create an error config from disable and enable error codes
-pub fn make_error_config(
+pub(crate) fn make_error_config(
     mypy_error_config_flags: Option<MypyErrorConfigFlags>,
     disables: Vec<String>,
     enables: Vec<String>,

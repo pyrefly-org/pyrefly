@@ -108,7 +108,7 @@ pub static GENERATED_FILE_CONFIG_OVERRIDE: LazyLock<
 
 /// One or more path patterns that select a sub-config.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct SubConfigMatches {
+pub(crate) struct SubConfigMatches {
     first: Glob,
     rest: Vec<Glob>,
 }
@@ -185,9 +185,9 @@ impl<'de> Deserialize<'de> for SubConfigMatches {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize, Clone)]
 pub struct SubConfig {
-    pub matches: SubConfigMatches,
+    pub(crate) matches: SubConfigMatches,
     #[serde(flatten)]
-    pub settings: ConfigBase,
+    pub(crate) settings: ConfigBase,
 }
 
 impl SubConfig {
@@ -231,14 +231,14 @@ pub struct ResolvedConfigs(Arc<RwLock<SmallMap<ResolvedConfigKey, Arc<ResolvedCo
 #[serde(rename_all = "kebab-case")]
 pub struct CoverageConfig {
     /// Takes precedence over `project_includes` when set.
-    pub includes: Option<Globs>,
+    pub(crate) includes: Option<Globs>,
 
     /// Takes precedence over `project_excludes` when set; `--project-excludes` still wins.
-    pub excludes: Option<Globs>,
+    pub(crate) excludes: Option<Globs>,
 
     /// Any unknown config items
     #[serde(default, flatten)]
-    pub(crate) extras: ExtraConfigs,
+    extras: ExtraConfigs,
 }
 
 impl CoverageConfig {
@@ -562,7 +562,7 @@ impl FallbackSearchPath {
         }
     }
 
-    pub fn repr_for_directory(&self, directory: Option<&Path>) -> String {
+    fn repr_for_directory(&self, directory: Option<&Path>) -> String {
         match (self, directory) {
             (Self::Explicit(paths), _) => format!("{:?}", **paths),
             (Self::DirectoryRelative(c), Some(start)) => format!("{:?}", &**c.get_ancestors(start)),
@@ -1177,9 +1177,9 @@ impl ConfigFile {
 
 impl ConfigFile {
     pub const PYREFLY_FILE_NAME: &str = "pyrefly.toml";
-    pub const PYREFLY_HIDDEN_FILE_NAME: &str = ".pyrefly.toml";
+    const PYREFLY_HIDDEN_FILE_NAME: &str = ".pyrefly.toml";
     pub const PYPROJECT_FILE_NAME: &str = "pyproject.toml";
-    pub const CONFIG_FILE_NAMES: &[&str] = &[
+    pub(crate) const CONFIG_FILE_NAMES: &[&str] = &[
         Self::PYREFLY_FILE_NAME,
         Self::PYREFLY_HIDDEN_FILE_NAME,
         Self::PYPROJECT_FILE_NAME,
@@ -1199,7 +1199,7 @@ impl ConfigFile {
 
     /// Files that don't contain pyrefly-specific config information but indicate that we're at the
     /// root of a Python project, which should be added to the search path.
-    pub const ADDITIONAL_ROOT_FILE_NAMES: &[&str] = &["mypy.ini", "pyrightconfig.json"];
+    pub(crate) const ADDITIONAL_ROOT_FILE_NAMES: &[&str] = &["mypy.ini", "pyrightconfig.json"];
 
     /// Typeshed's own record of which Python versions each stdlib module exists on, at the root
     /// of a typeshed's `stdlib/` directory.
@@ -1262,7 +1262,7 @@ impl ConfigFile {
         .unwrap_or_else(|_| Globs::empty())
     }
 
-    pub fn default_true() -> bool {
+    pub(crate) fn default_true() -> bool {
         true
     }
 
@@ -1276,7 +1276,7 @@ impl ConfigFile {
         self.python_environment.python_version.unwrap()
     }
 
-    pub fn python_platform(&self) -> &PythonPlatform {
+    pub(crate) fn python_platform(&self) -> &PythonPlatform {
         // we can use unwrap here, because the value in the root config must
         // be set in `ConfigFile::configure()`.
         self.python_environment.python_platform.as_ref().unwrap()
@@ -1300,7 +1300,7 @@ impl ConfigFile {
 
     /// Explicit search paths from CLI args and config file, excluding the
     /// heuristic import_root.
-    pub fn explicit_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+    fn explicit_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         self.search_path_from_args
             .iter()
             .chain(self.search_path_from_file.iter())
@@ -1314,7 +1314,7 @@ impl ConfigFile {
     }
 
     /// The heuristic import_root, if search path heuristics are enabled.
-    pub fn heuristic_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+    fn heuristic_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         if self.disable_search_path_heuristics {
             None.iter()
         } else {
@@ -1325,7 +1325,7 @@ impl ConfigFile {
     /// The fallback search path, if search path heuristics are enabled. Module naming, import
     /// lookup, and the import lookup path in errors read the fallback search path through this
     /// method, so they agree on when it applies.
-    pub fn heuristic_fallback_search_path(&self) -> Option<&FallbackSearchPath> {
+    fn heuristic_fallback_search_path(&self) -> Option<&FallbackSearchPath> {
         (!self.disable_search_path_heuristics).then_some(&self.fallback_search_path)
     }
 
@@ -1492,6 +1492,22 @@ impl ConfigFile {
         )
     }
 
+    /// Whether `replace-imports-with-any` or `replace-untyped-imports-with-any` has any pattern
+    /// configured for `path`.
+    #[expect(dead_code, reason = "preparatory plumbing for an upcoming commit")]
+    pub(crate) fn has_import_replacements(&self, path: Option<&ModulePath>) -> bool {
+        let resolved = match path {
+            Some(path) => self.resolved(path),
+            None => self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]),
+        };
+        !ConfigBase::get_replace_imports_with_any(&resolved.settings)
+            .expect(RESOLVED_SETTING)
+            .is_empty()
+            || !ConfigBase::get_replace_untyped_imports_with_any(&resolved.settings)
+                .expect(RESOLVED_SETTING)
+                .is_empty()
+    }
+
     /// Whether to use shape comments and shape-stub packages throughout this project.
     pub fn use_shape_comments_and_stubs(&self) -> bool {
         self.use_shape_comments_and_stubs
@@ -1582,7 +1598,7 @@ impl ConfigFile {
             .expect(RESOLVED_SETTING)
     }
 
-    pub fn enabled_ignores(&self, path: &ModulePath) -> SmallSet<Tool> {
+    pub(crate) fn enabled_ignores(&self, path: &ModulePath) -> SmallSet<Tool> {
         self.resolved(path)
             .settings
             .enabled_ignores
@@ -1590,7 +1606,7 @@ impl ConfigFile {
             .expect(RESOLVED_SETTING)
     }
 
-    pub fn type_ignore_unknown_tag_behavior(
+    pub(crate) fn type_ignore_unknown_tag_behavior(
         &self,
         path: &ModulePath,
     ) -> TypeIgnoreUnknownTagBehavior {
@@ -2824,7 +2840,7 @@ impl Display for ConfigFile {
 }
 
 /// Returns an error if the path is definitely invalid.
-pub fn validate_path(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn validate_path(path: &Path) -> anyhow::Result<()> {
     match path.try_exists() {
         Ok(true) => Ok(()),
         Err(err) => {

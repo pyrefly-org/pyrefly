@@ -41,7 +41,7 @@ pub struct ModuleName(Intern<String>);
 /// Indicates whether a module name was found on the guaranteed search path
 /// or via fallback heuristics.
 #[derive(Clone, Dupe, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ModuleNameKind {
+pub(crate) enum ModuleNameKind {
     /// A module name found on the normal, configured search path.
     /// This is reliable for determining project structure.
     Guaranteed,
@@ -111,11 +111,6 @@ impl ModuleNameWithKind {
     /// Get the underlying module name, regardless of whether it's guaranteed or fallback.
     pub fn name(&self) -> ModuleName {
         self.name
-    }
-
-    /// Get the kind of this module name (Guaranteed or Fallback).
-    pub fn kind(&self) -> ModuleNameKind {
-        self.kind
     }
 
     /// Returns true if this module name was created using fallback heuristics.
@@ -213,10 +208,6 @@ impl ModuleName {
         Self::from_str("types")
     }
 
-    pub fn warnings() -> Self {
-        Self::from_str("warnings")
-    }
-
     pub fn collections() -> Self {
         Self::from_str("collections")
     }
@@ -249,20 +240,8 @@ impl ModuleName {
         Self::from_str("string.templatelib")
     }
 
-    pub fn pydantic() -> Self {
-        Self::from_str("pydantic.main")
-    }
-
     pub fn pydantic_package() -> Self {
         Self::from_str("pydantic")
-    }
-
-    pub fn pydantic_settings() -> Self {
-        Self::from_str("pydantic_settings.main")
-    }
-
-    pub fn pydantic_root_model() -> Self {
-        Self::from_str("pydantic.root_model")
     }
 
     pub fn pydantic_dataclasses() -> Self {
@@ -271,10 +250,6 @@ impl ModuleName {
 
     pub fn pydantic_alias_generators() -> Self {
         Self::from_str("pydantic.alias_generators")
-    }
-
-    pub fn django_models_enums() -> Self {
-        Self::from_str("django.db.models.enums")
     }
 
     pub fn attr() -> Self {
@@ -297,32 +272,8 @@ impl ModuleName {
         Self::from_str("django.db.models.fields")
     }
 
-    pub fn django_models_fields_related() -> Self {
-        Self::from_str("django.db.models.fields.related")
-    }
-
     pub fn django_models_fields_related_descriptors() -> Self {
         Self::from_str("django.db.models.fields.related_descriptors")
-    }
-
-    pub fn django_utils_functional() -> Self {
-        Self::from_str("django.utils.functional")
-    }
-
-    pub fn factory_base() -> Self {
-        Self::from_str("factory.base")
-    }
-
-    pub fn marshmallow_schema() -> Self {
-        Self::from_str("marshmallow.schema")
-    }
-
-    pub fn rest_framework_fields() -> Self {
-        Self::from_str("rest_framework.fields")
-    }
-
-    pub fn rest_framework_serializers() -> Self {
-        Self::from_str("rest_framework.serializers")
     }
 
     pub fn pydantic_types() -> Self {

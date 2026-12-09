@@ -62,26 +62,22 @@ impl<T> RwLock<T> {
 }
 
 #[derive(Debug, Default)]
-pub struct Condvar(sync::Condvar);
+pub(crate) struct Condvar(sync::Condvar);
 
 impl Condvar {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(sync::Condvar::new())
     }
 
-    pub fn notify_one(&self) {
+    pub(crate) fn notify_one(&self) {
         self.0.notify_one();
     }
 
-    pub fn notify_all(&self) {
+    pub(crate) fn notify_all(&self) {
         self.0.notify_all();
     }
 
-    pub fn wait<'a, T>(&self, guard: sync::MutexGuard<'a, T>) -> sync::MutexGuard<'a, T> {
-        self.0.wait(guard).unwrap()
-    }
-
-    pub fn wait_while<'a, T, F>(
+    pub(crate) fn wait_while<'a, T, F>(
         &self,
         guard: sync::MutexGuard<'a, T>,
         condition: F,
@@ -92,15 +88,7 @@ impl Condvar {
         self.0.wait_while(guard, condition).unwrap()
     }
 
-    pub fn wait_timeout<'a, T>(
-        &self,
-        guard: sync::MutexGuard<'a, T>,
-        duration: std::time::Duration,
-    ) -> (sync::MutexGuard<'a, T>, sync::WaitTimeoutResult) {
-        self.0.wait_timeout(guard, duration).unwrap()
-    }
-
-    pub fn wait_timeout_while<'a, T>(
+    fn wait_timeout_while<'a, T>(
         &self,
         guard: sync::MutexGuard<'a, T>,
         duration: std::time::Duration,

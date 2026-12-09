@@ -20,14 +20,16 @@
 //! directory they point at, so they share [`index_project`] and
 //! [`report_indexed_memory`] and supply the root.
 
+#![warn(unreachable_pub)]
+
 use std::env::set_current_dir;
 use std::fs::read_to_string;
 use std::path::Path;
 
-use pyrefly::commands::check::Handles;
-use pyrefly::commands::files::FilesArgs;
-use pyrefly::state::require::Require;
-use pyrefly::state::state::State;
+use pyrefly::library::library::library::library::FilesArgs;
+use pyrefly::library::library::library::library::Handles;
+use pyrefly::library::library::library::library::Require;
+use pyrefly::library::library::library::library::State;
 use pyrefly_config::args::ConfigOverrideArgs;
 use pyrefly_util::thread_pool::ThreadCount;
 

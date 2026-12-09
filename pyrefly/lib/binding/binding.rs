@@ -18,19 +18,42 @@ use pyrefly_derive::VisitMut;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::dunder;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
+use pyrefly_types::annotation::Annotation;
+use pyrefly_types::class::AttrsFieldSpecifierKind;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassDefId;
 use pyrefly_types::declaration::DeclarationId;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::equality::TypeEq;
+use pyrefly_types::equality::TypeEqCtx;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::function::Deprecation;
+use pyrefly_types::function::FuncDefIndex;
+use pyrefly_types::globals::ImplicitGlobal;
 use pyrefly_types::heap::TypeHeap;
+use pyrefly_types::quantified::AnchorIndex;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedIdentity;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::TParamDecl;
 use pyrefly_types::sentinel::SentinelName;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::stdlib::Stdlib;
 use pyrefly_types::type_alias::TypeAlias;
 use pyrefly_types::type_alias::TypeAliasIndex;
+use pyrefly_types::type_info::JoinStyle;
+use pyrefly_types::type_info::TypeInfo;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::assert_bytes;
 use pyrefly_util::assert_words;
 use pyrefly_util::display::DisplayWith;
@@ -91,32 +114,9 @@ use crate::binding::scope::is_constant_name;
 use crate::binding::shape_type::TypeParameterBound;
 use crate::binding::table::TableKeyed;
 use crate::export::special::SpecialExport;
-use crate::module::module_info::ModuleInfo;
 use crate::state::state::ClassRead;
 use crate::state::state::ClassReadLog;
 use crate::state::state::ModuleChanges;
-use crate::types::annotation::Annotation;
-use crate::types::class::AttrsFieldSpecifierKind;
-use crate::types::class::Class;
-use crate::types::class::ClassDefId;
-use crate::types::env::TypeEnv;
-use crate::types::equality::TypeEq;
-use crate::types::equality::TypeEqCtx;
-use crate::types::function::FuncDefIndex;
-use crate::types::globals::ImplicitGlobal;
-use crate::types::quantified::AnchorIndex;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedIdentity;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::TParamDecl;
-use crate::types::stdlib::Stdlib;
-use crate::types::type_info::JoinStyle;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::type_var::Restriction;
-use crate::types::types::AnyStyle;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 assert_words!(Key, 2);
 assert_bytes!(KeyExpect, 12);
@@ -152,7 +152,7 @@ assert_words!(BindingExpect, 8);
 assert_words!(BindingTypeAlias, 6);
 assert_words!(BindingAnnotation, 11);
 assert_words!(BindingClass, 10);
-assert_words!(BindingTParams, 10);
+assert_words!(BindingTParams, 9);
 assert_words!(BindingClassBaseType, 3);
 assert_words!(BindingClassMetadata, 11);
 assert_words!(BindingDjangoRelations, 2);
@@ -170,7 +170,7 @@ assert_bytes!(BindingDecoratedFunction, 24);
 assert_words!(BindingUndecoratedFunction, 16);
 
 #[derive(Clone, Dupe, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AnyIdx {
+pub(crate) enum AnyIdx {
     Key(Idx<Key>),
     KeyExpect(Idx<KeyExpect>),
     KeyTypeAlias(Idx<KeyTypeAlias>),
@@ -425,7 +425,7 @@ impl DisplayWith<Bindings> for AnyIdx {
 /// A type-erased exported key, used for fine-grained dependency tracking.
 /// Unlike `AnyIdx`, this stores the key itself rather than an index into a bindings table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum AnyExportedKey {
+pub(crate) enum AnyExportedKey {
     KeyTParams(KeyTParams),
     KeyClassBaseType(KeyClassBaseType),
     KeyClassField(KeyClassField),
@@ -448,7 +448,7 @@ pub enum AnyExportedKey {
 /// Any key that sets `EXPORTED` to `true` should not include positions
 /// Incremental updates depend on knowing when a file's exports changed, which uses equality between exported keys
 /// Moving code around should not cause all dependencies to be re-checked
-pub trait Keyed: Hash + Eq + Clone + DisplayWith<ModuleInfo> + Debug + 'static {
+pub(crate) trait Keyed: Hash + Eq + Clone + DisplayWith<Module> + Debug + 'static {
     const EXPORTED: bool = false;
     type Value: Debug + DisplayWith<Bindings>;
     type Answer: Clone
@@ -495,8 +495,24 @@ pub trait Keyed: Hash + Eq + Clone + DisplayWith<ModuleInfo> + Debug + 'static {
 
 /// Should be equivalent to Keyed<EXPORTED=true>.
 /// Once `associated_const_equality` is stabilised, can switch to that.
-pub trait Exported: Keyed {
-    fn to_anykey(&self) -> AnyExportedKey;
+pub(crate) trait Exported: Keyed {
+    fn to_anykey(&self) -> AnyExportedKey {
+        self.try_to_anykey()
+            .expect("an exported key converts to an `AnyExportedKey`")
+    }
+}
+
+/// Implements `Keyed::range_with` with the body of a closure whose parameters name the index of
+/// the key and the bindings.
+macro_rules! range_with {
+    (|$idx:ident, $bindings:ident| $body:expr) => {
+        fn range_with($idx: Idx<Self>, $bindings: &Bindings) -> TextRange
+        where
+            BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
+        {
+            $body
+        }
+    };
 }
 
 impl Keyed for Key {
@@ -505,12 +521,7 @@ impl Keyed for Key {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::Key(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyExpect {
     type Value = BindingExpect;
@@ -518,12 +529,7 @@ impl Keyed for KeyExpect {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyExpect(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyTypeAlias {
     const EXPORTED: bool = true;
@@ -532,37 +538,25 @@ impl Keyed for KeyTypeAlias {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyTypeAlias(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
+    range_with!(|idx, bindings| {
         match bindings.get(idx) {
             BindingTypeAlias::Legacy { range, .. }
             | BindingTypeAlias::Scoped { range, .. }
             | BindingTypeAlias::TypeAliasType { range, .. } => *range,
         }
-    }
+    });
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyTypeAlias(self.clone()))
     }
 }
-impl Exported for KeyTypeAlias {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyTypeAlias(self.clone())
-    }
-}
+impl Exported for KeyTypeAlias {}
 impl Keyed for KeyClassChecks {
     type Value = BindingClassChecks;
     type Answer = EmptyAnswer;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassChecks(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
 }
 impl Keyed for KeyClass {
     type Value = BindingClass;
@@ -570,12 +564,7 @@ impl Keyed for KeyClass {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClass(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyTParams {
     const EXPORTED: bool = true;
@@ -584,21 +573,12 @@ impl Keyed for KeyTParams {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyTParams(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).name.range()
-    }
+    range_with!(|idx, bindings| bindings.get(idx).name.range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyTParams(self.clone()))
     }
 }
-impl Exported for KeyTParams {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyTParams(self.clone())
-    }
-}
+impl Exported for KeyTParams {}
 impl Keyed for KeyClassBaseType {
     const EXPORTED: bool = true;
     type Value = BindingClassBaseType;
@@ -606,21 +586,12 @@ impl Keyed for KeyClassBaseType {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassBaseType(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassBaseType(self.clone()))
     }
 }
-impl Exported for KeyClassBaseType {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassBaseType(self.clone())
-    }
-}
+impl Exported for KeyClassBaseType {}
 impl Keyed for KeyClassField {
     const EXPORTED: bool = true;
     type Value = BindingClassField;
@@ -628,21 +599,12 @@ impl Keyed for KeyClassField {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassField(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).range
-    }
+    range_with!(|idx, bindings| bindings.get(idx).range);
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassField(self.clone()))
     }
 }
-impl Exported for KeyClassField {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassField(self.clone())
-    }
-}
+impl Exported for KeyClassField {}
 impl Keyed for KeyClassSynthesizedFields {
     const EXPORTED: bool = true;
     type Value = BindingClassSynthesizedFields;
@@ -650,12 +612,7 @@ impl Keyed for KeyClassSynthesizedFields {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassSynthesizedFields(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassSynthesizedFields(self.clone()))
     }
@@ -684,11 +641,7 @@ impl Keyed for KeyClassSynthesizedFields {
         changed.0.classes.extend(fields);
     }
 }
-impl Exported for KeyClassSynthesizedFields {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassSynthesizedFields(self.clone())
-    }
-}
+impl Exported for KeyClassSynthesizedFields {}
 impl Keyed for KeyVariance {
     const EXPORTED: bool = true;
     type Value = BindingVariance;
@@ -696,21 +649,12 @@ impl Keyed for KeyVariance {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyVariance(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_key).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_key).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyVariance(self.clone()))
     }
 }
-impl Exported for KeyVariance {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyVariance(self.clone())
-    }
-}
+impl Exported for KeyVariance {}
 impl Keyed for KeyExport {
     const EXPORTED: bool = true;
     type Value = BindingExport;
@@ -718,33 +662,19 @@ impl Keyed for KeyExport {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyExport(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).key_idx()).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).key_idx()).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyExport(self.clone()))
     }
 }
-impl Exported for KeyExport {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyExport(self.clone())
-    }
-}
+impl Exported for KeyExport {}
 impl Keyed for KeyDecorator {
     type Value = BindingDecorator;
     type Answer = Decorator;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyDecorator(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyDecoratedFunction {
     type Value = BindingDecoratedFunction;
@@ -752,12 +682,7 @@ impl Keyed for KeyDecoratedFunction {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyDecoratedFunction(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyUndecoratedFunction {
     type Value = BindingUndecoratedFunction;
@@ -765,12 +690,7 @@ impl Keyed for KeyUndecoratedFunction {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyUndecoratedFunction(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyAnnotation {
     type Value = BindingAnnotation;
@@ -778,12 +698,7 @@ impl Keyed for KeyAnnotation {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyAnnotation(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyClassDeprecation {
     const EXPORTED: bool = true;
@@ -792,22 +707,15 @@ impl Keyed for KeyClassDeprecation {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassDeprecation(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
+    range_with!(|idx, bindings| {
         let metadata = bindings.get(bindings.get(idx).class_metadata_idx);
         bindings.idx_to_key(metadata.class_idx).range()
-    }
+    });
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassDeprecation(self.clone()))
     }
 }
-impl Exported for KeyClassDeprecation {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassDeprecation(self.clone())
-    }
-}
+impl Exported for KeyClassDeprecation {}
 
 impl Keyed for KeyClassMetadata {
     const EXPORTED: bool = true;
@@ -816,21 +724,12 @@ impl Keyed for KeyClassMetadata {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassMetadata(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassMetadata(self.clone()))
     }
 }
-impl Exported for KeyClassMetadata {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassMetadata(self.clone())
-    }
-}
+impl Exported for KeyClassMetadata {}
 impl Keyed for KeyDjangoRelations {
     const EXPORTED: bool = true;
     type Value = BindingDjangoRelations;
@@ -838,21 +737,12 @@ impl Keyed for KeyDjangoRelations {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyDjangoRelations(idx)
     }
-    fn range_with(_idx: Idx<Self>, _bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        TextRange::default()
-    }
+    range_with!(|_idx, _bindings| TextRange::default());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyDjangoRelations(self.clone()))
     }
 }
-impl Exported for KeyDjangoRelations {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyDjangoRelations(self.clone())
-    }
-}
+impl Exported for KeyDjangoRelations {}
 impl Keyed for KeyClassMro {
     const EXPORTED: bool = true;
     type Value = BindingClassMro;
@@ -860,21 +750,12 @@ impl Keyed for KeyClassMro {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassMro(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassMro(self.clone()))
     }
 }
-impl Exported for KeyClassMro {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassMro(self.clone())
-    }
-}
+impl Exported for KeyClassMro {}
 impl Keyed for KeyClassDisjointBase {
     const EXPORTED: bool = true;
     type Value = BindingClassDisjointBase;
@@ -882,21 +763,12 @@ impl Keyed for KeyClassDisjointBase {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyClassDisjointBase(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassDisjointBase(self.clone()))
     }
 }
-impl Exported for KeyClassDisjointBase {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyClassDisjointBase(self.clone())
-    }
-}
+impl Exported for KeyClassDisjointBase {}
 impl Keyed for KeyAbstractClassCheck {
     const EXPORTED: bool = true;
     type Value = BindingAbstractClassCheck;
@@ -904,21 +776,12 @@ impl Keyed for KeyAbstractClassCheck {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyAbstractClassCheck(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(bindings.get(idx).class_idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(bindings.get(idx).class_idx).range());
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyAbstractClassCheck(self.clone()))
     }
 }
-impl Exported for KeyAbstractClassCheck {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyAbstractClassCheck(self.clone())
-    }
-}
+impl Exported for KeyAbstractClassCheck {}
 impl Keyed for KeyTParamRestriction {
     const EXPORTED: bool = true;
     type Value = BindingTParamRestriction;
@@ -926,21 +789,12 @@ impl Keyed for KeyTParamRestriction {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyTParamRestriction(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).range
-    }
+    range_with!(|idx, bindings| bindings.get(idx).range);
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyTParamRestriction(self.clone()))
     }
 }
-impl Exported for KeyTParamRestriction {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyTParamRestriction(self.clone())
-    }
-}
+impl Exported for KeyTParamRestriction {}
 impl Keyed for KeyTParamDefault {
     const EXPORTED: bool = true;
     type Value = BindingTParamDefault;
@@ -948,21 +802,12 @@ impl Keyed for KeyTParamDefault {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyTParamDefault(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).range
-    }
+    range_with!(|idx, bindings| bindings.get(idx).range);
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyTParamDefault(self.clone()))
     }
 }
-impl Exported for KeyTParamDefault {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyTParamDefault(self.clone())
-    }
-}
+impl Exported for KeyTParamDefault {}
 impl Keyed for KeySentinelName {
     const EXPORTED: bool = true;
     type Value = BindingSentinelName;
@@ -970,21 +815,12 @@ impl Keyed for KeySentinelName {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeySentinelName(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).range
-    }
+    range_with!(|idx, bindings| bindings.get(idx).range);
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeySentinelName(self.clone()))
     }
 }
-impl Exported for KeySentinelName {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeySentinelName(self.clone())
-    }
-}
+impl Exported for KeySentinelName {}
 impl Keyed for KeyTParamVariance {
     const EXPORTED: bool = true;
     type Value = BindingTParamVariance;
@@ -992,33 +828,19 @@ impl Keyed for KeyTParamVariance {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyTParamVariance(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.get(idx).range
-    }
+    range_with!(|idx, bindings| bindings.get(idx).range);
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyTParamVariance(self.clone()))
     }
 }
-impl Exported for KeyTParamVariance {
-    fn to_anykey(&self) -> AnyExportedKey {
-        AnyExportedKey::KeyTParamVariance(self.clone())
-    }
-}
+impl Exported for KeyTParamVariance {}
 impl Keyed for KeyLegacyTypeParam {
     type Value = BindingLegacyTypeParam;
     type Answer = LegacyTypeParameterLookup;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyLegacyTypeParam(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyYield {
     type Value = BindingYield;
@@ -1026,12 +848,7 @@ impl Keyed for KeyYield {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyYield(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 impl Keyed for KeyYieldFrom {
     type Value = BindingYieldFrom;
@@ -1039,12 +856,7 @@ impl Keyed for KeyYieldFrom {
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyYieldFrom(idx)
     }
-    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
-    where
-        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
-    {
-        bindings.idx_to_key(idx).range()
-    }
+    range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
 
 /// Location at which a narrowing operation is used. We've seen the same narrowing operation be
@@ -1056,14 +868,14 @@ impl Keyed for KeyYieldFrom {
 /// for the main operation, and End is used for an operation that happens afterwards (e.g.,
 /// merging flow at the end of a fork).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum NarrowUseLocation {
+pub(crate) enum NarrowUseLocation {
     Span(TextRange),
     Start(TextRange),
     End(TextRange),
 }
 
-impl DisplayWith<ModuleInfo> for NarrowUseLocation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for NarrowUseLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
             Self::Span(r) => write!(f, "{}", ctx.display(r)),
             Self::Start(r) => write!(f, "Start({})", ctx.display(r)),
@@ -1082,7 +894,7 @@ impl Ranged for NarrowUseLocation {
 
 /// Distinguishes between different kinds of exhaustiveness checking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ExhaustivenessKind {
+pub(crate) enum ExhaustivenessKind {
     Match,
     IfElif,
     /// Coverage of a class pattern's sub-patterns over their matched slot types
@@ -1092,7 +904,7 @@ pub enum ExhaustivenessKind {
 
 /// Keys that refer to a `Type`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Key {
+pub(crate) enum Key {
     /// I am an `import` at this location with this name.
     /// Used for `import foo.x` (the `foo` might not be literally present with `.` modules),
     /// and `from foo import *` (the names are injected from the exports)
@@ -1233,21 +1045,24 @@ impl Ranged for Key {
     }
 }
 
-impl DisplayWith<ModuleInfo> for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
-        let short = |x: &ShortIdentifier| format!("{} {}", ctx.display(x), ctx.display(&x.range()));
+/// Displays an identifier in a key with its range.
+fn short(ctx: &Module, x: ShortIdentifier) -> String {
+    format!("{} {}", ctx.display(&x), ctx.display(&x.range()))
+}
 
+impl DisplayWith<Module> for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
             Self::Import(x) => write!(f, "Key::Import({} {})", x.0, ctx.display(&x.1)),
             Self::ModuleAlias(x) => write!(f, "Key::ModuleAlias({} {})", x.0, ctx.display(&x.1)),
             Self::ImplicitGlobal(n) => write!(f, "Key::Global({n})"),
-            Self::Definition(x) => write!(f, "Key::Definition({})", short(x)),
-            Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(x)),
-            Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(x)),
+            Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
+            Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
+            Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
             Self::FinallyFacets(x) => {
                 write!(f, "Key::FinallyFacets({} {})", x.0, ctx.display(&x.1))
             }
-            Self::BoundName(x) => write!(f, "Key::BoundName({})", short(x)),
+            Self::BoundName(x) => write!(f, "Key::BoundName({})", short(ctx, *x)),
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
             Self::StmtExpr(r) => write!(f, "Key::StmtExpr({})", ctx.display(r)),
@@ -1265,9 +1080,9 @@ impl DisplayWith<ModuleInfo> for Key {
                 )
             }
             Self::Anywhere(x) => write!(f, "Key::Anywhere({} {})", x.0, ctx.display(&x.1)),
-            Self::ReturnType(x) => write!(f, "Key::Return({})", short(x)),
+            Self::ReturnType(x) => write!(f, "Key::Return({})", short(ctx, *x)),
             Self::ReturnExplicit(r) => write!(f, "Key::ReturnExplicit({})", ctx.display(r)),
-            Self::ReturnImplicit(x) => write!(f, "Key::ReturnImplicit({})", short(x)),
+            Self::ReturnImplicit(x) => write!(f, "Key::ReturnImplicit({})", short(ctx, *x)),
             Self::SuperInstance(r) => write!(f, "Key::SuperInstance({})", ctx.display(r)),
             Self::Unpack(r) => write!(f, "Key::Unpack({})", ctx.display(r)),
             Self::UsageLink(r) => write!(f, "Key::UsageLink({})", ctx.display(r)),
@@ -1306,7 +1121,7 @@ impl DisplayWith<Bindings> for Key {
 /// This is an enum to ensure that different kinds of expectations at the same source
 /// location don't collide. Each variant represents a distinct category of expectation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KeyExpect {
+pub(crate) enum KeyExpect {
     /// Expression that needs type checking without using the result.
     TypeCheckExpr(TextRange),
     /// Expression in base class list that needs additional checks.
@@ -1370,8 +1185,8 @@ impl Ranged for KeyExpect {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyExpect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyExpect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         let (name, range) = match self {
             KeyExpect::TypeCheckExpr(r) => ("TypeCheckExpr", r),
             KeyExpect::TypeCheckBaseClassExpr(r) => ("TypeCheckBaseClassExpr", r),
@@ -1397,40 +1212,40 @@ impl DisplayWith<ModuleInfo> for KeyExpect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyTypeAlias(pub TypeAliasIndex);
+pub(crate) struct KeyTypeAlias(pub(crate) TypeAliasIndex);
 
-impl DisplayWith<ModuleInfo> for KeyTypeAlias {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyTypeAlias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyTypeAlias({})", self.0)
     }
 }
 
 /// The bound or constraints of a declared type parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyTParamRestriction(pub DeclarationId);
+pub(crate) struct KeyTParamRestriction(pub(crate) DeclarationId);
 
-impl DisplayWith<ModuleInfo> for KeyTParamRestriction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyTParamRestriction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyTParamRestriction({})", self.0)
     }
 }
 
 /// The default of a declared type parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyTParamDefault(pub DeclarationId);
+pub(crate) struct KeyTParamDefault(pub(crate) DeclarationId);
 
-impl DisplayWith<ModuleInfo> for KeyTParamDefault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyTParamDefault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyTParamDefault({})", self.0)
     }
 }
 
 /// The variance that a legacy type variable declaration declares with a variance keyword.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyTParamVariance(pub DeclarationId);
+pub(crate) struct KeyTParamVariance(pub(crate) DeclarationId);
 
-impl DisplayWith<ModuleInfo> for KeyTParamVariance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyTParamVariance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyTParamVariance({})", self.0)
     }
 }
@@ -1438,10 +1253,10 @@ impl DisplayWith<ModuleInfo> for KeyTParamVariance {
 /// The arguments of a legacy `TypeVar`, `ParamSpec` or `TypeVarTuple` call that passes a variance
 /// keyword, which declare the variable's variance.
 #[derive(Clone, Debug)]
-pub struct BindingTParamVariance {
-    pub kind: QuantifiedKind,
-    pub call: Box<ExprCall>,
-    pub range: TextRange,
+pub(crate) struct BindingTParamVariance {
+    pub(crate) kind: QuantifiedKind,
+    pub(crate) call: Box<ExprCall>,
+    pub(crate) range: TextRange,
 }
 
 impl DisplayWith<Bindings> for BindingTParamVariance {
@@ -1456,20 +1271,20 @@ impl DisplayWith<Bindings> for BindingTParamVariance {
 
 /// The name of a sentinel, which the first argument of its `Sentinel` call gives.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeySentinelName(pub DeclarationId);
+pub(crate) struct KeySentinelName(pub(crate) DeclarationId);
 
-impl DisplayWith<ModuleInfo> for KeySentinelName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeySentinelName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeySentinelName({})", self.0)
     }
 }
 
 /// A `Sentinel` call assigned to `assignment_name`, whose arguments give the sentinel's name.
 #[derive(Clone, Debug)]
-pub struct BindingSentinelName {
-    pub assignment_name: Name,
-    pub call: Box<ExprCall>,
-    pub range: TextRange,
+pub(crate) struct BindingSentinelName {
+    pub(crate) assignment_name: Name,
+    pub(crate) call: Box<ExprCall>,
+    pub(crate) range: TextRange,
 }
 
 impl DisplayWith<Bindings> for BindingSentinelName {
@@ -1484,7 +1299,7 @@ impl DisplayWith<Bindings> for BindingSentinelName {
 
 /// Where a type parameter declaration writes its bound or constraints.
 #[derive(Clone, Debug)]
-pub enum TParamRestrictionSyntax {
+pub(crate) enum TParamRestrictionSyntax {
     /// A PEP 695 type parameter.
     Pep695 {
         bound: Option<TypeParameterBound>,
@@ -1497,12 +1312,12 @@ pub enum TParamRestrictionSyntax {
 /// The syntax of a type parameter's bound or constraints, evaluated behind its own key so
 /// that building the parameter does not have to evaluate them.
 #[derive(Clone, Debug)]
-pub struct BindingTParamRestriction {
-    pub name: Name,
-    pub kind: QuantifiedKind,
-    pub syntax: TParamRestrictionSyntax,
+pub(crate) struct BindingTParamRestriction {
+    pub(crate) name: Name,
+    pub(crate) kind: QuantifiedKind,
+    pub(crate) syntax: TParamRestrictionSyntax,
     /// The declaration this belongs to, which is where its diagnostics are reported.
-    pub range: TextRange,
+    pub(crate) range: TextRange,
 }
 
 impl DisplayWith<Bindings> for BindingTParamRestriction {
@@ -1515,19 +1330,19 @@ impl DisplayWith<Bindings> for BindingTParamRestriction {
 /// satisfy, so forcing a default forces that parameter's restriction; forcing a restriction
 /// does not force the default.
 #[derive(Clone, Debug)]
-pub struct BindingTParamDefault {
-    pub name: Name,
-    pub kind: QuantifiedKind,
-    pub default: Expr,
+pub(crate) struct BindingTParamDefault {
+    pub(crate) name: Name,
+    pub(crate) kind: QuantifiedKind,
+    pub(crate) default: Expr,
     /// Where an invalid default is reported.
-    pub default_range: TextRange,
-    pub restriction: Option<Idx<KeyTParamRestriction>>,
+    pub(crate) default_range: TextRange,
+    pub(crate) restriction: Option<Idx<KeyTParamRestriction>>,
     /// The definition and position of a PEP 695 parameter, which tell which quantifieds its default
     /// may name: the parameters before it in the same list. `None` for a legacy `TypeVar`,
     /// `ParamSpec` or `TypeVarTuple` call, whose default names other type variables as declared
     /// and accepts fewer special forms.
-    pub pep695_anchor: Option<AnchorIndex>,
-    pub range: TextRange,
+    pub(crate) pep695_anchor: Option<AnchorIndex>,
+    pub(crate) range: TextRange,
 }
 
 impl DisplayWith<Bindings> for BindingTParamDefault {
@@ -1537,49 +1352,49 @@ impl DisplayWith<Bindings> for BindingTParamDefault {
 }
 
 #[derive(Clone, Debug)]
-pub enum ExprOrBinding {
+pub(crate) enum ExprOrBinding {
     Expr(Expr),
     Binding(Binding),
 }
 
 #[derive(Clone, Debug)]
-pub struct PrivateAttributeAccessCheck {
-    pub value: Expr,
-    pub attr: Identifier,
+pub(crate) struct PrivateAttributeAccessCheck {
+    pub(crate) value: Expr,
+    pub(crate) attr: Identifier,
     /// Enclosing classes, from innermost to outermost.
-    pub class_idxs: Vec<Idx<KeyClass>>,
+    pub(crate) class_idxs: Vec<Idx<KeyClass>>,
 }
 
 #[derive(Clone, Debug)]
-pub struct BranchSuite {
+pub(crate) struct BranchSuite {
     /// This suite's [`Binding::BranchTest`]. An `else` has none.
-    pub test: Option<Idx<Key>>,
+    pub(crate) test: Option<Idx<Key>>,
     /// The suite's reportable body, if it has one.
-    pub range: Option<TextRange>,
+    pub(crate) range: Option<TextRange>,
 }
 
 /// The test of one `if` or `elif` clause.
 #[derive(Clone, Debug)]
-pub struct BranchTest {
-    pub test: Expr,
+pub(crate) struct BranchTest {
+    pub(crate) test: Expr,
     /// The [`Binding::BranchTest`] of the closest earlier clause in the same chain, if any.
-    pub previous: Option<Idx<Key>>,
+    pub(crate) previous: Option<Idx<Key>>,
     /// Whether the test's value holds in every environment, so that a false test kills this
     /// suite and a true one kills the suites below it.
-    pub is_environment_independent: bool,
+    pub(crate) is_environment_independent: bool,
 }
 
 /// The end of one suite in an `if`/`elif`/`else` chain, or of the chain's fall-through.
 #[derive(Clone, Debug)]
-pub struct BranchEnd {
+pub(crate) struct BranchEnd {
     /// The [`Binding::BranchTest`] that decides whether the suite runs.
-    pub test: Idx<Key>,
+    pub(crate) test: Idx<Key>,
     /// The test value under which the suite runs: `true` for an `if` or `elif` suite, and
     /// `false` for an `else` suite or a fall-through, which run when the last test fails.
-    pub runs_when: bool,
+    pub(crate) runs_when: bool,
     /// The suite's termination key, if any: usually its last expression statement, and for a
     /// fall-through, the chain's exhaustiveness check.
-    pub last: Option<Idx<Key>>,
+    pub(crate) last: Option<Idx<Key>>,
 }
 
 impl DisplayWith<Bindings> for ExprOrBinding {
@@ -1595,7 +1410,7 @@ impl DisplayWith<Bindings> for ExprOrBinding {
 /// `except ()`, which lists no classes, and a bare `except`, which lists none but
 /// catches everything.
 #[derive(Clone, Debug)]
-pub enum ExceptClauseCatches {
+pub(crate) enum ExceptClauseCatches {
     /// The clause's [`Binding::ExceptionClass`] keys, in source order.
     Classes(Box<[Idx<Key>]>),
     /// A bare `except`, which catches `BaseException`.
@@ -1604,18 +1419,18 @@ pub enum ExceptClauseCatches {
 
 /// The earlier cases' effect on a match subject at the point a later case is checked.
 #[derive(Clone, Debug)]
-pub struct MatchCaseNegations {
+pub(crate) struct MatchCaseNegations {
     /// Negations from earlier unguarded cases, in the same subject coordinates as
     /// the current case's narrow op.
-    pub op: NarrowOp,
-    pub range: TextRange,
+    pub(crate) op: NarrowOp,
+    pub(crate) range: TextRange,
     /// The match subject before `op` applies, so diagnostics can name it when
     /// `op` has already reduced the case subject to `Never`.
-    pub declared_subject_idx: Idx<Key>,
+    pub(crate) declared_subject_idx: Idx<Key>,
 }
 
 #[derive(Clone, Debug)]
-pub enum BindingExpect {
+pub(crate) enum BindingExpect {
     /// An expression where we need to check for type errors, but don't need the result type.
     TypeCheckExpr(Expr),
     /// Same as `TypeCheckExpr` but more checks are needed for expressions that appear in base class list.
@@ -1959,7 +1774,7 @@ impl DisplayWith<Bindings> for BindingExpect {
 }
 
 #[derive(Clone, Debug)]
-pub enum BindingTypeAlias {
+pub(crate) enum BindingTypeAlias {
     /// Legacy type aliases, like `X = list[int]` or `X: TypeAlias = list[int]`.
     /// Note that type alias bindings are created only for aliases that are detectable in the
     /// bindings phase. Ambiguous assignments like `X = Foo` are treated as regular assignments
@@ -2001,7 +1816,7 @@ impl DisplayWith<Bindings> for BindingTypeAlias {
 }
 
 #[derive(Debug, Clone, TypeEq, Visit, VisitMut, PartialEq, Eq)]
-pub struct EmptyAnswer;
+pub(crate) struct EmptyAnswer;
 
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for EmptyAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _env: &(dyn TypeEnv + 'e)) -> fmt::Result {
@@ -2010,7 +1825,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for EmptyAnswer {
 }
 
 #[derive(Debug, Clone, TypeEq, Visit, VisitMut, PartialEq, Eq)]
-pub struct NoneIfRecursive<T>(pub Option<T>);
+pub(crate) struct NoneIfRecursive<T>(pub(crate) Option<T>);
 
 impl<'e, T> DisplayWith<dyn TypeEnv + 'e> for NoneIfRecursive<T>
 where
@@ -2027,16 +1842,16 @@ where
 /// The binding definition site, at the end of the module (used for export).
 /// If it has an annotation, only the annotation will be returned.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyExport(pub Name);
+pub(crate) struct KeyExport(pub(crate) Name);
 
-impl DisplayWith<ModuleInfo> for KeyExport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyExport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &Module) -> fmt::Result {
         write!(f, "KeyExport({})", self.0)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyDecorator(pub TextRange);
+pub(crate) struct KeyDecorator(pub(crate) TextRange);
 
 impl Ranged for KeyDecorator {
     fn range(&self) -> TextRange {
@@ -2044,14 +1859,14 @@ impl Ranged for KeyDecorator {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyDecorator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyDecorator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(f, "KeyDecorator({})", ctx.display(&self.0))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyDecoratedFunction(pub ShortIdentifier);
+pub(crate) struct KeyDecoratedFunction(pub(crate) ShortIdentifier);
 
 impl Ranged for KeyDecoratedFunction {
     fn range(&self) -> TextRange {
@@ -2059,8 +1874,8 @@ impl Ranged for KeyDecoratedFunction {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyDecoratedFunction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyDecoratedFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(
             f,
             "KeyDecoratedFunction({} {})",
@@ -2071,7 +1886,7 @@ impl DisplayWith<ModuleInfo> for KeyDecoratedFunction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyUndecoratedFunction(pub ShortIdentifier);
+pub(crate) struct KeyUndecoratedFunction(pub(crate) ShortIdentifier);
 
 impl Ranged for KeyUndecoratedFunction {
     fn range(&self) -> TextRange {
@@ -2079,8 +1894,8 @@ impl Ranged for KeyUndecoratedFunction {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyUndecoratedFunction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyUndecoratedFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(
             f,
             "KeyUndecoratedFunction({} {})",
@@ -2092,7 +1907,7 @@ impl DisplayWith<ModuleInfo> for KeyUndecoratedFunction {
 
 /// A reference to a class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClass(pub ShortIdentifier);
+pub(crate) struct KeyClass(pub(crate) ShortIdentifier);
 
 impl Ranged for KeyClass {
     fn range(&self) -> TextRange {
@@ -2100,8 +1915,8 @@ impl Ranged for KeyClass {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(
             f,
             "KeyClass({} {})",
@@ -2113,30 +1928,30 @@ impl DisplayWith<ModuleInfo> for KeyClass {
 
 /// A reference to a class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyTParams(pub ClassDefId);
+pub(crate) struct KeyTParams(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyTParams {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyTParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &Module) -> fmt::Result {
         write!(f, "KeyTParams({})", self.0)
     }
 }
 
 /// A reference to a class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassBaseType(pub ClassDefId);
+pub(crate) struct KeyClassBaseType(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassBaseType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassBaseType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &Module) -> fmt::Result {
         write!(f, "KeyClassBaseType({})", self.0)
     }
 }
 
 /// A reference to a field in a class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassField(pub ClassDefId, pub Name);
+pub(crate) struct KeyClassField(pub(crate) ClassDefId, pub(crate) Name);
 
-impl DisplayWith<ModuleInfo> for KeyClassField {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassField(class{}, {})", self.0, self.1)
     }
 }
@@ -2145,37 +1960,37 @@ impl DisplayWith<ModuleInfo> for KeyClassField {
 /// has to be its own key/binding type because of the dependencies between the various pieces of
 /// information about a class: ClassDef -> ClassMetadata -> ClassField -> ClassSynthesizedFields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassSynthesizedFields(pub ClassDefId);
+pub(crate) struct KeyClassSynthesizedFields(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassSynthesizedFields {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassSynthesizedFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassSynthesizedFields(class{})", self.0)
     }
 }
 
 // A key that denotes the variance of a type parameter
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyVariance(pub ClassDefId);
+pub(crate) struct KeyVariance(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyVariance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyVariance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyVariance(class{})", self.0)
     }
 }
 
 // Side-effect checks for class-level diagnostics that do not produce downstream answers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassChecks(pub ClassDefId);
+pub(crate) struct KeyClassChecks(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassChecks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassChecks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassChecks(class{})", self.0)
     }
 }
 
 /// Keys that refer to an `Annotation`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KeyAnnotation {
+pub(crate) enum KeyAnnotation {
     /// I am the annotation for this instance of a name.
     Annotation(ShortIdentifier),
     /// The return type annotation for a function.
@@ -2194,12 +2009,13 @@ impl Ranged for KeyAnnotation {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyAnnotation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
-        let short = |x: &ShortIdentifier| format!("{} {}", ctx.display(x), ctx.display(&x.range()));
+impl DisplayWith<Module> for KeyAnnotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
-            Self::Annotation(x) => write!(f, "KeyAnnotation::Annotation({})", short(x)),
-            Self::ReturnAnnotation(x) => write!(f, "KeyAnnotation::ReturnAnnotation({})", short(x)),
+            Self::Annotation(x) => write!(f, "KeyAnnotation::Annotation({})", short(ctx, *x)),
+            Self::ReturnAnnotation(x) => {
+                write!(f, "KeyAnnotation::ReturnAnnotation({})", short(ctx, *x))
+            }
             Self::AttrAnnotation(r) => {
                 write!(f, "KeyAnnotation::AttAnnotation({})", ctx.display(r))
             }
@@ -2210,17 +2026,17 @@ impl DisplayWith<ModuleInfo> for KeyAnnotation {
 /// Keys that refer to a class's `Mro` (which tracks its ancestors, in method
 /// resolution order).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassMetadata(pub ClassDefId);
+pub(crate) struct KeyClassMetadata(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassMetadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassMetadata(class{})", self.0)
     }
 }
 
 /// Key for Django reverse relationship metadata within a module.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyDjangoRelations;
+pub(crate) struct KeyDjangoRelations;
 
 impl Ranged for KeyDjangoRelations {
     fn range(&self) -> TextRange {
@@ -2228,18 +2044,18 @@ impl Ranged for KeyDjangoRelations {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyDjangoRelations {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyDjangoRelations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyDjangoRelations")
     }
 }
 
 /// Class deprecation can be solved without resolving bases or fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassDeprecation(pub ClassDefId);
+pub(crate) struct KeyClassDeprecation(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassDeprecation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassDeprecation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassDeprecation(class{})", self.0)
     }
 }
@@ -2247,10 +2063,10 @@ impl DisplayWith<ModuleInfo> for KeyClassDeprecation {
 /// Keys that refer to a class's `Mro` (which tracks its ancestors, in method
 /// resolution order).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassMro(pub ClassDefId);
+pub(crate) struct KeyClassMro(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassMro {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassMro {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassMro(class{})", self.0)
     }
 }
@@ -2260,25 +2076,25 @@ impl DisplayWith<ModuleInfo> for KeyClassMro {
 /// `KeyClassMro`, so generated dataclass-slot promotion can read the
 /// already-solved MRO without a binding cycle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyClassDisjointBase(pub ClassDefId);
+pub(crate) struct KeyClassDisjointBase(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyClassDisjointBase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyClassDisjointBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyClassDisjointBase(class{})", self.0)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyAbstractClassCheck(pub ClassDefId);
+pub(crate) struct KeyAbstractClassCheck(pub(crate) ClassDefId);
 
-impl DisplayWith<ModuleInfo> for KeyAbstractClassCheck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyAbstractClassCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyAbstractClassCheck(class{})", self.0)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyLegacyTypeParam(pub ShortIdentifier);
+pub(crate) struct KeyLegacyTypeParam(pub(crate) ShortIdentifier);
 
 impl Ranged for KeyLegacyTypeParam {
     fn range(&self) -> TextRange {
@@ -2286,8 +2102,8 @@ impl Ranged for KeyLegacyTypeParam {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyLegacyTypeParam {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyLegacyTypeParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(
             f,
             "KeyLegacyTypeParam({} {})",
@@ -2298,7 +2114,7 @@ impl DisplayWith<ModuleInfo> for KeyLegacyTypeParam {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyYield(pub TextRange);
+pub(crate) struct KeyYield(pub(crate) TextRange);
 
 impl Ranged for KeyYield {
     fn range(&self) -> TextRange {
@@ -2306,14 +2122,14 @@ impl Ranged for KeyYield {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyYield {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyYield {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(f, "KeyYield({})", ctx.display(&self.0))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyYieldFrom(pub TextRange);
+pub(crate) struct KeyYieldFrom(pub(crate) TextRange);
 
 impl Ranged for KeyYieldFrom {
     fn range(&self) -> TextRange {
@@ -2321,8 +2137,8 @@ impl Ranged for KeyYieldFrom {
     }
 }
 
-impl DisplayWith<ModuleInfo> for KeyYieldFrom {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for KeyYieldFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(f, "KeyYieldFrom({})", ctx.display(&self.0),)
     }
 }
@@ -2331,7 +2147,7 @@ impl DisplayWith<ModuleInfo> for KeyYieldFrom {
 /// `usize` of each index variant is the source length the target list requires: the
 /// exact length for `ExactIndex`, or the minimum for `Index`/`ReverseIndex`.
 #[derive(Clone, Copy, Dupe, Debug)]
-pub enum UnpackedPosition {
+pub(crate) enum UnpackedPosition {
     /// Zero-based index in an unpack with no star.
     ExactIndex(usize, usize),
     /// Zero-based index before a star.
@@ -2345,13 +2161,13 @@ pub enum UnpackedPosition {
 }
 
 #[derive(Clone, Debug)]
-pub enum SizeExpectation {
+pub(crate) enum SizeExpectation {
     Eq(usize),
     Ge(usize),
 }
 
 impl SizeExpectation {
-    pub fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             SizeExpectation::Eq(n) => match n {
                 1 => format!("{n} value"),
@@ -2365,27 +2181,27 @@ impl SizeExpectation {
 }
 
 #[derive(Clone, Debug)]
-pub enum RaisedException {
+pub(crate) enum RaisedException {
     WithoutCause(Expr),
     WithCause(Box<(Expr, Expr)>),
 }
 
 #[derive(Clone, Dupe, Copy, Debug, Eq, PartialEq)]
-pub enum IsAsync {
+pub(crate) enum IsAsync {
     Sync,
     Async,
 }
 
 impl IsAsync {
-    pub fn new(is_async: bool) -> Self {
+    pub(crate) fn new(is_async: bool) -> Self {
         if is_async { Self::Async } else { Self::Sync }
     }
 
-    pub fn is_async(self) -> bool {
+    pub(crate) fn is_async(self) -> bool {
         matches!(self, Self::Async)
     }
 
-    pub fn context_exit_dunder(self) -> Name {
+    pub(crate) fn context_exit_dunder(self) -> Name {
         match self {
             Self::Sync => dunder::EXIT,
             Self::Async => dunder::AEXIT,
@@ -2397,7 +2213,7 @@ impl IsAsync {
 /// Unannotated function params must be resolved to a type before they are used, when
 /// solving UndecoratedFunction, and will never resolve to a type based on their use.
 #[derive(Clone, Debug)]
-pub enum FunctionParameter {
+pub(crate) enum FunctionParameter {
     Annotated(Idx<KeyAnnotation>),
     /// The final field is the type that the docstring declares for the parameter, if any.
     Unannotated(
@@ -2409,10 +2225,10 @@ pub enum FunctionParameter {
 }
 
 #[derive(Clone, Debug)]
-pub struct BindingDecorator {
-    pub expr: Expr,
-    pub trailing_name: Option<Name>,
-    pub deprecation: Option<Box<Deprecation>>,
+pub(crate) struct BindingDecorator {
+    pub(crate) expr: Expr,
+    pub(crate) trailing_name: Option<Name>,
+    pub(crate) deprecation: Option<Box<Deprecation>>,
 }
 
 impl DisplayWith<Bindings> for BindingDecorator {
@@ -2423,17 +2239,17 @@ impl DisplayWith<Bindings> for BindingDecorator {
 
 /// Stores fields from `StmtFunctionDef` that are needed during solving.
 #[derive(Clone, Debug)]
-pub struct FunctionDefData {
-    pub name: Identifier,
-    pub parameters: Box<Parameters>,
-    pub type_params: Option<Box<TypeParams>>,
-    pub is_async: bool,
+pub(crate) struct FunctionDefData {
+    pub(crate) name: Identifier,
+    pub(crate) parameters: Box<Parameters>,
+    pub(crate) type_params: Option<Box<TypeParams>>,
+    pub(crate) is_async: bool,
     pub(crate) method_receiver: MethodReceiverKind,
-    pub range: TextRange,
+    pub(crate) range: TextRange,
 }
 
 impl FunctionDefData {
-    pub fn new(def: StmtFunctionDef) -> Self {
+    pub(crate) fn new(def: StmtFunctionDef) -> Self {
         Self {
             name: def.name,
             parameters: def.parameters,
@@ -2447,13 +2263,13 @@ impl FunctionDefData {
 
 /// Stores fields from `StmtClassDef` that are needed during solving.
 #[derive(Clone, Debug)]
-pub struct ClassDefData {
-    pub name: Identifier,
-    pub range: TextRange,
+pub(crate) struct ClassDefData {
+    pub(crate) name: Identifier,
+    pub(crate) range: TextRange,
 }
 
 impl ClassDefData {
-    pub fn new(def: StmtClassDef) -> Self {
+    pub(crate) fn new(def: StmtClassDef) -> Self {
         Self {
             name: def.name,
             range: def.range,
@@ -2462,16 +2278,16 @@ impl ClassDefData {
 }
 
 #[derive(Clone, Debug)]
-pub struct BindingDecoratedFunction {
-    pub undecorated_idx: Idx<KeyUndecoratedFunction>,
-    pub successor: Option<Idx<KeyDecoratedFunction>>,
+pub(crate) struct BindingDecoratedFunction {
+    pub(crate) undecorated_idx: Idx<KeyUndecoratedFunction>,
+    pub(crate) successor: Option<Idx<KeyDecoratedFunction>>,
     /// Only the docstring: the `Doc` ranges of the parameters are read from the undecorated
     /// function's parameters when needed, which keeps this binding small.
-    pub docstring_range: Option<TextRange>,
+    pub(crate) docstring_range: Option<TextRange>,
     /// Whether this function definition is contiguous with its predecessor.
     /// Used to enforce that `@overload` signatures are immediately followed by
     /// another `@overload` or the implementation.
-    pub is_contiguous: bool,
+    pub(crate) is_contiguous: bool,
 }
 
 impl DisplayWith<Bindings> for BindingDecoratedFunction {
@@ -2482,25 +2298,25 @@ impl DisplayWith<Bindings> for BindingDecoratedFunction {
 }
 
 #[derive(Clone, Debug)]
-pub struct BindingUndecoratedFunction {
-    pub def_index: FuncDefIndex,
-    pub def: FunctionDefData,
+pub(crate) struct BindingUndecoratedFunction {
+    pub(crate) def_index: FuncDefIndex,
+    pub(crate) def: FunctionDefData,
     /// Whether the function is defined in an `if TYPE_CHECKING:` block.
-    pub is_in_type_checking_block: bool,
+    pub(crate) is_in_type_checking_block: bool,
     /// The shape of the function body.
-    pub body_kind: BodyKind,
+    pub(crate) body_kind: BodyKind,
     /// `true` when the return type has no user-supplied annotation and will be
     /// inferred from the body (i.e. the corresponding `ReturnType` binding will
     /// use `ReturnTypeKind::ShouldInferType`).
-    pub is_return_inferred: bool,
+    pub(crate) is_return_inferred: bool,
     /// `true` when the body directly calls `super(...).<this function>(...)`.
-    pub calls_super_method: bool,
-    pub class_key: Option<Idx<KeyClass>>,
-    pub legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
-    pub decorators: Box<[Idx<KeyDecorator>]>,
-    pub parent: NestingContext,
+    pub(crate) calls_super_method: bool,
+    pub(crate) class_key: Option<Idx<KeyClass>>,
+    pub(crate) legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
+    pub(crate) decorators: Box<[Idx<KeyDecorator>]>,
+    pub(crate) parent: NestingContext,
     /// Parsed source for a user-defined type-level shape DSL function.
-    pub type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
+    pub(crate) type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
 }
 
 impl DisplayWith<Bindings> for BindingUndecoratedFunction {
@@ -2510,35 +2326,34 @@ impl DisplayWith<Bindings> for BindingUndecoratedFunction {
 }
 
 #[derive(Clone, Debug)]
-pub struct ClassBinding {
-    pub def: ClassDefData,
-    pub def_index: ClassDefId,
-    pub parent: NestingContext,
+pub(crate) struct ClassBinding {
+    pub(crate) def: ClassDefData,
+    pub(crate) def_index: ClassDefId,
+    pub(crate) parent: NestingContext,
     /// Whether the class declares any type parameters, decided from syntax alone. A class that
     /// does has a `KeyTParams` / `BindingTParams` pair, which computes them.
-    pub has_tparams: bool,
-    pub doc_ranges: DocRanges,
+    pub(crate) has_tparams: bool,
+    pub(crate) doc_ranges: DocRanges,
 }
 
 #[derive(Clone, Debug)]
-pub struct ReturnExplicit {
-    pub annot: Option<Idx<KeyAnnotation>>,
-    pub expr: Option<Box<Expr>>,
-    pub is_generator: bool,
-    pub is_async: bool,
-    pub range: TextRange,
-    pub is_unreachable: bool,
+pub(crate) struct ReturnExplicit {
+    pub(crate) annot: Option<Idx<KeyAnnotation>>,
+    pub(crate) expr: Option<Box<Expr>>,
+    pub(crate) is_generator: bool,
+    pub(crate) is_async: bool,
+    pub(crate) range: TextRange,
+    pub(crate) is_unreachable: bool,
     /// The parameters of the enclosing function that are narrowed at this return.
-    pub narrowed_params: Box<[Idx<Key>]>,
+    pub(crate) narrowed_params: Box<[Idx<Key>]>,
 }
 
 #[derive(Clone, Debug)]
-pub enum ReturnTypeKind {
+pub(crate) enum ReturnTypeKind {
     /// The published return type comes from an explicit annotation. Checks against
     /// the implementation are modeled as separate expectation bindings.
     ShouldTrustAnnotation {
         annotation: Idx<KeyAnnotation>,
-        range: TextRange,
         is_generator: bool,
     },
     /// We don't have an explicit return annotation, and we should just act as if the return is annotated as `Any`
@@ -2557,36 +2372,28 @@ pub enum ReturnTypeKind {
 }
 
 impl ReturnTypeKind {
-    pub fn has_return_annotation(&self) -> bool {
+    pub(crate) fn has_return_annotation(&self) -> bool {
         match self {
             Self::ShouldTrustAnnotation { .. } => true,
             Self::ShouldReturnAny { .. } => false,
             Self::ShouldInferType { .. } => false,
         }
     }
-
-    pub fn should_infer_return(&self) -> bool {
-        match self {
-            Self::ShouldTrustAnnotation { .. } => false,
-            Self::ShouldReturnAny { .. } => false,
-            Self::ShouldInferType { .. } => true,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
-pub struct ReturnType {
-    pub kind: ReturnTypeKind,
-    pub is_async: bool,
+pub(crate) struct ReturnType {
+    pub(crate) kind: ReturnTypeKind,
+    pub(crate) is_async: bool,
     /// Per the constructor typing spec, an unannotated `__new__` is assumed to
     /// return `Self`. We track that here so `Key::ReturnType` can expose the
     /// effective return type without pretending the function was explicitly
     /// annotated.
-    pub implicit_dunder_new_self: Option<Idx<KeyClass>>,
+    pub(crate) implicit_dunder_new_self: Option<Idx<KeyClass>>,
 }
 
 #[derive(Clone, Debug)]
-pub enum LastStmt {
+pub(crate) enum LastStmt {
     /// The last statement is an expression
     Expr,
     /// The last statement is a `with`, with the following context,
@@ -2601,7 +2408,7 @@ pub enum LastStmt {
 }
 
 #[derive(Clone, Debug)]
-pub struct ReturnImplicit {
+pub(crate) struct ReturnImplicit {
     /// Terminal path sets for whether the function has an implicit `None` return.
     ///
     /// - `None`: every path falls off the end, so the implicit return is `None`.
@@ -2611,22 +2418,22 @@ pub struct ReturnImplicit {
     ///   clause. `try`/`finally` uses two clauses because fall-through requires both the
     ///   `try` path and the `finally` path to fall through. An ending diverges if it ends in
     ///   `Never` or lies inside a suite that its test makes dead.
-    pub last_exprs: Option<Box<[Box<[LastPath]>]>>,
+    pub(crate) last_exprs: Option<Box<[Box<[LastPath]>]>>,
 }
 
 /// A path that may fall off the end of a body.
 #[derive(Clone, Debug)]
-pub struct LastPath {
-    pub last: LastStmt,
+pub(crate) struct LastPath {
+    pub(crate) last: LastStmt,
     /// The binding that `last` describes.
-    pub key: Idx<Key>,
+    pub(crate) key: Idx<Key>,
     /// The `Binding::BranchEnd`s of the `if` suites enclosing the path. The path never reaches
     /// the end if any of those suites is dead by its test.
-    pub guards: Box<[Idx<Key>]>,
+    pub(crate) guards: Box<[Idx<Key>]>,
 }
 
 #[derive(Clone, Debug)]
-pub enum SuperStyle {
+pub(crate) enum SuperStyle {
     /// A `super(cls, obj)` call. The keys are the arguments.
     ExplicitArgs(Idx<Key>, Idx<Key>),
     /// A no-argument `super()` call. The key is the `Self` type of the class we are in.
@@ -2637,7 +2444,7 @@ pub enum SuperStyle {
 }
 
 #[derive(Clone, Debug, Copy, Dupe, PartialEq, Eq)]
-pub enum AnnotationStyle {
+pub(crate) enum AnnotationStyle {
     /// Annotated assignment: `x: MyType = my_value`
     Direct,
     /// Assignment or reassignment of an already-declared annotated variable:
@@ -2647,28 +2454,24 @@ pub enum AnnotationStyle {
 }
 
 #[derive(Clone, Debug)]
-pub struct TypeParameter {
-    pub name: Name,
-    pub identity: QuantifiedIdentity,
-    pub kind: QuantifiedKind,
-    /// The keys that evaluate this parameter's bound and default. `None` means the
-    /// declaration wrote neither, so there is nothing to evaluate and no key was allocated.
-    pub restriction: Option<Idx<KeyTParamRestriction>>,
-    pub default: Option<Idx<KeyTParamDefault>>,
-    pub owner: Option<Name>,
+pub(crate) struct TypeParameter {
+    pub(crate) name: Name,
+    pub(crate) identity: QuantifiedIdentity,
+    pub(crate) kind: QuantifiedKind,
+    pub(crate) owner: Option<Name>,
 }
 
 /// Represents an `Idx<K>` for some `K: Keyed` other than `Key`
 /// that we want to track for first-usage type inference.
 #[derive(Clone, Debug)]
-pub enum LinkedKey {
+pub(crate) enum LinkedKey {
     Yield(Idx<KeyYield>),
     YieldFrom(Idx<KeyYieldFrom>),
     Expect(Idx<KeyExpect>),
 }
 
 #[derive(Clone, Debug)]
-pub enum FirstUse {
+pub(crate) enum FirstUse {
     /// We are still awaiting a first use
     Undetermined,
     /// We encountered the first use, and it does not pin the type (so we should force
@@ -2681,16 +2484,16 @@ pub enum FirstUse {
 
 /// Information about a branch in a Phi node.
 #[derive(Clone, Debug)]
-pub struct BranchInfo {
+pub(crate) struct BranchInfo {
     /// The type key from this branch.
-    pub value_key: Idx<Key>,
+    pub(crate) value_key: Idx<Key>,
     /// The branch's termination key, if any: it solves to `Never` when control cannot leave
     /// the branch normally, in which case the branch is left out of the join.
-    pub termination_key: Option<Idx<Key>>,
+    pub(crate) termination_key: Option<Idx<Key>>,
 }
 
 #[derive(Clone, Debug)]
-pub enum TypeAliasParams {
+pub(crate) enum TypeAliasParams {
     Legacy(Option<Box<[Idx<KeyLegacyTypeParam>]>>),
     Scoped(Option<TypeParams>),
     /// Type parameters for a type alias created via a `TypeAliasType` call
@@ -2705,32 +2508,32 @@ pub enum TypeAliasParams {
 /// attrs specifier info for a class-body assignment whose RHS is a `field()` / `attr.ib()` call.
 /// The in-body value is typed `Any` so `@<field>.default`/`.validator`/`.converter` accesses resolve.
 #[derive(Clone, Copy, Debug)]
-pub struct AttrsSpecifier {
+pub(crate) struct AttrsSpecifier {
     /// Legacy `attr.ib` accepts a positional `default`; kw-only `field` does not.
-    pub kind: AttrsFieldSpecifierKind,
+    pub(crate) kind: AttrsFieldSpecifierKind,
     /// The enclosing class, so solving can look up whether the field has a `@<field>.converter`
     /// decorator (which intercepts the `default=` value, exempting it from the field-type check).
-    pub class_def_index: ClassDefId,
+    pub(crate) class_def_index: ClassDefId,
 }
 
 /// Data for a name assignment binding.
 #[derive(Clone, Debug)]
-pub struct NameAssign {
-    pub name: Name,
+pub(crate) struct NameAssign {
+    pub(crate) name: Name,
     /// The assignment target, which can be on a different line from the value.
-    pub name_range: TextRange,
-    pub annotation: Option<(AnnotationStyle, Idx<KeyAnnotation>)>,
-    pub expr: Box<Expr>,
-    pub legacy_tparams: Option<Box<[Idx<KeyLegacyTypeParam>]>>,
-    pub is_in_function_scope: bool,
+    pub(crate) name_range: TextRange,
+    pub(crate) annotation: Option<(AnnotationStyle, Idx<KeyAnnotation>)>,
+    pub(crate) expr: Box<Expr>,
+    pub(crate) legacy_tparams: Option<Box<[Idx<KeyLegacyTypeParam>]>>,
+    pub(crate) is_in_function_scope: bool,
     /// Known global/nonlocal writes outside module scope cannot take inline annotations.
-    pub is_mutable_capture: bool,
+    pub(crate) is_mutable_capture: bool,
     /// The class whose body directly contains this assignment, if any.
-    pub class_key: Option<Idx<KeyClass>>,
-    pub first_use: FirstUse,
+    pub(crate) class_key: Option<Idx<KeyClass>>,
+    pub(crate) first_use: FirstUse,
     /// The Definition idx for this NameAssign, if infer_with_first_use is enabled.
     /// Used at solve time for inline first-use pinning and partial answer storage.
-    pub def_idx: Option<Idx<Key>>,
+    pub(crate) def_idx: Option<Idx<Key>>,
     /// If `Some`, this assignment has an implicit receiver derived from
     /// flow state (currently: a same-scope `class` definition for the same
     /// name). The receiver provides contextual typing for the RHS and acts
@@ -2742,14 +2545,14 @@ pub struct NameAssign {
     /// class. The receiver-constrained semantics live entirely in the solver;
     /// the textual assignment is still bound as a real `NameAssign` so the
     /// RHS remains available for its own diagnostics and bookkeeping.
-    pub receiver_idx: Option<Idx<Key>>,
+    pub(crate) receiver_idx: Option<Idx<Key>>,
     /// `Some` if the RHS is an attrs field specifier call (`field()` / `attr.ib()`).
-    pub attrs_field_specifier: Option<AttrsSpecifier>,
+    pub(crate) attrs_field_specifier: Option<AttrsSpecifier>,
     /// If this name was redefined or narrowed prior to this assignment, the previous definition or narrow.
-    pub last_value_or_narrow: Option<Idx<Key>>,
+    pub(crate) last_value_or_narrow: Option<Idx<Key>>,
     /// For an annotated assignment, the parameters of the enclosing function that are narrowed
     /// at this assignment.
-    pub narrowed_params: Box<[Idx<Key>]>,
+    pub(crate) narrowed_params: Box<[Idx<Key>]>,
 }
 
 impl NameAssign {
@@ -2758,7 +2561,7 @@ impl NameAssign {
     /// assignments skip implicit-type-alias wrapping and inlay-hint
     /// suggestions, since the pinning constraint already authoritatively
     /// describes the variable's type.
-    pub fn is_pinned(&self) -> bool {
+    pub(crate) fn is_pinned(&self) -> bool {
         self.annotation.is_some() || self.receiver_idx.is_some()
     }
 }
@@ -2769,47 +2572,47 @@ impl NameAssign {
 /// binding of the original `class` definition. Invariants and semantics match
 /// `NameAssign::receiver_idx`.
 #[derive(Clone, Debug)]
-pub struct MultiTargetReceiver {
-    pub name: Name,
-    pub idx: Idx<Key>,
+pub(crate) struct MultiTargetReceiver {
+    pub(crate) name: Name,
+    pub(crate) idx: Idx<Key>,
 }
 
 /// Data for a value at a specific position in an unpacked iterable expression.
 #[derive(Clone, Debug)]
-pub struct UnpackedValue {
-    pub annotation: Option<Idx<KeyAnnotation>>,
-    pub source: Idx<Key>,
-    pub range: TextRange,
-    pub position: UnpackedPosition,
-    pub receiver: Option<Box<MultiTargetReceiver>>,
+pub(crate) struct UnpackedValue {
+    pub(crate) annotation: Option<Idx<KeyAnnotation>>,
+    pub(crate) source: Idx<Key>,
+    pub(crate) range: TextRange,
+    pub(crate) position: UnpackedPosition,
+    pub(crate) receiver: Option<Box<MultiTargetReceiver>>,
     /// Whether the unpacking is in a class body, where the target defines a class attribute.
-    pub in_class_body: bool,
+    pub(crate) in_class_body: bool,
 }
 
 /// Data for a type alias binding.
 #[derive(Clone, Debug)]
-pub struct TypeAliasBinding {
-    pub name: Name,
-    pub tparams: TypeAliasParams,
-    pub key_type_alias: Idx<KeyTypeAlias>,
-    pub range: TextRange,
+pub(crate) struct TypeAliasBinding {
+    pub(crate) name: Name,
+    pub(crate) tparams: TypeAliasParams,
+    pub(crate) key_type_alias: Idx<KeyTypeAlias>,
+    pub(crate) range: TextRange,
 }
 
 /// Data for a type alias reference binding.
 #[derive(Clone, Debug)]
-pub struct TypeAliasRefBinding {
-    pub name: Name,
-    pub key_type_alias: Idx<KeyTypeAlias>,
-    pub tparams: TypeAliasParams,
+pub(crate) struct TypeAliasRefBinding {
+    pub(crate) name: Name,
+    pub(crate) key_type_alias: Idx<KeyTypeAlias>,
+    pub(crate) tparams: TypeAliasParams,
 }
 
 /// Data for assigning to an attribute.
 #[derive(Clone, Debug)]
-pub struct AssignToAttribute {
-    pub attr: ExprAttribute,
-    pub value: Box<ExprOrBinding>,
+pub(crate) struct AssignToAttribute {
+    pub(crate) attr: ExprAttribute,
+    pub(crate) value: Box<ExprOrBinding>,
     /// `Final` fields may be assigned inside `__init__`
-    pub allow_assign_to_final: bool,
+    pub(crate) allow_assign_to_final: bool,
 }
 
 /// Data for an exhaustiveness check binding.
@@ -2818,9 +2621,9 @@ pub struct AssignToAttribute {
 /// if ANY entry narrows to `Never`, the construct is exhaustive. This enables multi-subject
 /// and isinstance-based exhaustiveness without complex subject-extraction logic.
 #[derive(Clone, Debug)]
-pub struct ExhaustiveBinding {
-    pub kind: ExhaustivenessKind,
-    pub narrow_entries: Vec<(Idx<Key>, Box<NarrowOp>, TextRange)>,
+pub(crate) struct ExhaustiveBinding {
+    pub(crate) kind: ExhaustivenessKind,
+    pub(crate) narrow_entries: Vec<(Idx<Key>, Box<NarrowOp>, TextRange)>,
 }
 
 /// A point in a suite that control passes only under a condition binding cannot settle.
@@ -2828,21 +2631,21 @@ pub struct ExhaustiveBinding {
 /// Consecutive gates chain: a statement runs only if *every* gate before it was passed, which
 /// makes the suite dead from the first gate that cannot be.
 #[derive(Clone, Debug)]
-pub struct SuiteGate {
-    pub condition: GateCondition,
+pub(crate) struct SuiteGate {
+    pub(crate) condition: GateCondition,
     /// Where this gate's dead region would begin: the first statement following it that is not a
     /// `raise` or a failing `assert`.
-    pub start: TextSize,
+    pub(crate) start: TextSize,
     /// The expression statement at `start`, if that is what the region begins with. One of type
     /// `Never` is a divergence marker like a `raise`, the shape `assert_never` takes, and is not
     /// reported even when the gate is closed. The gate that statement opens covers whatever
     /// follows it.
-    pub expr_at_start: Option<Idx<Key>>,
+    pub(crate) expr_at_start: Option<Idx<Key>>,
 }
 
 /// What must hold for control to pass a [`SuiteGate`].
 #[derive(Clone, Debug)]
-pub enum GateCondition {
+pub(crate) enum GateCondition {
     /// A `with` whose body ended in a jump. Control continues past it only if one of these
     /// managers suppresses the exception that reached it, so the code after is dead when every
     /// one of them is known not to.
@@ -2862,23 +2665,23 @@ pub enum GateCondition {
 /// Data for the reachability of the code following a `with` statement whose body
 /// raised, or may have raised before executing a terminating jump.
 #[derive(Clone, Debug)]
-pub struct SuppressedException {
+pub(crate) struct SuppressedException {
     /// The context expressions of the `with` items, outermost first. Any one of them
     /// suppressing the exception is enough for control flow to resume.
-    pub contexts: Box<[Idx<Key>]>,
-    pub kind: IsAsync,
+    pub(crate) contexts: Box<[Idx<Key>]>,
+    pub(crate) kind: IsAsync,
     /// Set when the body did not syntactically terminate but ended in an expression
     /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
     /// only terminates if this solves to `Never`.
-    pub body: Option<Idx<Key>>,
+    pub(crate) body: Option<Idx<Key>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct LambdaParamId(pub u32);
+pub(crate) struct LambdaParamId(pub(crate) u32);
 
 /// Which rule a lambda's parameters follow, decided while its enclosing expression is bound.
 #[derive(Copy, Clone, Debug)]
-pub enum LambdaKind {
+pub(crate) enum LambdaKind {
     Ordinary,
     /// A lambda whose parameter denotes a type rather than a runtime value.
     TypeLevel,
@@ -2886,32 +2689,32 @@ pub enum LambdaKind {
 
 /// Binding data for a parameter introduced by a type-level lambda.
 #[derive(Clone, Debug)]
-pub struct TypeLevelLambdaParameter {
+pub(crate) struct TypeLevelLambdaParameter {
     /// Retained because the lambda expression can still pass through ordinary callable inference.
     /// With `identifier`, it determines the synthetic type binder independently of solve order.
-    pub id: LambdaParamId,
-    pub identifier: Identifier,
+    pub(crate) id: LambdaParamId,
+    pub(crate) identifier: Identifier,
 }
 
 /// Data for `Binding::Import`. Carries the `(module, name)` of an imported
 /// symbol, plus metadata for downstream consumers.
 #[derive(Clone, Debug)]
-pub struct ImportBinding {
+pub(crate) struct ImportBinding {
     /// The module being imported from.
-    pub module: ModuleName,
+    pub(crate) module: ModuleName,
     /// The name being imported.
-    pub name: Name,
+    pub(crate) name: Name,
     /// The original name's location for renamed imports. For example, in
     /// `from foo import bar as baz`, this is the range of `bar`. `None`
     /// for non-renamed imports.
-    pub original_name_range: Option<TextRange>,
+    pub(crate) original_name_range: Option<TextRange>,
     /// `Some(range)` for user-written explicit `from X import Y` forms,
     /// where a deprecation warning should fire at solve time, attached
     /// to `range`. `None` for implicit synthetic imports (builtins
     /// wildcard injection, `typing.List` → `builtins.list` legacy
     /// aliases, and `from X import *` wildcards) where emitting
     /// per-name deprecation would be noise.
-    pub check_deprecated: Option<TextRange>,
+    pub(crate) check_deprecated: Option<TextRange>,
     /// If `Some`, the caller did NOT verify the name exists at bind
     /// time (so that the target module's Exports were not forced). At
     /// solve time, if the name is missing from the module's Exports,
@@ -2919,48 +2722,48 @@ pub struct ImportBinding {
     /// missing-attribute cascade. If `None`, the caller verified
     /// existence (wildcards, builtins injection, legacy typing aliases)
     /// and the solver may safely assume the export exists.
-    pub fallback: Option<ImportFallback>,
+    pub(crate) fallback: Option<ImportFallback>,
 }
 
 /// Information required by the solve-time fallback cascade for
 /// [`ImportBinding::fallback`].
 #[derive(Clone, Debug)]
-pub struct ImportFallback {
+pub(crate) struct ImportFallback {
     /// Diagnostic context for the imported name. Its range is the per-name
     /// range (the `Alias` range, e.g. just `Y` or `Y as Z`), which anchors a
     /// `MissingModuleAttribute` error if the name can't be resolved inside an
     /// existing module, or a find error for the submodule the name refers to.
     /// The missing-module error for the module itself is handled by a separate
     /// per-statement `Binding::Module`.
-    pub diagnostic: ModuleDiagnostic,
+    pub(crate) diagnostic: ModuleDiagnostic,
     /// If true, the import site is dead code (statically unreachable).
     /// Suppress the missing-attribute error in that case — the bind-time
     /// logic did the same via `is_unreachable_from_static_test`.
-    pub is_unreachable: bool,
+    pub(crate) is_unreachable: bool,
 }
 
 /// Data for a name in a class body that wasn't found in the static scope.
 #[derive(Clone, Debug)]
-pub struct ClassBodyUnknownName {
-    pub class_key: Idx<KeyClass>,
-    pub name: Identifier,
-    pub suggestion: Option<Name>,
+pub(crate) struct ClassBodyUnknownName {
+    pub(crate) class_key: Idx<KeyClass>,
+    pub(crate) name: Identifier,
+    pub(crate) suggestion: Option<Name>,
 }
 
 /// Where and how to report a `FindError` for the module of a `Binding::Module`.
 #[derive(Clone, Debug)]
-pub struct ModuleDiagnostic {
-    pub range: TextRange,
+pub(crate) struct ModuleDiagnostic {
+    pub(crate) range: TextRange,
     /// The names bound by the import have a fallback in an `except` clause, so only a module
     /// found without type information is reported.
-    pub is_optional_import: bool,
+    pub(crate) is_optional_import: bool,
     /// The import is inside an `if TYPE_CHECKING:` block and never runs, so a module found
     /// without its source is not reported.
-    pub is_in_type_checking_block: bool,
+    pub(crate) is_in_type_checking_block: bool,
 }
 
 #[derive(Clone, Debug)]
-pub enum Binding {
+pub(crate) enum Binding {
     /// An expression, optionally with a Key saying what the type must be.
     /// The Key must be a type of types, e.g. `Type::Type`.
     Expr(Option<Idx<KeyAnnotation>>, Box<Expr>),
@@ -3586,7 +3389,7 @@ impl DisplayWith<Bindings> for Binding {
 impl Binding {
     /// Return the best guess for the kind of a symbol X, if this binding is pointed to by
     /// a definition key of X.
-    pub fn symbol_kind(&self) -> Option<SymbolKind> {
+    pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
         match self {
             Binding::TypeVar(_)
             | Binding::ParamSpec(_)
@@ -3674,7 +3477,7 @@ impl Binding {
 /// An export binding. Every export is a forward reference to a `Key`, optionally
 /// with an annotation, except for a special form exported by `typing_extensions`.
 #[derive(Clone, Debug)]
-pub enum BindingExport {
+pub(crate) enum BindingExport {
     Forward(Idx<Key>),
     PromoteForward(Idx<Key>),
     AnnotatedForward(Idx<KeyAnnotation>, Idx<Key>),
@@ -3684,7 +3487,7 @@ pub enum BindingExport {
 }
 
 impl BindingExport {
-    pub fn forward_maybe_promote(idx: Idx<Key>, name: &Name) -> Self {
+    pub(crate) fn forward_maybe_promote(idx: Idx<Key>, name: &Name) -> Self {
         if is_constant_name(name) {
             Self::Forward(idx)
         } else {
@@ -3693,7 +3496,7 @@ impl BindingExport {
     }
 
     /// The forwarded key index that this export points to.
-    pub fn key_idx(&self) -> Idx<Key> {
+    pub(crate) fn key_idx(&self) -> Idx<Key> {
         match self {
             Self::Forward(idx)
             | Self::PromoteForward(idx)
@@ -3732,19 +3535,19 @@ impl DisplayWith<Bindings> for BindingExport {
 /// Does an AnnAssign defining an Annotation have a value? Used to validate
 /// some qualifiers like `Final` that require an initial value.
 #[derive(Debug, Clone, Copy, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub enum AnnAssignHasValue {
+pub(crate) enum AnnAssignHasValue {
     Yes,
     No,
 }
 
 #[derive(Debug, Clone, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub struct AnnotationWithTarget {
-    pub target: AnnotationTarget,
-    pub annotation: Annotation,
+pub(crate) struct AnnotationWithTarget {
+    pub(crate) target: AnnotationTarget,
+    pub(crate) annotation: Annotation,
 }
 
 impl AnnotationWithTarget {
-    pub fn ty(&self, heap: &TypeHeap, stdlib: &Stdlib) -> Option<Type> {
+    pub(crate) fn ty(&self, heap: &TypeHeap, stdlib: &Stdlib) -> Option<Type> {
         let annotation_ty = self.annotation.ty.as_ref()?;
         match self.target {
             AnnotationTarget::ArgsParam(_) => {
@@ -3784,7 +3587,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
 }
 
 #[derive(Debug, Clone, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub enum AnnotationTarget {
+pub(crate) enum AnnotationTarget {
     /// A function parameter with a type annotation
     Param(Name),
     ArgsParam(Name),
@@ -3815,7 +3618,7 @@ impl Display for AnnotationTarget {
 }
 
 impl AnnotationTarget {
-    pub fn type_form_context(&self) -> TypeFormContext<'static> {
+    pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
             Self::Param(_) => TypeFormContext::ParameterAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
@@ -3830,7 +3633,7 @@ impl AnnotationTarget {
 
 /// Values that return an annotation.
 #[derive(Clone, Debug)]
-pub enum BindingAnnotation {
+pub(crate) enum BindingAnnotation {
     /// The type is annotated to be this key, will have the outer type removed.
     /// Optionally occurring within a class, in which case Self refers to this class.
     /// For a parameter/return annotation of an `@override` method, the final field
@@ -3877,7 +3680,7 @@ impl DisplayWith<Bindings> for BindingAnnotation {
 
 /// Binding for a class.
 #[derive(Clone, Debug)]
-pub enum BindingClass {
+pub(crate) enum BindingClass {
     ClassDef(ClassBinding),
     FunctionalClassDef(ClassDefId, Identifier),
 }
@@ -3893,13 +3696,11 @@ impl DisplayWith<Bindings> for BindingClass {
 
 /// Binding for a class.
 #[derive(Clone, Debug)]
-pub struct BindingTParams {
-    /// The class whose type parameters these are.
-    pub class_idx: Idx<KeyClass>,
-    pub name: Identifier,
-    pub scoped_type_params: Option<Box<TypeParams>>,
-    pub generic_bases: Box<[BaseClassGeneric]>,
-    pub legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
+pub(crate) struct BindingTParams {
+    pub(crate) name: Identifier,
+    pub(crate) scoped_type_params: Option<Box<TypeParams>>,
+    pub(crate) generic_bases: Box<[BaseClassGeneric]>,
+    pub(crate) legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
 }
 
 impl DisplayWith<Bindings> for BindingTParams {
@@ -3910,11 +3711,11 @@ impl DisplayWith<Bindings> for BindingTParams {
 
 /// Binding for the base class types of a class.
 #[derive(Clone, Debug)]
-pub struct BindingClassBaseType {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingClassBaseType {
+    pub(crate) class_idx: Idx<KeyClass>,
     /// The base class list, as expressions.
-    pub bases: Arc<[BaseClass]>,
-    pub is_new_type: bool,
+    pub(crate) bases: Arc<[BaseClass]>,
+    pub(crate) is_new_type: bool,
 }
 
 impl DisplayWith<Bindings> for BindingClassBaseType {
@@ -3929,7 +3730,7 @@ impl DisplayWith<Bindings> for BindingClassBaseType {
 
 /// Represents everything we know about a class field definition at binding time.
 #[derive(Clone, Debug)]
-pub enum ClassFieldDefinition {
+pub(crate) enum ClassFieldDefinition {
     /// Declared by an annotation, with no assignment.
     /// `initialized_in_recognized_method` is true if the field is assigned in a recognized
     /// instance attribute-defining method (e.g., `__init__`), meaning a Final field
@@ -4074,16 +3875,16 @@ impl DisplayWith<Bindings> for ClassFieldDefinition {
 /// either the class body or in method (like `__init__`) that we recognize as
 /// defining instance attributes.
 #[derive(Clone, Debug)]
-pub struct BindingClassField {
-    pub class_idx: Idx<KeyClass>,
-    pub name: Name,
-    pub range: TextRange,
-    pub definition: ClassFieldDefinition,
+pub(crate) struct BindingClassField {
+    pub(crate) class_idx: Idx<KeyClass>,
+    pub(crate) name: Name,
+    pub(crate) range: TextRange,
+    pub(crate) definition: ClassFieldDefinition,
 }
 
 impl BindingClassField {
     /// Extract literal slot names and their editable content ranges from the checked field.
-    pub fn explicit_slots(&self) -> Option<Vec<(Name, Option<TextRange>)>> {
+    pub(crate) fn explicit_slots(&self) -> Option<Vec<(Name, Option<TextRange>)>> {
         let ClassFieldDefinition::AssignedInBody { value, .. } = &self.definition else {
             return None;
         };
@@ -4131,20 +3932,20 @@ impl DisplayWith<Bindings> for BindingClassField {
 /// method (e.g. a constructor); if an attribute is inferred only from assignments
 /// in non-recognized methods, we will infer its type but also produce a type error.
 #[derive(Clone, Debug)]
-pub struct MethodThatSetsAttr {
-    pub method_name: Name,
-    pub recognized_attribute_defining_method: bool,
-    pub instance_or_class: MethodSelfKind,
+pub(crate) struct MethodThatSetsAttr {
+    pub(crate) method_name: Name,
+    pub(crate) recognized_attribute_defining_method: bool,
+    pub(crate) instance_or_class: MethodSelfKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MethodSelfKind {
+pub(crate) enum MethodSelfKind {
     Instance,
     Class,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum NNModuleRegistrationKind {
+pub(crate) enum NNModuleRegistrationKind {
     Buffer,
     Parameter,
 }
@@ -4152,20 +3953,20 @@ pub enum NNModuleRegistrationKind {
 impl NNModuleRegistrationKind {
     const ALL: [Self; 2] = [Self::Buffer, Self::Parameter];
 
-    pub fn from_method_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_method_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|kind| kind.method_name() == name)
     }
 
-    pub fn method_name(self) -> &'static str {
+    pub(crate) fn method_name(self) -> &'static str {
         match self {
             Self::Buffer => "register_buffer",
             Self::Parameter => "register_parameter",
         }
     }
 
-    pub fn value_parameter_name(self) -> &'static str {
+    pub(crate) fn value_parameter_name(self) -> &'static str {
         match self {
             Self::Buffer => "tensor",
             Self::Parameter => "param",
@@ -4174,20 +3975,20 @@ impl NNModuleRegistrationKind {
 }
 
 #[derive(Clone, Debug)]
-pub struct NNModuleRegistration {
-    pub kind: NNModuleRegistrationKind,
-    pub value: Expr,
+pub(crate) struct NNModuleRegistration {
+    pub(crate) kind: NNModuleRegistrationKind,
+    pub(crate) value: Expr,
 }
 
-pub type NNModuleRegistrations = SmallMap<Name, Vec<NNModuleRegistration>>;
+pub(crate) type NNModuleRegistrations = SmallMap<Name, Vec<NNModuleRegistration>>;
 
 /// Bindings for fields synthesized by a class, such as a dataclass's `__init__` method. This
 /// has to be its own key/binding type because of the dependencies between the various pieces of
 /// information about a class: ClassDef -> ClassMetadata -> ClassField -> ClassSynthesizedFields.
 #[derive(Clone, Debug)]
-pub struct BindingClassSynthesizedFields {
-    pub class_idx: Idx<KeyClass>,
-    pub nn_module_registrations: Option<Box<NNModuleRegistrations>>,
+pub(crate) struct BindingClassSynthesizedFields {
+    pub(crate) class_idx: Idx<KeyClass>,
+    pub(crate) nn_module_registrations: Option<Box<NNModuleRegistrations>>,
 }
 
 impl DisplayWith<Bindings> for BindingClassSynthesizedFields {
@@ -4201,8 +4002,8 @@ impl DisplayWith<Bindings> for BindingClassSynthesizedFields {
 }
 
 #[derive(Clone, Debug)]
-pub struct BindingVariance {
-    pub class_key: Idx<KeyClass>,
+pub(crate) struct BindingVariance {
+    pub(crate) class_key: Idx<KeyClass>,
 }
 
 impl DisplayWith<Bindings> for BindingVariance {
@@ -4215,8 +4016,8 @@ impl DisplayWith<Bindings> for BindingVariance {
 ///
 /// Checks that produce answers used by downstream lookups should remain separate keys.
 #[derive(Clone, Debug)]
-pub struct BindingClassChecks {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingClassChecks {
+    pub(crate) class_idx: Idx<KeyClass>,
 }
 
 impl DisplayWith<Bindings> for BindingClassChecks {
@@ -4227,8 +4028,8 @@ impl DisplayWith<Bindings> for BindingClassChecks {
 
 /// Class decorators are read independently of the class's bases and fields.
 #[derive(Clone, Debug)]
-pub struct BindingClassDeprecation {
-    pub class_metadata_idx: Idx<KeyClassMetadata>,
+pub(crate) struct BindingClassDeprecation {
+    pub(crate) class_metadata_idx: Idx<KeyClassMetadata>,
 }
 
 impl DisplayWith<Bindings> for BindingClassDeprecation {
@@ -4244,24 +4045,24 @@ impl DisplayWith<Bindings> for BindingClassDeprecation {
 /// Binding for the class's metadata (anything obtained directly from base classes,
 /// except for the MRO which is kept separate to avoid cycles).
 #[derive(Clone, Debug)]
-pub struct BindingClassMetadata {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingClassMetadata {
+    pub(crate) class_idx: Idx<KeyClass>,
     /// The base class list, as expressions.
-    pub bases: Arc<[BaseClass]>,
+    pub(crate) bases: Arc<[BaseClass]>,
     /// The class keywords (these are keyword args that appear in the base class list, the
     /// Python runtime will dispatch most of them to the metaclass, but the metaclass
     /// itself can also potentially be one of these).
-    pub keywords: Box<[Keyword]>,
+    pub(crate) keywords: Box<[Keyword]>,
     /// The class decorators.
-    pub decorators: Box<[Idx<KeyDecorator>]>,
+    pub(crate) decorators: Box<[Idx<KeyDecorator>]>,
     /// Is this a new type? True only for synthesized classes created from a `NewType` call.
-    pub is_new_type: bool,
-    pub pydantic_config_dict: PydanticConfigDict,
+    pub(crate) is_new_type: bool,
+    pub(crate) pydantic_config_dict: PydanticConfigDict,
     /// Field names targeted by `@field_validator(..., mode='before'|'plain')` decorators.
     /// These fields accept `Any` in `__init__` because the validator can transform arbitrary input.
-    pub pydantic_before_validator_fields: Box<[Name]>,
+    pub(crate) pydantic_before_validator_fields: Box<[Name]>,
     /// Django-specific field information.
-    pub django_field_info: Box<DjangoFieldInfo>,
+    pub(crate) django_field_info: Box<DjangoFieldInfo>,
 }
 
 impl DisplayWith<Bindings> for BindingClassMetadata {
@@ -4276,14 +4077,14 @@ impl DisplayWith<Bindings> for BindingClassMetadata {
 
 /// Binding for Django relations in a module, used to synthesize reverse relationships.
 #[derive(Clone, Debug)]
-pub struct BindingDjangoRelations {
-    pub classes: Box<[DjangoRelationClass]>,
+pub(crate) struct BindingDjangoRelations {
+    pub(crate) classes: Box<[DjangoRelationClass]>,
 }
 
 #[derive(Clone, Debug)]
-pub struct DjangoRelationClass {
-    pub class_idx: Idx<KeyClass>,
-    pub fields: Box<[Idx<KeyClassField>]>,
+pub(crate) struct DjangoRelationClass {
+    pub(crate) class_idx: Idx<KeyClass>,
+    pub(crate) fields: Box<[Idx<KeyClassField>]>,
 }
 
 impl DisplayWith<Bindings> for BindingDjangoRelations {
@@ -4295,8 +4096,8 @@ impl DisplayWith<Bindings> for BindingDjangoRelations {
 /// Binding for the class's MRO
 /// This requires base classes; these should match what `BindingClassMetadata` has.
 #[derive(Clone, Debug)]
-pub struct BindingClassMro {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingClassMro {
+    pub(crate) class_idx: Idx<KeyClass>,
 }
 
 impl DisplayWith<Bindings> for BindingClassMro {
@@ -4309,8 +4110,8 @@ impl DisplayWith<Bindings> for BindingClassMro {
 /// both metadata and MRO for `class_idx`; both must be available, so this
 /// binding must be inserted everywhere `BindingClassMro` is.
 #[derive(Clone, Debug)]
-pub struct BindingClassDisjointBase {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingClassDisjointBase {
+    pub(crate) class_idx: Idx<KeyClass>,
 }
 
 impl DisplayWith<Bindings> for BindingClassDisjointBase {
@@ -4324,8 +4125,8 @@ impl DisplayWith<Bindings> for BindingClassDisjointBase {
 }
 
 #[derive(Clone, Debug)]
-pub struct BindingAbstractClassCheck {
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct BindingAbstractClassCheck {
+    pub(crate) class_idx: Idx<KeyClass>,
 }
 
 impl DisplayWith<Bindings> for BindingAbstractClassCheck {
@@ -4341,15 +4142,15 @@ impl DisplayWith<Bindings> for BindingAbstractClassCheck {
 #[derive(Clone, Debug)]
 /// A name in the signature or bases of a definition that may be a legacy type parameter
 /// (`T = typing.TypeVar("T")`) of that definition.
-pub struct BindingLegacyTypeParam {
+pub(crate) struct BindingLegacyTypeParam {
     /// The definition and the position of the name among the names that the definition's
     /// collector met, which identify the `Quantified` if the name is a type variable.
-    pub anchor: AnchorIndex,
-    pub source: LegacyTypeParamSource,
+    pub(crate) anchor: AnchorIndex,
+    pub(crate) source: LegacyTypeParamSource,
 }
 
 #[derive(Clone, Debug)]
-pub enum LegacyTypeParamSource {
+pub(crate) enum LegacyTypeParamSource {
     /// The key points directly to an expression that may be a legacy type parameter.
     ParamKeyed(Idx<Key>),
     ModuleKeyed(Box<LegacyTypeParamModule>),
@@ -4358,14 +4159,14 @@ pub enum LegacyTypeParamSource {
 /// A module attribute that may be a legacy type parameter. For `pkg.mod.T`, `base` is
 /// the binding for the local name `pkg`, and `attrs` contains `mod` and `T`.
 #[derive(Clone, Debug)]
-pub struct LegacyTypeParamModule {
+pub(crate) struct LegacyTypeParamModule {
     /// The binding for the dotted reference's base name.
     /// Every possible legacy type param from the same module rebinds this name, so `base` points
     /// to the preceding binding for the base name, with the first legacy type param binding
     /// pointing to the original binding for the base name.
-    pub base: Idx<Key>,
+    pub(crate) base: Idx<Key>,
     /// The attribute path from the base name to the possible type parameter.
-    pub attrs: Vec1<Name>,
+    pub(crate) attrs: Vec1<Name>,
 }
 
 impl DisplayWith<Bindings> for BindingLegacyTypeParam {
@@ -4386,7 +4187,7 @@ impl DisplayWith<Bindings> for BindingLegacyTypeParam {
 }
 
 impl BindingLegacyTypeParam {
-    pub fn idx(&self) -> Idx<Key> {
+    pub(crate) fn idx(&self) -> Idx<Key> {
         match &self.source {
             LegacyTypeParamSource::ParamKeyed(idx) => *idx,
             LegacyTypeParamSource::ModuleKeyed(module) => module.base,
@@ -4395,7 +4196,7 @@ impl BindingLegacyTypeParam {
 }
 
 #[derive(Clone, Debug)]
-pub enum BindingYield {
+pub(crate) enum BindingYield {
     Yield {
         annot: Option<Idx<KeyAnnotation>>,
         infer_send: bool,
@@ -4423,7 +4224,7 @@ impl DisplayWith<Bindings> for BindingYield {
 }
 
 #[derive(Clone, Debug)]
-pub enum BindingYieldFrom {
+pub(crate) enum BindingYieldFrom {
     YieldFrom(Option<Idx<KeyAnnotation>>, IsAsync, ExprYieldFrom),
     Invalid(ExprYieldFrom),
     Unreachable(ExprYieldFrom),

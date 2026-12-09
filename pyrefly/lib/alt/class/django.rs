@@ -64,7 +64,7 @@ const DJANGO_PRIVATE_GET_TYPE: Name = Name::new_static("_pyi_private_get_type");
 const DJANGO_PRIVATE_SET_TYPE: Name = Name::new_static("_pyi_private_set_type");
 const COMBINABLE: Name = Name::new_static("Combinable");
 
-pub fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)]) -> bool {
+pub(crate) fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)]) -> bool {
     bases_with_metadata.iter().any(|(base, base_meta)| {
         base.is(KnownClass::DjangoChoices)
             || base_meta
@@ -77,7 +77,7 @@ pub fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)
 /// Strip the label element from a Django enum tuple value.
 /// Django `Choices` enums use `(value, label)` tuples; this strips the last
 /// element (the label) and returns the remaining value portion.
-pub fn transform_django_enum_value(ty: Type, heap: &TypeHeap) -> Type {
+pub(crate) fn transform_django_enum_value(ty: Type, heap: &TypeHeap) -> Type {
     match ty {
         Type::Tuple(Tuple::Concrete(elements)) if elements.len() >= 2 => {
             let value_len = elements.len() - 1;
@@ -803,7 +803,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Specialize model fields while retaining their normal descriptor overloads.
-    pub fn get_django_class_field_type(
+    pub(crate) fn get_django_class_field_type(
         &self,
         ty: &Type,
         class: &Class,
@@ -928,7 +928,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Return the read and assignment types of a Django field.
-    pub fn get_django_field_types(
+    pub(crate) fn get_django_field_types(
         &self,
         ty: &Type,
         class: &Class,
@@ -1532,15 +1532,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn is_foreign_key_like_field(&self, field: &Class) -> bool {
+    pub(crate) fn is_foreign_key_like_field(&self, field: &Class) -> bool {
         field.is(KnownClass::DjangoForeignKey) || field.is(KnownClass::DjangoOneToOneField)
     }
 
-    pub fn is_many_to_many_field(&self, field: &Class) -> bool {
+    pub(crate) fn is_many_to_many_field(&self, field: &Class) -> bool {
         field.is(KnownClass::DjangoManyToManyField)
     }
 
-    pub fn get_django_enum_synthesized_fields(
+    pub(crate) fn get_django_enum_synthesized_fields(
         &self,
         cls: &Class,
     ) -> Option<ClassSynthesizedFields> {
@@ -1783,7 +1783,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn get_django_model_synthesized_fields(
+    pub(crate) fn get_django_model_synthesized_fields(
         &self,
         cls: &Class,
     ) -> Option<ClassSynthesizedFields> {
@@ -1831,7 +1831,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Some(ClassSynthesizedFields::new(fields))
     }
 
-    pub fn solve_django_reverse_relations(
+    pub(crate) fn solve_django_reverse_relations(
         &self,
         binding: &BindingDjangoRelations,
         _range: TextRange,

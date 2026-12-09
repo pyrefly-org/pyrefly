@@ -10,6 +10,8 @@ use std::mem;
 use std::slice;
 
 use dupe::Dupe as _;
+use pyrefly_config::base::InferReturnTypes;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::AssignmentTargetKind;
 use pyrefly_python::ast::Ast;
@@ -20,7 +22,11 @@ use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::function::BodyKind;
+use pyrefly_types::function::FuncDefIndex;
 use pyrefly_types::function::FuncFacts;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::TParamOwner;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_util::prelude::VecExt;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Decorator;
@@ -37,6 +43,7 @@ use ruff_python_ast::StmtExpr;
 use ruff_python_ast::StmtFunctionDef;
 use ruff_python_ast::StmtRaise;
 use ruff_python_ast::StmtReturn;
+use ruff_python_ast::TypeParam;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
 use ruff_python_ast::visitor::source_order::walk_expr;
@@ -91,13 +98,7 @@ use crate::binding::scope::Scope;
 use crate::binding::scope::UnusedParameter;
 use crate::binding::scope::UnusedVariable;
 use crate::binding::scope::YieldsAndReturns;
-use crate::config::base::InferReturnTypes;
-use crate::config::error_kind::ErrorKind;
 use crate::export::special::SpecialExport;
-use crate::types::function::FuncDefIndex;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::TParamOwner;
-use crate::types::types::AnyStyle;
 
 struct Decorators {
     has_no_type_check: bool,
@@ -187,10 +188,10 @@ impl<'a, 'b> SourceOrderVisitor<'a> for SuperMethodCallFinder<'b> {
     }
 }
 
-pub struct SelfAssignments {
-    pub method_name: Name,
-    pub instance_attributes: SmallMap<Name, MethodAttribute>,
-    pub nn_module_registrations: NNModuleRegistrations,
+pub(crate) struct SelfAssignments {
+    pub(crate) method_name: Name,
+    pub(crate) instance_attributes: SmallMap<Name, MethodAttribute>,
+    pub(crate) nn_module_registrations: NNModuleRegistrations,
 }
 
 /// Whether `x` only uses the type syntax that docstrings commonly contain: names, attribute
@@ -260,7 +261,7 @@ fn class_local_methods(body: &[Stmt]) -> SmallMap<Name, &StmtFunctionDef> {
                 };
                 for target in targets {
                     Ast::expr_assignment_targets(target, &mut |target| {
-                        if let AssignmentTargetKind::Name(name) = target.kind {
+                        if let AssignmentTargetKind::Name(name) = target {
                             methods.shift_remove(&name.id);
                         }
                     });
@@ -290,7 +291,7 @@ struct SelfAttrNames<'a> {
 
 impl<'a> SelfAttrNames<'a> {
     fn expr_lvalue(&mut self, x: &Expr, has_value: bool, in_nested_function: bool) {
-        Ast::expr_assignment_targets(x, &mut |target| match target.kind {
+        Ast::expr_assignment_targets(x, &mut |target| match target {
             AssignmentTargetKind::Name(name)
                 if !in_nested_function && name.id == *self.self_name =>
             {
@@ -333,7 +334,7 @@ impl<'a> SelfAttrNames<'a> {
             Stmt::Delete(delete) if !in_nested_function => {
                 for target in &delete.targets {
                     Ast::expr_assignment_targets(target, &mut |target| {
-                        if let AssignmentTargetKind::Attribute(attribute) = target.kind
+                        if let AssignmentTargetKind::Attribute(attribute) = target
                             && let Some(name) = Ast::expr_receiver_attr(attribute, self.self_name)
                         {
                             self.deleted_in_method_body.insert(name.id.clone());
@@ -519,7 +520,7 @@ fn called_local_initializer_attributes(body: &[Stmt], receiver: &Name) -> SmallS
 
 /// Value writes in ordinary helpers reached by direct calls from the constructor.
 /// Coverage is syntactic; the existing constructor flow analysis remains independent.
-pub(super) fn constructor_helper_attributes(body: &[Stmt]) -> SmallSet<Name> {
+pub(crate) fn constructor_helper_attributes(body: &[Stmt]) -> SmallSet<Name> {
     let Some(init) = body.iter().rev().find_map(|stmt| match stmt {
         Stmt::FunctionDef(function) if function.name.id == dunder::INIT => Some(function),
         _ => None,
@@ -782,11 +783,26 @@ impl<'a> BindingsBuilder<'a> {
         usage: &mut Usage,
         parent: &NestingContext,
         def_index: FuncDefIndex,
+        ignore_annotations: bool,
     ) -> (
         Option<(TextRange, Idx<KeyAnnotation>)>,
         Vec<Idx<KeyLegacyTypeParam>>,
     ) {
         let tparams = x.type_params.as_mut().map(|tparams| {
+            if ignore_annotations {
+                // Type parameter names can appear in evaluated argument defaults, but their
+                // bounds, constraints, and type defaults are part of the ignored signature.
+                for param in &mut tparams.type_params {
+                    match param {
+                        TypeParam::TypeVar(param) => {
+                            param.bound = None;
+                            param.default = None;
+                        }
+                        TypeParam::ParamSpec(param) => param.default = None,
+                        TypeParam::TypeVarTuple(param) => param.default = None,
+                    }
+                }
+            }
             let owner = parent.owner_path(&self.module_info, func_name.id.as_str());
             self.type_params(
                 tparams,
@@ -802,7 +818,7 @@ impl<'a> BindingsBuilder<'a> {
         // We need to bind all the parameters expressions _after_ the type params, but before the parameter names,
         // which might shadow some types.
         for (param, default) in Ast::parameters_iter_mut(&mut x.parameters) {
-            if let Some(annotation) = param.annotation.as_deref_mut() {
+            if !ignore_annotations && let Some(annotation) = param.annotation.as_deref_mut() {
                 self.ensure_type(annotation, Some(&mut legacy), self.annotation_evaluation());
             }
             if let Some(default) = default {
@@ -810,17 +826,21 @@ impl<'a> BindingsBuilder<'a> {
             }
         }
 
-        let return_ann_with_range = mem::take(&mut x.returns).map(|e| {
-            self.to_return_annotation_with_range(
-                *e,
-                func_name,
-                class_key,
-                override_func,
-                Some(&mut legacy),
-            )
-        });
+        let return_ann_with_range = mem::take(&mut x.returns)
+            .filter(|_| !ignore_annotations)
+            .map(|e| {
+                self.to_return_annotation_with_range(
+                    *e,
+                    func_name,
+                    class_key,
+                    override_func,
+                    Some(&mut legacy),
+                )
+            });
 
-        self.bind_docstring_param_types(x, class_docstring_range, &mut legacy);
+        if !ignore_annotations {
+            self.bind_docstring_param_types(x, class_docstring_range, &mut legacy);
+        }
 
         self.add_name_definitions(&legacy);
         let legacy_tparams = legacy.lookup_keys();
@@ -828,7 +848,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Seed the class cell, or an uninitialized lambda local that shadows it.
-    pub(super) fn bind_dunder_class(
+    pub(crate) fn bind_dunder_class(
         &mut self,
         range: TextRange,
         class_object_idx: Option<Idx<Key>>,
@@ -856,7 +876,6 @@ impl<'a> BindingsBuilder<'a> {
         parent: &NestingContext,
         undecorated_idx: Idx<KeyUndecoratedFunction>,
         class_key: Option<Idx<KeyClass>>,
-        is_async: bool,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
@@ -867,7 +886,7 @@ impl<'a> BindingsBuilder<'a> {
         Vec<UnusedVariable>,
     ) {
         self.scopes
-            .push_function_scope(range, func_name, class_key.is_some(), is_async);
+            .push_function_scope(range, func_name, class_key.is_some());
         self.parameters(
             parameters,
             undecorated_idx,
@@ -913,7 +932,6 @@ impl<'a> BindingsBuilder<'a> {
         func_name: &Identifier,
         undecorated_idx: Idx<KeyUndecoratedFunction>,
         class_key: Option<Idx<KeyClass>>,
-        is_async: bool,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
@@ -921,7 +939,7 @@ impl<'a> BindingsBuilder<'a> {
     ) -> Option<SelfAssignments> {
         // Push a scope to create the parameter keys (but do nothing else with it).
         self.scopes
-            .push_function_scope(range, func_name, class_key.is_some(), is_async);
+            .push_function_scope(range, func_name, class_key.is_some());
         self.parameters(
             parameters,
             undecorated_idx,
@@ -1051,17 +1069,15 @@ impl<'a> BindingsBuilder<'a> {
                     );
                     ReturnTypeKind::ShouldTrustAnnotation {
                         annotation,
-                        range,
                         is_generator,
                     }
                 }
                 // We have an explicit return annotation on a stub function, so we just trust it, ignoring the implicit return.
-                (Some((range, annotation)), Some(_), true)
+                (Some((_, annotation)), Some(_), true)
                 // We have an explicit return annotation and no implicit return.
-                | (Some((range, annotation)), None, _) => {
+                | (Some((_, annotation)), None, _) => {
                     ReturnTypeKind::ShouldTrustAnnotation {
                         annotation,
-                        range,
                         is_generator,
                     }
                 }
@@ -1284,7 +1300,6 @@ impl<'a> BindingsBuilder<'a> {
                 func_name,
                 undecorated_idx,
                 class_key,
-                is_async,
                 method_self_kind,
                 has_receiver,
                 override_func,
@@ -1301,7 +1316,6 @@ impl<'a> BindingsBuilder<'a> {
                 parent,
                 undecorated_idx,
                 class_key,
-                is_async,
                 method_self_kind,
                 has_receiver,
                 override_func,
@@ -1331,7 +1345,6 @@ impl<'a> BindingsBuilder<'a> {
                     parent,
                     undecorated_idx,
                     class_key,
-                    is_async,
                     method_self_kind,
                     has_receiver,
                     override_func,
@@ -1372,7 +1385,7 @@ impl<'a> BindingsBuilder<'a> {
         (body_kind, !skips_body, is_return_inferred, self_assignments)
     }
 
-    pub fn function_def(&mut self, mut x: StmtFunctionDef, parent: &NestingContext) {
+    pub(crate) fn function_def(&mut self, mut x: StmtFunctionDef, parent: &NestingContext) {
         // Parse-error recovery produces a nameless function (e.g. a `def` with no
         // name, or a decorator with no definition after it). It defines nothing,
         // but its decorators are still expressions that the static definitions pass
@@ -1431,6 +1444,7 @@ impl<'a> BindingsBuilder<'a> {
             def_idx.usage(),
             parent,
             func_def_index,
+            decorators.has_no_type_check,
         );
 
         let docstring_range = Docstring::range_from_stmts(x.body.as_slice());
@@ -1519,20 +1533,20 @@ impl<'a> BindingsBuilder<'a> {
 /// it, and the ranges of the `if` suites enclosing it whose test may make it dead.
 #[derive(Clone)]
 pub(crate) struct LastPathExpr<'a> {
-    pub last: LastStmt,
-    pub expr: &'a Expr,
-    pub guards: Box<[TextRange]>,
+    pub(crate) last: LastStmt,
+    pub(crate) expr: &'a Expr,
+    pub(crate) guards: Box<[TextRange]>,
 }
 
 /// Path endings as a DNF: the region diverges if any clause fully diverges.
 /// Each clause is an AND of endings (every path in that alternative must be Never /
 /// non-fallthrough). An empty clause means that alternative never falls through.
 pub(crate) struct LastExpressions<'a> {
-    pub clauses: Vec<Vec<LastPathExpr<'a>>>,
+    pub(crate) clauses: Vec<Vec<LastPathExpr<'a>>>,
     /// Set when the configured environment decided which paths exist, by pruning a branch or
     /// settling an assertion. The answer then holds for that configuration only, which suits
     /// inferring a return type but not reporting code as dead.
-    pub decided_by_environment: bool,
+    pub(crate) decided_by_environment: bool,
 }
 
 fn or_dnf<'a>(
@@ -1822,8 +1836,8 @@ mod tests {
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
 
-    use super::SelfAttrNames;
-    use super::SelfAttrWrite;
+    use crate::binding::function::SelfAttrNames;
+    use crate::binding::function::SelfAttrWrite;
 
     #[test]
     fn self_attr_names_expr_lvalue_preserves_supported_targets() {

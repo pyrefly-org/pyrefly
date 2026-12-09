@@ -6,6 +6,9 @@
  */
 
 use pyrefly_build::handle::Handle;
+use pyrefly_types::class::ClassType;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::types::Type;
 
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::binding::binding::KeyClassMetadata;
@@ -14,11 +17,8 @@ use crate::state::state::StateReader;
 use crate::test::util::get_class;
 use crate::test::util::mk_state;
 use crate::testcase;
-use crate::types::class::ClassType;
-use crate::types::literal::Lit;
-use crate::types::types::Type;
 
-pub fn get_class_metadata<'a>(
+fn get_class_metadata<'a>(
     name: &str,
     handle: &Handle,
     reader: &'a StateReader<'_>,

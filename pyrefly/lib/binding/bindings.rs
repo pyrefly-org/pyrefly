@@ -16,11 +16,14 @@ use std::sync::OnceLock;
 use dupe::Dupe;
 use fxhash::FxHashMap;
 use itertools::Itertools;
+use pyrefly_config::base::InferReturnTypes;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_graph::index::Index;
 use pyrefly_graph::index_map::IndexMap;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::qname::QName;
@@ -35,10 +38,20 @@ use pyrefly_types::declaration::DeclarationRow;
 use pyrefly_types::def_path::DefPath;
 use pyrefly_types::function::FuncDef;
 use pyrefly_types::function::FuncDefIndex;
+use pyrefly_types::globals::ImplicitGlobal;
+use pyrefly_types::quantified::AnchorIndex;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedIdentity;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::QuantifiedOrigin;
+use pyrefly_types::quantified::TParamDecl;
+use pyrefly_types::quantified::TParamOwner;
+use pyrefly_types::special_form::SpecialForm;
 use pyrefly_types::type_alias::TypeAliasDef;
 use pyrefly_types::type_alias::TypeAliasIndex;
 use pyrefly_types::type_info::JoinStyle;
 use pyrefly_types::type_var::RestrictionKind;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::gas::Gas;
 use pyrefly_util::suggest::Candidate;
@@ -140,8 +153,6 @@ use crate::binding::shape_type::ShapeDeclarations;
 use crate::binding::shape_type::TypeParameterBound;
 use crate::binding::stmt::LoopMentions;
 use crate::binding::table::TableKeyed;
-use crate::config::base::InferReturnTypes;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
@@ -150,7 +161,6 @@ use crate::export::definitions::MutableCaptureKind;
 use crate::export::exports::Exports;
 use crate::export::exports::LookupExport;
 use crate::export::special::SpecialExport;
-use crate::module::module_info::ModuleInfo;
 use crate::module::ruff_syntax;
 use crate::solver::solver::Solver;
 use crate::state::errors::ModuleRanges;
@@ -159,23 +169,13 @@ use crate::state::loader::FindingOrError;
 use crate::table;
 use crate::table_for_each;
 use crate::table_try_for_each;
-use crate::types::globals::ImplicitGlobal;
-use crate::types::quantified::AnchorIndex;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::QuantifiedIdentity;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::QuantifiedOrigin;
-use crate::types::quantified::TParamDecl;
-use crate::types::quantified::TParamOwner;
-use crate::types::special_form::SpecialForm;
-use crate::types::types::AnyStyle;
 
 /// The result of looking up a name. Similar to `NameReadInfo`, but
 /// differs because the `BindingsBuilder` layer is responsible for both
 /// intercepting first-usage reads and for wrapping forward-reference `Key`s
 /// in `Idx<Key>` by inserting them into the bindings table.
 #[derive(Debug)]
-pub enum NameLookupResult {
+pub(crate) enum NameLookupResult {
     /// I am the bound key for this name in the current scope stack.
     /// I might be:
     /// - initialized (either part of the current flow, or an anywhere-style
@@ -212,34 +212,38 @@ impl NameLookupResult {
 
 /// Identifies an `UnsetNode` in the module's table of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UnsetNodeId(u32);
+pub(crate) struct UnsetNodeId(u32);
 
 /// A merge that paths on which a name is unset pass through. The nodes form a graph rather than a
 /// list of paths, so that paths which share their earlier merges share their nodes, and the graph
 /// grows by at most one node per value at each merge.
 #[derive(Debug, Clone)]
-pub struct UnsetNode {
+pub(crate) struct UnsetNode {
     /// The termination keys of the branches that carry the paths through this merge. A path
     /// continues past the merge only if one of these keys does not have `Never` type.
-    pub keys: Box<[Idx<Key>]>,
+    pub(crate) keys: Box<[Idx<Key>]>,
     /// The nodes of the merges the paths passed through before this one, each created before
     /// this node. Empty for the merge at which the name became unset.
-    pub previous: Box<[UnsetNodeId]>,
+    pub(crate) previous: Box<[UnsetNodeId]>,
 }
 
 /// The table of `UnsetNode`s for a module, which only grows while binding.
 #[derive(Debug, Clone, Default)]
-pub struct UnsetNodes(Vec<UnsetNode>);
+pub(crate) struct UnsetNodes(Vec<UnsetNode>);
 
 impl UnsetNodes {
     /// Add the node for the merge at which a name became unset.
-    pub fn push_start(&mut self, keys: Vec<Idx<Key>>) -> UnsetNodeId {
+    pub(crate) fn push_start(&mut self, keys: Vec<Idx<Key>>) -> UnsetNodeId {
         self.push(keys, Vec::new())
     }
 
     /// Add the node for a later merge on paths that already passed through `previous`, which must
     /// be non-empty, since an empty `previous` marks the merge at which the name became unset.
-    pub fn push_merge(&mut self, keys: Vec<Idx<Key>>, previous: Vec<UnsetNodeId>) -> UnsetNodeId {
+    pub(crate) fn push_merge(
+        &mut self,
+        keys: Vec<Idx<Key>>,
+        previous: Vec<UnsetNodeId>,
+    ) -> UnsetNodeId {
         assert!(
             !previous.is_empty(),
             "a later merge must follow earlier nodes"
@@ -256,14 +260,14 @@ impl UnsetNodes {
         id
     }
 
-    pub fn get(&self, id: UnsetNodeId) -> &UnsetNode {
+    pub(crate) fn get(&self, id: UnsetNodeId) -> &UnsetNode {
         &self.0[id.0 as usize]
     }
 
     /// Whether some path on which a name is unset continues past every merge it passes through,
     /// through a branch whose termination key is not `Never`. `latest` holds the latest merges
     /// on those paths.
-    pub fn some_path_continues(
+    pub(crate) fn some_path_continues(
         &self,
         latest: &[UnsetNodeId],
         is_never: impl Fn(Idx<Key>) -> bool,
@@ -299,7 +303,7 @@ impl UnsetNodes {
 
 /// Whether a name or attribute is initialized on every path that reaches a point.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InitializationStatus {
+pub(crate) enum InitializationStatus {
     /// Every path initializes it.
     Initialized,
     /// Some path reaches this point without initializing it.
@@ -318,7 +322,7 @@ impl InitializationStatus {
     /// already miss it continue through the flows that carry them, so every such flow must
     /// end in a `Never` call for the value to be initialized. A flow that reaches the merge
     /// without the value makes the result `PossiblyUninitialized`, even if no flow initializes it.
-    pub fn merge<'a>(
+    pub(crate) fn merge<'a>(
         unset_nodes: &mut UnsetNodes,
         flows: impl IntoIterator<Item = (Option<&'a Self>, Option<Idx<Key>>)>,
     ) -> Self {
@@ -369,7 +373,10 @@ impl InitializationStatus {
         }
     }
 
-    pub fn is_initialized(&self, some_path_continues: impl Fn(&[UnsetNodeId]) -> bool) -> bool {
+    pub(crate) fn is_initialized(
+        &self,
+        some_path_continues: impl Fn(&[UnsetNodeId]) -> bool,
+    ) -> bool {
         match self {
             Self::Initialized => true,
             Self::PossiblyUninitialized | Self::Uninitialized => false,
@@ -378,7 +385,7 @@ impl InitializationStatus {
     }
 
     /// The error for reading a name in this state, unless the check is deferred to solve time.
-    pub fn as_error_message(&self, name: &Name) -> Option<String> {
+    pub(crate) fn as_error_message(&self, name: &Name) -> Option<String> {
         match self {
             Self::Initialized | Self::Deferred(_) => None,
             Self::PossiblyUninitialized => Some(format!("`{name}` may be uninitialized")),
@@ -388,7 +395,7 @@ impl InitializationStatus {
 }
 
 #[derive(Debug, Clone)]
-pub enum InitializedInClass {
+pub(crate) enum InitializedInClass {
     Yes,
     /// Any of these flows can establish initialization.
     /// Class-body definitions are checked separately and never merge with methods, except for
@@ -399,7 +406,7 @@ pub enum InitializedInClass {
 
 impl InitializedInClass {
     /// Combine with another method's initialization using OR.
-    pub fn or(&mut self, other: InitializationStatus) {
+    pub(crate) fn or(&mut self, other: InitializationStatus) {
         match (&mut *self, other) {
             (Self::Yes, _) => {}
             (_, InitializationStatus::Initialized) => *self = Self::Yes,
@@ -426,23 +433,23 @@ impl From<InitializationStatus> for InitializedInClass {
     }
 }
 
-pub type BindingEntry<K> = (Index<K>, IndexMap<K, <K as Keyed>::Value>);
+pub(crate) type BindingEntry<K> = (Index<K>, IndexMap<K, <K as Keyed>::Value>);
 
 table! {
     #[derive(Debug, Clone, Default)]
-    pub struct BindingTable(pub BindingEntry)
+    pub(crate) struct BindingTable(pub BindingEntry)
 }
 
 /// A literal slot occurrence and the class whose field binding declares it.
 #[derive(Debug)]
-pub struct SlotEntry {
-    pub name: Identifier,
-    pub class_idx: Idx<KeyClass>,
+pub(crate) struct SlotEntry {
+    pub(crate) name: Identifier,
+    pub(crate) class_idx: Idx<KeyClass>,
 }
 
 #[derive(Debug)]
-pub struct Bindings {
-    module_info: ModuleInfo,
+pub(crate) struct Bindings {
+    module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
     sys_info: SysInfo,
@@ -557,37 +564,37 @@ struct DeferredBoundName {
     promote: bool,
 }
 
-pub struct BindingsBuilder<'a> {
+pub(crate) struct BindingsBuilder<'a> {
     /// The names the loops being bound mention (see `LoopMentions`).
     pub(crate) loop_mentions: LoopMentions,
-    pub module_info: ModuleInfo,
+    pub(crate) module_info: Module,
     /// Ranges of `Annotated` metadata, inside which bindings only report name resolution errors.
     pub(crate) annotated_metadata_ranges: Vec<TextRange>,
     /// Ranges of the types that were read from docstrings.
     pub(crate) docstring_type_ranges: Vec<TextRange>,
-    pub lookup: &'a dyn LookupExport,
-    pub sys_info: SysInfo,
-    pub metadata: BindingsMetadata,
+    pub(crate) lookup: &'a dyn LookupExport,
+    pub(crate) sys_info: SysInfo,
+    pub(crate) metadata: BindingsMetadata,
     pub(crate) def_paths: DefPaths,
     /// Each method and the class whose body defines it. The method's `FuncDef::cls` is filled in
     /// once the class's row is complete, after the module is bound.
     function_classes: Vec<(FuncDefIndex, ClassDefId)>,
     errors: ErrorCollector,
     solver: &'a Solver,
-    pub has_docstring: bool,
-    pub scopes: Scopes,
+    pub(crate) has_docstring: bool,
+    pub(crate) scopes: Scopes,
     /// Active only in candidate class bodies, including their parameter-default scopes.
-    pub(super) track_classmethod_uses: bool,
+    pub(crate) track_classmethod_uses: bool,
     table: BindingTable,
-    pub check_unannotated_defs: bool,
+    pub(crate) check_unannotated_defs: bool,
     /// When true, unannotated function bodies are still analyzed (creating
     /// bindings for the solver) even when `check_unannotated_defs` is false,
     /// so that IDE features like hover and goto-def work inside them.
     /// In CLI batch-check mode this is false to avoid wasted work.
-    pub analyze_unannotated_for_ide: bool,
-    pub infer_return_types: InferReturnTypes,
-    pub treat_all_caps_as_final: bool,
-    pub infer_param_types_from_docstring: bool,
+    pub(crate) analyze_unannotated_for_ide: bool,
+    pub(crate) infer_return_types: InferReturnTypes,
+    pub(crate) treat_all_caps_as_final: bool,
+    pub(crate) infer_param_types_from_docstring: bool,
     unused_imports: Vec<UnusedImport>,
     unused_variables: Vec<UnusedVariable>,
     django_relation_classes: Vec<DjangoRelationClass>,
@@ -606,42 +613,42 @@ pub struct BindingsBuilder<'a> {
     owned_lambda_params: SmallMap<Idx<Key>, Vec<LambdaParamId>>,
     next_lambda_param_id: u32,
     /// See `Bindings::setattr_name_literals`; batch checking does not retain these references.
-    pub(super) setattr_name_literals: Option<Vec<(Identifier, TextRange)>>,
+    pub(crate) setattr_name_literals: Option<Vec<(Identifier, TextRange)>>,
     /// Class body ranges paired with class indices, populated as
     /// `class_def_inner` enters each class body. The solver uses this to
     /// recover the enclosing class for a given expression range without
     /// needing a per-`Self`-use bind-time key.
-    pub class_scopes: Vec<(TextRange, Idx<KeyClass>)>,
+    pub(crate) class_scopes: Vec<(TextRange, Idx<KeyClass>)>,
     /// Call bases of `class` statements, paired with their classes' definition indices.
     pub(crate) call_base_classes: Vec<(TextRange, ClassDefId)>,
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
     parameter_definitions: SmallSet<Idx<Key>>,
     pub(crate) attribute_declarations: SmallSet<TextRange>,
-    pub shape_declarations: ShapeDeclarations,
-    pub(super) shape_comments: ShapeComments,
+    pub(crate) shape_declarations: ShapeDeclarations,
+    pub(crate) shape_comments: ShapeComments,
     /// The annotation whose `Shaped` string or comment payload is being bound.
-    pub(super) shape_string_annotation: Option<TextRange>,
+    pub(crate) shape_string_annotation: Option<TextRange>,
     /// See `Bindings::subsequently_initialized`.
     subsequently_initialized: SmallSet<Idx<KeyAnnotation>>,
     /// See `Bindings::class_scope_fallback`.
-    pub(super) class_scope_fallbacks: SmallMap<TextRange, Idx<Key>>,
+    pub(crate) class_scope_fallbacks: SmallMap<TextRange, Idx<Key>>,
     /// Defaults extracted from an adjacent `__new__.__defaults__` assignment,
     /// set by `stmts()` and consumed by namedtuple synthesis in `stmt()`.
-    pub adjacent_namedtuple_defaults: Option<Vec<Expr>>,
-    pub promote_ranges: SmallSet<TextRange>,
-    pub forward_ref_ranges: SmallSet<TextRange>,
+    pub(crate) adjacent_namedtuple_defaults: Option<Vec<Expr>>,
+    pub(crate) promote_ranges: SmallSet<TextRange>,
+    pub(crate) forward_ref_ranges: SmallSet<TextRange>,
     /// Lexical may-mutation summary: branches, loops, and nested bodies cannot clear it.
-    pub(super) has_functools_wrapper_mutation: bool,
-    pub type_checking_depth: usize,
+    pub(crate) has_functools_wrapper_mutation: bool,
+    pub(crate) type_checking_depth: usize,
     /// The range of the innermost clause being bound that is at or after the first test of the
     /// environment in its `if`. See `Bindings::environment_definitions`.
-    pub(super) environment_suite: Option<TextRange>,
+    pub(crate) environment_suite: Option<TextRange>,
     /// True while binding the outermost known-unreachable suite. The call that sets this flag
     /// owns resetting it after nested `stmts()` calls, suppressing duplicate diagnostics.
-    pub(super) in_unreachable_suite: bool,
+    pub(crate) in_unreachable_suite: bool,
     /// Set while binding a statement that control passes only conditionally, and consumed by
     /// `stmts()` on the next statement, which is the first the condition can strand.
-    pub(super) pending_gate: Option<GateCondition>,
+    pub(crate) pending_gate: Option<GateCondition>,
 }
 
 /// Sort `ranges` and merge the overlapping ones, so that containment can be checked by binary search.
@@ -671,41 +678,41 @@ impl Bindings {
         res
     }
 
-    pub fn display<K: Keyed>(&self, idx: Idx<K>) -> impl Display + '_
+    pub(crate) fn display<K: Keyed>(&self, idx: Idx<K>) -> impl Display + '_
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.module().display(self.idx_to_key(idx))
     }
 
-    pub fn module(&self) -> &ModuleInfo {
+    pub(crate) fn module(&self) -> &Module {
         &self.module_info
     }
 
     /// The summary covers the whole module, including calls before a mutator and unrelated functions.
     /// Without object alias tracking, captured wrapped targets cannot be trusted in such a module.
     /// Stored factory applications, arbitrary attribute writes, and cross-module effects are not tracked.
-    pub fn functools_wrapper_mutation(&self) -> Idx<Key> {
+    pub(crate) fn functools_wrapper_mutation(&self) -> Idx<Key> {
         self.functools_wrapper_mutation
     }
 
-    pub fn parse_errors(&self) -> &ModuleDiagnostics {
+    pub(crate) fn parse_errors(&self) -> &ModuleDiagnostics {
         &self.parse_errors
     }
 
-    pub fn binding_errors(&self) -> &ModuleDiagnostics {
+    pub(crate) fn binding_errors(&self) -> &ModuleDiagnostics {
         &self.binding_errors
     }
 
-    pub fn sys_info(&self) -> &SysInfo {
+    pub(crate) fn sys_info(&self) -> &SysInfo {
         &self.sys_info
     }
 
-    pub fn metadata(&self) -> &Arc<BindingsMetadata> {
+    pub(crate) fn metadata(&self) -> &Arc<BindingsMetadata> {
         &self.metadata
     }
 
-    pub fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
+    pub(crate) fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
         self.module_ranges.as_ref()
     }
 
@@ -713,19 +720,19 @@ impl Bindings {
     /// bindings created inside it only report name resolution errors. Specialized interpretations
     /// of metadata, like jaxtyping shapes or pydantic's `Field(...)`, report while solving the
     /// annotation.
-    pub fn in_annotated_metadata(&self, range: TextRange) -> bool {
+    pub(crate) fn in_annotated_metadata(&self, range: TextRange) -> bool {
         ranges_contain(&self.annotated_metadata_ranges, range)
     }
 
     /// Whether `range` lies inside a type that was read from a docstring. Such a type is not part
     /// of the AST, so IDE features that find references by scanning the AST do not see it.
-    pub fn in_docstring_type(&self, range: TextRange) -> bool {
+    pub(crate) fn in_docstring_type(&self, range: TextRange) -> bool {
         ranges_contain(&self.docstring_type_ranges, range)
     }
 
     /// Look up pre-computed class fields by `ClassDefId`. Returns `None` if the module has no class
     /// with that id (e.g., a stale id after an incremental rebuild).
-    pub fn get_class_fields(&self, idx: ClassDefId) -> Option<&ClassFields> {
+    pub(crate) fn get_class_fields(&self, idx: ClassDefId) -> Option<&ClassFields> {
         Some(&self.metadata.get_class_checked(idx)?.fields)
     }
 
@@ -748,7 +755,7 @@ impl Bindings {
 
     /// Per-module class id for a class definition statement (`ClassDefId`),
     /// used for `KeyClassField` / `ClassFields` lookups.
-    pub fn class_def_index(&self, class_def: &StmtClassDef) -> Option<ClassDefId> {
+    pub(crate) fn class_def_index(&self, class_def: &StmtClassDef) -> Option<ClassDefId> {
         let key = KeyClass(ShortIdentifier::new(&class_def.name));
         let idx = self.key_to_idx_hashed_opt(Hashed::new(&key))?;
         match self.get(idx) {
@@ -762,7 +769,7 @@ impl Bindings {
     /// name an unrelated function here; callers look up a function's index in its own module.
     /// Returns `None` if no function in this module has the index, such as a stale index after an
     /// incremental rebuild.
-    pub fn function_def_range(&self, def_index: FuncDefIndex) -> Option<TextRange> {
+    pub(crate) fn function_def_range(&self, def_index: FuncDefIndex) -> Option<TextRange> {
         Some(
             self.metadata()
                 .get_function_checked(def_index)?
@@ -771,11 +778,11 @@ impl Bindings {
         )
     }
 
-    pub fn unused_imports(&self) -> &[UnusedImport] {
+    pub(crate) fn unused_imports(&self) -> &[UnusedImport] {
         &self.unused_imports
     }
 
-    pub fn unused_variables(&self) -> &[UnusedVariable] {
+    pub(crate) fn unused_variables(&self) -> &[UnusedVariable] {
         &self.unused_variables
     }
 
@@ -788,7 +795,10 @@ impl Bindings {
     }
     /// Returns the yield and yield-from indices for a lambda at the given range,
     /// or empty slices if the lambda has no yields.
-    pub fn lambda_yield_keys(&self, range: TextRange) -> (&[Idx<KeyYield>], &[Idx<KeyYieldFrom>]) {
+    pub(crate) fn lambda_yield_keys(
+        &self,
+        range: TextRange,
+    ) -> (&[Idx<KeyYield>], &[Idx<KeyYieldFrom>]) {
         self.lambda_yield_keys
             .iter()
             .find(|(r, _, _)| *r == range)
@@ -796,7 +806,7 @@ impl Bindings {
     }
 
     /// The parameters of the lambdas that `owner` owns.
-    pub fn owned_lambda_params(&self, owner: Idx<Key>) -> &[LambdaParamId] {
+    pub(crate) fn owned_lambda_params(&self, owner: Idx<Key>) -> &[LambdaParamId] {
         self.owned_lambda_params
             .get(&owner)
             .map_or(&[], |params| params.as_slice())
@@ -851,7 +861,7 @@ impl Bindings {
     ///
     /// `class_scopes` is populated in source/visit order, so reverse
     /// iteration yields the most-recently-pushed (innermost) class first.
-    pub fn enclosing_class(&self, range: TextRange) -> Option<Idx<KeyClass>> {
+    pub(crate) fn enclosing_class(&self, range: TextRange) -> Option<Idx<KeyClass>> {
         self.class_scopes
             .iter()
             .rev()
@@ -874,7 +884,7 @@ impl Bindings {
 
     /// Returns `true` if the given annotation-only declaration was subsequently
     /// initialized by a non-annotated assignment (tuple unpacking, walrus, `with … as`).
-    pub fn subsequently_initialized(&self, ann: Idx<KeyAnnotation>) -> bool {
+    pub(crate) fn subsequently_initialized(&self, ann: Idx<KeyAnnotation>) -> bool {
         self.subsequently_initialized.contains(&ann)
     }
 
@@ -882,21 +892,21 @@ impl Bindings {
     /// binding that an eager read finds instead. A postponed annotation runs after the class body,
     /// so it sees class members that shadow names in enclosing scopes. When such a member is not a
     /// type, the solver reports it and uses this binding, which is usually the intended type.
-    pub fn class_scope_fallback(&self, range: TextRange) -> Option<Idx<Key>> {
+    pub(crate) fn class_scope_fallback(&self, range: TextRange) -> Option<Idx<Key>> {
         self.class_scope_fallbacks.get(&range).copied()
     }
 
     /// Names `del`eted at module scope.
-    pub fn module_deletes(&self) -> &SmallSet<Name> {
+    pub(crate) fn module_deletes(&self) -> &SmallSet<Name> {
         &self.module_deletes
     }
 
-    pub fn unset_nodes(&self) -> &UnsetNodes {
+    pub(crate) fn unset_nodes(&self) -> &UnsetNodes {
         &self.unset_nodes
     }
 
     /// Names that a function or class body declares `global`, and so may rebind or delete.
-    pub fn global_declarations(&self) -> &SmallSet<Name> {
+    pub(crate) fn global_declarations(&self) -> &SmallSet<Name> {
         &self.global_declarations
     }
 
@@ -904,17 +914,17 @@ impl Bindings {
     /// with the range of the innermost such clause, which for an `if` clause is the whole
     /// statement. Another configuration would replace the definitions with another definition or
     /// none, except for a read inside the same clause, which exists exactly when they do.
-    pub fn environment_definitions(&self) -> &SmallMap<Idx<Key>, TextRange> {
+    pub(crate) fn environment_definitions(&self) -> &SmallMap<Idx<Key>, TextRange> {
         &self.environment_definitions
     }
 
     /// Names that a suite defines when the configuration rules it out by a test of the
     /// environment. Another configuration may see that definition instead of the bound one.
-    pub fn environment_names(&self) -> &SmallSet<Name> {
+    pub(crate) fn environment_names(&self) -> &SmallSet<Name> {
         &self.environment_names
     }
 
-    pub fn available_definitions(&self, position: TextSize) -> SmallSet<Idx<Key>> {
+    pub(crate) fn available_definitions(&self, position: TextSize) -> SmallSet<Idx<Key>> {
         if let Some(trace) = &self.scope_trace {
             trace.available_definitions(&self.table, position)
         } else {
@@ -924,7 +934,7 @@ impl Bindings {
 
     /// Whether a name in `Store` context rebinds a name that an earlier definition in the same
     /// scope binds. Without a scope trace, no definition counts as a redefinition.
-    pub fn is_redefinition(&self, name: &Name, range: TextRange) -> bool {
+    pub(crate) fn is_redefinition(&self, name: &Name, range: TextRange) -> bool {
         self.scope_trace.as_ref().is_some_and(|trace| {
             trace
                 .first_definition_range(name, range.start())
@@ -935,7 +945,7 @@ impl Bindings {
     /// Whether the definition of `name` at `range` rebinds an implicit module global, like
     /// `__package__ = ...` at the top level of a module. The implicit global, which has no source
     /// range, is then the first definition of the name in the scope.
-    pub fn rebinds_implicit_global(&self, name: &str, range: TextRange) -> bool {
+    pub(crate) fn rebinds_implicit_global(&self, name: &str, range: TextRange) -> bool {
         ImplicitGlobal::implicit_globals(false)
             .find(|global| global.name().as_str() == name)
             .is_some_and(|global| {
@@ -946,65 +956,57 @@ impl Bindings {
             })
     }
 
-    pub fn definition_at_position(&self, position: TextSize) -> Option<&Key> {
-        if let Some(trace) = &self.scope_trace {
-            trace.definition_at_position(&self.table, position)
-        } else {
-            None
-        }
-    }
-
-    pub fn dunder_slots_entries(&self) -> &[SlotEntry] {
+    pub(crate) fn dunder_slots_entries(&self) -> &[SlotEntry] {
         &self.dunder_slots_entries
     }
 
-    pub fn dunder_slots_entry_at(&self, position: TextSize) -> Option<&SlotEntry> {
+    pub(crate) fn dunder_slots_entry_at(&self, position: TextSize) -> Option<&SlotEntry> {
         self.dunder_slots_entries
             .iter()
             .find(|entry| entry.name.range.contains_inclusive(position))
     }
 
-    pub fn dunder_all_entries(&self) -> &[Identifier] {
+    pub(crate) fn dunder_all_entries(&self) -> &[Identifier] {
         &self.dunder_all_entries
     }
 
     /// Return the final local binding for an export, preserving local import aliases.
-    pub fn dunder_all_binding(&self, name: &Name) -> Option<&Key> {
+    pub(crate) fn dunder_all_binding(&self, name: &Name) -> Option<&Key> {
         let export = self.key_to_idx_hashed_opt(Hashed::new(&KeyExport(name.clone())))?;
         Some(self.idx_to_key(self.get(export).key_idx()))
     }
 
     /// Within the LSP, check if a key exists.
     /// It may not exist within `if False:` or `if sys.version == 0:` style code.
-    pub fn is_valid_key(&self, k: &Key) -> bool {
+    pub(crate) fn is_valid_key(&self, k: &Key) -> bool {
         self.table.get::<Key>().0.key_to_idx(k).is_some()
     }
 
-    pub fn should_promote_at_range(&self, range: TextRange) -> bool {
+    pub(crate) fn should_promote_at_range(&self, range: TextRange) -> bool {
         self.promote_ranges.contains(&range)
     }
 
     /// Whether the string literal at `range` was parsed and bound as a forward reference, such
     /// as `"list[Foo]"` in `x: "list[Foo]"`. Only strings in a type position are.
-    pub fn is_forward_ref(&self, range: TextRange) -> bool {
+    pub(crate) fn is_forward_ref(&self, range: TextRange) -> bool {
         self.forward_ref_ranges.contains(&range)
     }
 
-    pub fn key_to_idx<K: Keyed>(&self, k: &K) -> Idx<K>
+    pub(crate) fn key_to_idx<K: Keyed>(&self, k: &K) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.key_to_idx_hashed(Hashed::new(k))
     }
 
-    pub fn key_to_idx_hashed_opt<K: Keyed>(&self, k: Hashed<&K>) -> Option<Idx<K>>
+    pub(crate) fn key_to_idx_hashed_opt<K: Keyed>(&self, k: Hashed<&K>) -> Option<Idx<K>>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.table.get::<K>().0.key_to_idx_hashed(k)
     }
 
-    pub fn key_to_idx_hashed<K: Keyed>(&self, k: Hashed<&K>) -> Idx<K>
+    pub(crate) fn key_to_idx_hashed<K: Keyed>(&self, k: Hashed<&K>) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
@@ -1017,7 +1019,7 @@ impl Bindings {
         })
     }
 
-    pub fn get<K: Keyed>(&self, idx: Idx<K>) -> &K::Value
+    pub(crate) fn get<K: Keyed>(&self, idx: Idx<K>) -> &K::Value
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
@@ -1032,21 +1034,21 @@ impl Bindings {
         })
     }
 
-    pub fn idx_to_key<K: Keyed>(&self, idx: Idx<K>) -> &K
+    pub(crate) fn idx_to_key<K: Keyed>(&self, idx: Idx<K>) -> &K
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.table.get::<K>().0.idx_to_key(idx)
     }
 
-    pub fn keys<K: Keyed>(&self) -> impl ExactSizeIterator<Item = Idx<K>> + '_
+    pub(crate) fn keys<K: Keyed>(&self) -> impl ExactSizeIterator<Item = Idx<K>> + '_
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.table.get::<K>().0.items().map(|(k, _)| k)
     }
 
-    pub fn get_lambda_param_id(&self, name: &Identifier) -> LambdaParamId {
+    pub(crate) fn get_lambda_param_id(&self, name: &Identifier) -> LambdaParamId {
         let b = self.get(self.key_to_idx(&Key::Definition(ShortIdentifier::new(name))));
         match b {
             Binding::LambdaParameter(id, _) | Binding::StaticLambdaParameter(id) => *id,
@@ -1063,7 +1065,7 @@ impl Bindings {
     }
 
     /// Whether `name` is bound as an experimental `MapIntTuples` mapper parameter.
-    pub fn type_level_lambda_parameter(
+    pub(crate) fn type_level_lambda_parameter(
         &self,
         name: &Identifier,
     ) -> Option<&TypeLevelLambdaParameter> {
@@ -1073,7 +1075,7 @@ impl Bindings {
         }
     }
 
-    pub fn get_function_param(&self, name: &Identifier) -> &FunctionParameter {
+    pub(crate) fn get_function_param(&self, name: &Identifier) -> &FunctionParameter {
         let b = self.get(self.key_to_idx(&Key::Definition(ShortIdentifier::new(name))));
         if let Binding::FunctionParameter(p) = b {
             p.as_ref()
@@ -1089,7 +1091,7 @@ impl Bindings {
         }
     }
 
-    pub fn function_has_return_annotation(&self, name: &Identifier) -> bool {
+    pub(crate) fn function_has_return_annotation(&self, name: &Identifier) -> bool {
         let name = ShortIdentifier::new(name);
         let b = self.get(self.key_to_idx(&Key::ReturnType(name)));
         if let Binding::ReturnType(r) = b {
@@ -1109,9 +1111,9 @@ impl Bindings {
         }
     }
 
-    pub fn new(
+    pub(crate) fn new(
         x: ModModule,
-        module_info: ModuleInfo,
+        module_info: Module,
         parse_errors: ModuleDiagnostics,
         module_ranges: Option<Arc<ModuleRanges>>,
         exports: &Exports,
@@ -1375,7 +1377,7 @@ impl Bindings {
 }
 
 impl BindingTable {
-    pub fn insert<K: Keyed>(&mut self, key: K, value: K::Value) -> Idx<K>
+    pub(crate) fn insert<K: Keyed>(&mut self, key: K, value: K::Value) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
@@ -1384,7 +1386,7 @@ impl BindingTable {
         self.insert_idx(idx, value)
     }
 
-    pub fn insert_idx<K: Keyed>(&mut self, idx: Idx<K>, value: K::Value) -> Idx<K>
+    fn insert_idx<K: Keyed>(&mut self, idx: Idx<K>, value: K::Value) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
@@ -1452,27 +1454,27 @@ impl BindingTable {
 /// The first_use_of tracking has been removed since deferred BoundName processing
 /// now handles all first-use detection after AST traversal.
 #[derive(Debug)]
-pub struct CurrentIdx(Usage);
+pub(crate) struct CurrentIdx(Usage);
 
 impl CurrentIdx {
-    pub fn new(idx: Idx<Key>) -> Self {
+    pub(crate) fn new(idx: Idx<Key>) -> Self {
         // Create a CurrentIdx usage without first_use_of tracking.
         // Deferred BoundName processing will build the first-use graph.
         Self(Usage::CurrentIdx(idx))
     }
 
-    pub fn usage(&mut self) -> &mut Usage {
+    pub(crate) fn usage(&mut self) -> &mut Usage {
         &mut self.0
     }
 
-    pub fn idx(&self) -> Idx<Key> {
+    pub(crate) fn idx(&self) -> Idx<Key> {
         match self.0 {
             Usage::CurrentIdx(idx) => idx,
             _ => unreachable!(),
         }
     }
 
-    pub fn into_idx(self) -> Idx<Key> {
+    pub(crate) fn into_idx(self) -> Idx<Key> {
         self.idx()
     }
 }
@@ -1525,14 +1527,14 @@ fn is_divergence_marker(x: &Stmt, sys_info: SysInfo) -> bool {
 
 impl<'a> BindingsBuilder<'a> {
     /// Whether to infer empty container types and unsolved type variables based on first use.
-    pub fn infer_with_first_use(&self) -> bool {
+    pub(crate) fn infer_with_first_use(&self) -> bool {
         self.solver.config.infer_with_first_use
     }
 
     /// Given a `key: K = impl Keyed`, get an `Idx<K>` for it. The intended use case
     /// is when creating a complex binding where the process of creating the binding
     /// requires being able to identify what we are binding.
-    pub fn idx_for_promise<K>(&mut self, key: K) -> Idx<K>
+    pub(crate) fn idx_for_promise<K>(&mut self, key: K) -> Idx<K>
     where
         K: Keyed,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -1543,7 +1545,7 @@ impl<'a> BindingsBuilder<'a> {
     /// The `Idx` of `key`, if a promise for it has already been made, otherwise `None`.
     /// Lets a caller distinguish a key that some existing binding may already refer to
     /// from one that nothing can possibly refer to yet.
-    pub fn promised_idx<K>(&self, key: &K) -> Option<Idx<K>>
+    pub(crate) fn promised_idx<K>(&self, key: &K) -> Option<Idx<K>>
     where
         K: Keyed,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -1551,7 +1553,7 @@ impl<'a> BindingsBuilder<'a> {
         self.table.get::<K>().0.key_to_idx(key)
     }
 
-    pub fn idx_to_key<K>(&self, idx: Idx<K>) -> &K
+    pub(crate) fn idx_to_key<K>(&self, idx: Idx<K>) -> &K
     where
         K: Keyed,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -1559,7 +1561,7 @@ impl<'a> BindingsBuilder<'a> {
         self.table.get::<K>().0.idx_to_key(idx)
     }
 
-    pub(super) fn idx_to_binding<K>(&self, idx: Idx<K>) -> Option<&K::Value>
+    pub(crate) fn idx_to_binding<K>(&self, idx: Idx<K>) -> Option<&K::Value>
     where
         K: Keyed,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -1567,11 +1569,11 @@ impl<'a> BindingsBuilder<'a> {
         self.table.get::<K>().1.get(idx)
     }
 
-    pub(super) fn binding_is_class_def(&self, idx: Idx<Key>) -> bool {
+    pub(crate) fn binding_is_class_def(&self, idx: Idx<Key>) -> bool {
         matches!(self.idx_to_binding(idx), Some(Binding::ClassDef(..)))
     }
 
-    pub(super) fn idx_to_binding_mut<K>(&mut self, idx: Idx<K>) -> Option<&mut K::Value>
+    pub(crate) fn idx_to_binding_mut<K>(&mut self, idx: Idx<K>) -> Option<&mut K::Value>
     where
         K: Keyed,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -1581,12 +1583,12 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Declare a `Key` as a usage, which can be used for name lookups. Like `idx_for_promise`,
     /// this is a promise to later provide a `Binding` corresponding this key.
-    pub fn declare_current_idx(&mut self, key: Key) -> CurrentIdx {
+    pub(crate) fn declare_current_idx(&mut self, key: Key) -> CurrentIdx {
         CurrentIdx::new(self.idx_for_promise(key))
     }
 
     /// Insert a binding into the bindings table immediately, given a `key`
-    pub fn insert_binding<K: Keyed>(&mut self, key: K, value: K::Value) -> Idx<K>
+    pub(crate) fn insert_binding<K: Keyed>(&mut self, key: K, value: K::Value) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
@@ -1595,19 +1597,19 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Like `insert_binding` but will overwrite any existing binding.
     /// Should only be used in exceptional cases.
-    pub fn insert_binding_overwrite(&mut self, key: Key, value: Binding) -> Idx<Key> {
+    pub(crate) fn insert_binding_overwrite(&mut self, key: Key, value: Binding) -> Idx<Key> {
         self.table.insert_overwrite(key, value)
     }
 
     /// Insert a binding into the bindings table, given the `idx` of a key that we obtained previously.
-    pub fn insert_binding_idx<K: Keyed>(&mut self, idx: Idx<K>, value: K::Value) -> Idx<K>
+    pub(crate) fn insert_binding_idx<K: Keyed>(&mut self, idx: Idx<K>, value: K::Value) -> Idx<K>
     where
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
     {
         self.table.insert_idx(idx, value)
     }
 
-    pub fn record_unused_parameters(&self, unused: Vec<UnusedParameter>) {
+    pub(crate) fn record_unused_parameters(&self, unused: Vec<UnusedParameter>) {
         for parameter in unused {
             self.error(
                 parameter.range,
@@ -1617,7 +1619,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn record_unused_imports(&mut self, unused: Vec<UnusedImport>) {
+    fn record_unused_imports(&mut self, unused: Vec<UnusedImport>) {
         for import in &unused {
             self.error(
                 import.range,
@@ -1628,7 +1630,7 @@ impl<'a> BindingsBuilder<'a> {
         self.unused_imports.extend(unused);
     }
 
-    pub fn record_unused_variables(&mut self, unused: Vec<UnusedVariable>) {
+    pub(crate) fn record_unused_variables(&mut self, unused: Vec<UnusedVariable>) {
         for variable in &unused {
             if !Ast::is_intentionally_unused(variable.name.as_str()) {
                 self.error(
@@ -1642,7 +1644,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Record the yield and yield-from binding indices for a lambda expression.
-    pub fn record_lambda_yield_keys(
+    pub(crate) fn record_lambda_yield_keys(
         &mut self,
         range: TextRange,
         yield_keys: Box<[Idx<KeyYield>]>,
@@ -1652,7 +1654,7 @@ impl<'a> BindingsBuilder<'a> {
             .push((range, yield_keys, yield_from_keys));
     }
 
-    pub fn record_used_imports_from_dunder_all_names<T>(&mut self, dunder_all_names: T)
+    fn record_used_imports_from_dunder_all_names<T>(&mut self, dunder_all_names: T)
     where
         T: Iterator<Item = &'a Name>,
     {
@@ -1678,7 +1680,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn suggest_similar_name(&self, missing: &Name) -> Option<Name> {
+    pub(crate) fn suggest_similar_name(&self, missing: &Name) -> Option<Name> {
         // Hold the wildcard sets so their names can be borrowed for the search;
         // only the chosen suggestion is cloned, not every builtin candidate.
         let wildcards: Vec<_> = fallback_builtin_modules(self.module_info.name())
@@ -1731,7 +1733,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn record_django_relation_class(
+    pub(crate) fn record_django_relation_class(
         &mut self,
         class_idx: Idx<KeyClass>,
         fields: Vec<Idx<KeyClassField>>,
@@ -1745,7 +1747,11 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Insert a binding into the bindings table using the current idx from a `CurrentIdx` wrapper.
-    pub fn insert_binding_current(&mut self, current: CurrentIdx, value: Binding) -> Idx<Key> {
+    pub(crate) fn insert_binding_current(
+        &mut self,
+        current: CurrentIdx,
+        value: Binding,
+    ) -> Idx<Key> {
         self.insert_binding_idx(current.into_idx(), value)
     }
 
@@ -1753,7 +1759,7 @@ impl<'a> BindingsBuilder<'a> {
     /// suite out by a test of the environment, without binding the suite. Names are recorded for
     /// the whole module, whatever scope the suite is in, which can only keep more tests from
     /// settling.
-    pub fn record_environment_names(&mut self, body: &[Stmt]) {
+    pub(crate) fn record_environment_names(&mut self, body: &[Stmt]) {
         let definitions = Definitions::new(
             body,
             self.module_info.name(),
@@ -1779,7 +1785,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Record that an annotation-only declaration was subsequently initialized by a non-annotated assignment.
-    pub fn insert_subsequently_initialized(&mut self, ann_idx: Idx<KeyAnnotation>) {
+    pub(crate) fn insert_subsequently_initialized(&mut self, ann_idx: Idx<KeyAnnotation>) {
         self.subsequently_initialized.insert(ann_idx);
     }
 
@@ -1820,7 +1826,7 @@ impl<'a> BindingsBuilder<'a> {
     /// As a result, when we create a Idx<KeyDecoratedFunction> for binding a function def, we
     /// will want to track any pre-existing binding associated with the same name and
     /// link the bindings together.
-    pub fn create_function_index(
+    pub(crate) fn create_function_index(
         &mut self,
         function_identifier: &Identifier,
     ) -> (Idx<KeyDecoratedFunction>, Option<Idx<Key>>, bool) {
@@ -1858,7 +1864,7 @@ impl<'a> BindingsBuilder<'a> {
         (function_idx, pred_idx, is_contiguous)
     }
 
-    pub fn init_static_scope(&mut self, x: &[Stmt], top_level: bool) {
+    pub(crate) fn init_static_scope(&mut self, x: &[Stmt], top_level: bool) {
         self.scopes.init_current_static(
             x,
             &self.module_info,
@@ -1877,7 +1883,7 @@ impl<'a> BindingsBuilder<'a> {
     /// The range to blame when this body turns out to be dead, or `None` when there is nothing to
     /// blame: the body is already inside a reported region, or consists only of leading `yield`s,
     /// which are load-bearing. See `is_empty_generator_yield`.
-    pub fn unreachable_body_range(&self, body: &[Stmt]) -> Option<TextRange> {
+    pub(crate) fn unreachable_body_range(&self, body: &[Stmt]) -> Option<TextRange> {
         if self.in_unreachable_suite {
             return None;
         }
@@ -1886,7 +1892,7 @@ impl<'a> BindingsBuilder<'a> {
         Some(TextRange::new(first.range().start(), last.range().end()))
     }
 
-    pub fn report_unreachable_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_unreachable_body(&self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
             self.error(
                 range,
@@ -1898,7 +1904,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Report a body that the configuration rules out by a test of the environment. The body is
     /// not bound, so nothing in it is checked.
-    pub fn report_inactive_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_inactive_body(&self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
             self.error(
                 range,
@@ -1908,7 +1914,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn stmts(&mut self, xs: ThinVec<Stmt>, parent: &NestingContext) {
+    pub(crate) fn stmts(&mut self, xs: ThinVec<Stmt>, parent: &NestingContext) {
         let suite_end = xs.last().map(|x| x.range().end());
         // A suite has at most two dead regions, and the certain one is always last: nothing after
         // a definite exit is live, so no gate can open past it. They are kept disjoint so the
@@ -2096,14 +2102,14 @@ impl<'a> BindingsBuilder<'a> {
     /// Recognize a special export referenced by a name or a single module attribute.
     /// Recorded reads use their original bindings; an unresolved recorded read never falls
     /// back to the current scope. Reads not yet bound are resolved from the current scope.
-    pub fn as_special_export(&self, e: &Expr) -> Option<SpecialExport> {
+    pub(crate) fn as_special_export(&self, e: &Expr) -> Option<SpecialExport> {
         let mut visited_names: SmallSet<Name> = SmallSet::new();
         let mut visited_keys: SmallSet<Idx<Key>> = SmallSet::new();
         let mut resolved = SmallMap::new();
         self.as_special_export_inner(e, &mut visited_names, &mut visited_keys, &mut resolved)
     }
 
-    pub fn class_object_is_generic(&self, idx: Idx<Key>) -> bool {
+    pub(crate) fn class_object_is_generic(&self, idx: Idx<Key>) -> bool {
         let Some(Binding::ClassDef(class_idx, _)) = self.idx_to_binding(idx) else {
             return false;
         };
@@ -2333,31 +2339,18 @@ impl<'a> BindingsBuilder<'a> {
         None
     }
 
-    pub(super) fn check_decoded_annotation(&self, expr: &Expr) {
-        ruff_syntax::check_decoded_annotation(expr, self.sys_info.version(), &self.errors);
+    pub(crate) fn check_decoded_annotation(&self, expr: &Expr) {
+        ruff_syntax::source::check_decoded_annotation(expr, self.sys_info.version(), &self.errors);
     }
 
-    pub fn error(&self, range: TextRange, kind: ErrorKind, msg: String) {
+    pub(crate) fn error(&self, range: TextRange, kind: ErrorKind, msg: String) {
         self.errors.error_builder(range, kind, msg).emit();
     }
 
-    pub fn error_with_detail(
-        &self,
-        range: TextRange,
-        kind: ErrorKind,
-        header: String,
-        detail: String,
-    ) {
-        self.errors
-            .error_builder(range, kind, header)
-            .with_detail(detail)
-            .emit();
-    }
-
-    /// Like [`Self::error_with_detail`], but for a detail that costs something
+    /// Report an error with a detail that costs something
     /// to work out. Modules loaded below `Require::Errors` discard everything
     /// they collect, so for them the detail is never computed at all.
-    pub fn error_with_detail_from(
+    pub(crate) fn error_with_detail_from(
         &self,
         range: TextRange,
         kind: ErrorKind,
@@ -2370,7 +2363,7 @@ impl<'a> BindingsBuilder<'a> {
             .emit();
     }
 
-    pub fn declare_mutable_capture(&mut self, name: &Identifier, kind: MutableCaptureKind) {
+    pub(crate) fn declare_mutable_capture(&mut self, name: &Identifier, kind: MutableCaptureKind) {
         // At module scope, `global` changes nothing.
         if matches!(kind, MutableCaptureKind::Global)
             && (self.scopes.in_class_body() || !self.scopes.in_module_or_class_top_level())
@@ -2417,7 +2410,7 @@ impl<'a> BindingsBuilder<'a> {
     /// variable and the variable is not reassigned after this function
     /// definition, we seed the nested scope from that value. If the outer scope
     /// also has an active type-guard narrow, we layer that narrow on top.
-    pub fn seed_captured_variables(&mut self) {
+    pub(crate) fn seed_captured_variables(&mut self) {
         let captures = self.scopes.implicit_capture_names();
         let inner_fn_range = self.scopes.current_scope_range();
         for name in captures.into_iter() {
@@ -2469,7 +2462,11 @@ impl<'a> BindingsBuilder<'a> {
     /// This is the primary lookup method for deferred BoundName creation.
     /// First-use detection happens later in `process_deferred_bound_names`
     /// when all phi nodes are populated.
-    pub fn lookup_name(&mut self, name: Hashed<&Name>, usage: &mut Usage) -> NameLookupResult {
+    pub(crate) fn lookup_name(
+        &mut self,
+        name: Hashed<&Name>,
+        usage: &mut Usage,
+    ) -> NameLookupResult {
         let name_read_info = self.look_up_name_for_read(name, usage);
         match name_read_info {
             NameReadInfo::Flow {
@@ -2583,7 +2580,7 @@ impl<'a> BindingsBuilder<'a> {
     /// narrowed name to its variable binding at the fork base. Using the
     /// fork base preserves narrowing from enclosing scopes; a regular
     /// lookup would fall back to the un-narrowed static binding.
-    pub fn build_narrow_entries(
+    pub(crate) fn build_narrow_entries(
         &mut self,
         negated_prev_ops: &NarrowOps,
     ) -> Vec<(Idx<Key>, Box<NarrowOp>, TextRange)> {
@@ -2608,7 +2605,7 @@ impl<'a> BindingsBuilder<'a> {
     /// This reserves an index for the binding and stores the lookup result
     /// along with usage context. The actual binding is created later by
     /// `process_deferred_bound_names` when all phi nodes are populated.
-    pub fn defer_bound_name(
+    pub(crate) fn defer_bound_name(
         &mut self,
         name: ShortIdentifier,
         lookup_result_idx: Idx<Key>,
@@ -2644,9 +2641,9 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Return the unnarrowed value binding captured for this exact name read.
-    pub fn value_idx_at_name_read(&self, name: &ShortIdentifier) -> Option<Idx<Key>> {
+    pub(crate) fn value_idx_at_name_read(&self, name: ShortIdentifier) -> Option<Idx<Key>> {
         self.deferred_bound_names
-            .get(name)
+            .get(&name)
             .and_then(|deferred| deferred.value_idx)
     }
 
@@ -2943,7 +2940,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// This is used when looking up names in static type contexts or for narrowing,
     /// where we don't want to pin partial types. Should be called after `lookup_name`.
-    pub fn mark_does_not_pin_if_first_use(&mut self, def_idx: Idx<Key>) {
+    fn mark_does_not_pin_if_first_use(&mut self, def_idx: Idx<Key>) {
         if let Some(Binding::NameAssign(na)) = self.idx_to_binding_mut(def_idx)
             && matches!(na.first_use, FirstUse::Undetermined)
         {
@@ -2951,7 +2948,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn bind_definition(
+    pub(crate) fn bind_definition(
         &mut self,
         name: &Identifier,
         binding: Binding,
@@ -2966,7 +2963,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Bind a name in scope to the idx of `current`, inserting `binding` as the binding.
-    pub fn bind_current_as(
+    pub(crate) fn bind_current_as(
         &mut self,
         name: &Identifier,
         current: CurrentIdx,
@@ -2981,7 +2978,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Returns the same data as `bind_name`, which a caller might use to produce the binding
     /// for `current` (which they are responsible for inserting later).
-    pub fn bind_current(
+    pub(crate) fn bind_current(
         &mut self,
         name: &Name,
         current: &CurrentIdx,
@@ -2994,7 +2991,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Return the first annotation for this variable, if one exists, which the binding we
     /// eventually produce for `idx` will often use to verify we don't assign an incompatible type.
-    pub fn bind_name(
+    pub(crate) fn bind_name(
         &mut self,
         name: &Name,
         idx: Idx<Key>,
@@ -3046,7 +3043,11 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Like `bind_name`, but for a walrus target inside a comprehension: the write goes to the
     /// nearest enclosing non-comprehension scope, and is recorded in that scope's `Anywhere`.
-    pub fn bind_name_in_enclosing_non_comprehension_scope(&mut self, name: &Name, idx: Idx<Key>) {
+    pub(crate) fn bind_name_in_enclosing_non_comprehension_scope(
+        &mut self,
+        name: &Name,
+        idx: Idx<Key>,
+    ) {
         let write_info = self.scopes.define_in_enclosing_non_comprehension_scope(
             Hashed::new(name),
             idx,
@@ -3179,7 +3180,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Bind the PEP 695 type parameters of `owner`, whose name is at `owner_name`.
     /// `display_owner` is the qualified name that displays of the parameters show, if any.
-    pub fn type_params(
+    pub(crate) fn type_params(
         &mut self,
         x: &mut TypeParams,
         owner: TParamOwner,
@@ -3314,7 +3315,7 @@ impl<'a> BindingsBuilder<'a> {
                     },
                 )
             });
-            let default = default.map(|default| {
+            if let Some(default) = default {
                 self.insert_binding(
                     KeyTParamDefault(decl.id),
                     BindingTParamDefault {
@@ -3326,8 +3327,8 @@ impl<'a> BindingsBuilder<'a> {
                         pep695_anchor: Some(anchor),
                         range: name.range,
                     },
-                )
-            });
+                );
+            }
             let identity = QuantifiedIdentity::new(
                 self.module_info.key(),
                 anchor,
@@ -3339,8 +3340,6 @@ impl<'a> BindingsBuilder<'a> {
                     name: name.id.clone(),
                     identity,
                     kind,
-                    default,
-                    restriction,
                     owner: display_owner.clone(),
                 })),
                 FlowStyle::Other,
@@ -3349,7 +3348,11 @@ impl<'a> BindingsBuilder<'a> {
         names
     }
 
-    pub fn bind_narrow_ops(&mut self, narrow_ops: &NarrowOps, use_location: NarrowUseLocation) {
+    pub(crate) fn bind_narrow_ops(
+        &mut self,
+        narrow_ops: &NarrowOps,
+        use_location: NarrowUseLocation,
+    ) {
         let implied = self.scopes.implied_none_narrows(narrow_ops);
         self.scopes.apply_guarded_initializations(narrow_ops);
         for (name, (op, op_range)) in narrow_ops.0.iter_hashed().chain(implied.0.iter_hashed()) {
@@ -3366,7 +3369,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {
+    pub(crate) fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {
         let id = LambdaParamId(self.next_lambda_param_id);
         self.next_lambda_param_id += 1;
         let binding = match kind {
@@ -3392,7 +3395,7 @@ impl<'a> BindingsBuilder<'a> {
         self.bind_name(&name.id, idx, FlowStyle::Other);
     }
 
-    pub fn bind_function_param(
+    pub(crate) fn bind_function_param(
         &mut self,
         target: AnnotationTarget,
         x: &Parameter,
@@ -3447,7 +3450,7 @@ impl<'a> BindingsBuilder<'a> {
 }
 
 #[derive(Debug)]
-pub enum LegacyTParamId {
+pub(crate) enum LegacyTParamId {
     /// A simple name referring to a legacy type parameter.
     Name(Identifier),
     /// A dotted reference to a legacy type parameter. The first `Identifier` is the
@@ -3551,7 +3554,7 @@ impl TParamLookupResult {
 /// annotations or base class lists of classes, in order to check whether they
 /// point at type variable declarations and need to be converted to type
 /// parameters.
-pub struct LegacyTParamCollector {
+pub(crate) struct LegacyTParamCollector {
     /// All of the names used. Each one may or may not point at a type variable
     /// and therefore bind a legacy type parameter.
     legacy_tparams: SmallMap<String, TParamLookupResult>,
@@ -3562,7 +3565,7 @@ pub struct LegacyTParamCollector {
 }
 
 impl LegacyTParamCollector {
-    pub fn new(has_scoped_tparams: bool, anchor: QuantifiedAnchor) -> Self {
+    pub(crate) fn new(has_scoped_tparams: bool, anchor: QuantifiedAnchor) -> Self {
         Self {
             legacy_tparams: SmallMap::new(),
             has_scoped_tparams,
@@ -3575,7 +3578,7 @@ impl LegacyTParamCollector {
     /// the final type parameters for classes and functions, which have to take
     /// all the names that *do* map to type variable declarations and combine
     /// them (potentially) with scoped type parameters.
-    pub fn lookup_keys(&self) -> Vec<Idx<KeyLegacyTypeParam>> {
+    pub(crate) fn lookup_keys(&self) -> Vec<Idx<KeyLegacyTypeParam>> {
         self.legacy_tparams
             .values()
             .filter_map(|x| match x {
@@ -3598,7 +3601,7 @@ impl<'a> BindingsBuilder<'a> {
     /// to later determine whether this name points at a type variable
     /// declaration, in which case we intercept it to treat it as a type
     /// parameter in the current scope.
-    pub fn intercept_lookup(
+    pub(crate) fn intercept_lookup(
         &mut self,
         legacy_tparams: &mut LegacyTParamCollector,
         id: LegacyTParamId,
@@ -3621,7 +3624,7 @@ impl<'a> BindingsBuilder<'a> {
     /// legacy tparam collector. Does NOT add a new entry if one doesn't exist.
     /// Used for `P.args`/`P.kwargs` so that `P` is resolved if already in scope
     /// (e.g. from `Callable[P, ...]`) but not introduced as a new type parameter.
-    pub fn try_intercept_lookup(
+    pub(crate) fn try_intercept_lookup(
         &mut self,
         legacy_tparams: &mut LegacyTParamCollector,
         id: &LegacyTParamId,
@@ -3701,7 +3704,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn get_original_binding(
+    pub(crate) fn get_original_binding(
         &'a self,
         mut original_idx: Idx<Key>,
     ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
@@ -3831,7 +3834,7 @@ impl<'a> BindingsBuilder<'a> {
     /// We do this so that AnswersSolver has the opportunity to determine whether any
     /// of those names point at legacy (pre-PEP-695) type variable declarations, in which
     /// case the name should be treated as a Quantified type parameter inside this scope.
-    pub fn add_name_definitions(&mut self, legacy_tparams: &LegacyTParamCollector) {
+    pub(crate) fn add_name_definitions(&mut self, legacy_tparams: &LegacyTParamCollector) {
         // Module attributes sharing a base are chained so that each subsequent possible legacy
         // type parameter points at the previous.
         let mut module_heads: SmallMap<Name, Idx<Key>> = SmallMap::new();
@@ -3857,7 +3860,7 @@ impl<'a> BindingsBuilder<'a> {
     /// The path of the next definition named `name` in the current scope, and which of the
     /// definitions with that name in the scope it is. Every class, function and lambda gets its
     /// path before its body is bound, so the definitions in the body extend it.
-    pub fn def_path(&mut self, name: &Identifier) -> (DefPath, u32) {
+    pub(crate) fn def_path(&mut self, name: &Identifier) -> (DefPath, u32) {
         let scope = self
             .scopes
             .enclosing_definition()
@@ -3901,7 +3904,7 @@ impl<'a> BindingsBuilder<'a> {
     /// Record the definition of the type alias `name` in the current scope and return its id, told
     /// apart from the earlier type aliases of the module with the same hash (see
     /// `TypeAliasIndex::disambiguate`).
-    pub fn type_alias_index(&mut self, name: &Identifier) -> TypeAliasIndex {
+    pub(crate) fn type_alias_index(&mut self, name: &Identifier) -> TypeAliasIndex {
         let parent = self.scopes.nesting_context(&self.def_paths);
         let (path, path_index) = self.def_path(name);
         let def = TypeAliasDef {
@@ -3915,7 +3918,11 @@ impl<'a> BindingsBuilder<'a> {
     /// Record the definition of the function `name` in the current scope, whose enclosing scopes
     /// are `parent`, and return its id, told apart from the earlier functions of the module with
     /// the same hash (see `FuncDefIndex::disambiguate`).
-    pub fn func_def_index(&mut self, name: &Identifier, parent: &NestingContext) -> FuncDefIndex {
+    pub(crate) fn func_def_index(
+        &mut self,
+        name: &Identifier,
+        parent: &NestingContext,
+    ) -> FuncDefIndex {
         let (path, index) = self.def_path(name);
         let def = FuncDef {
             qname: QName::new(name.clone(), parent.dupe(), self.module_info.dupe()),
@@ -3958,8 +3965,8 @@ impl BindingsBuilder<'_> {
 mod initialization_tests {
     use pyrefly_graph::index::Idx;
 
-    use super::InitializationStatus;
-    use super::UnsetNodes;
+    use crate::binding::bindings::InitializationStatus;
+    use crate::binding::bindings::UnsetNodes;
 
     fn is_initialized(
         unset_nodes: &UnsetNodes,

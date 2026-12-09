@@ -126,7 +126,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Restriction {
 
 impl Restriction {
     /// The types that this restriction mentions.
-    pub fn as_types(&self) -> &[Type] {
+    pub(crate) fn as_types(&self) -> &[Type] {
         match self {
             Self::Bound(t) => std::slice::from_ref(t),
             Self::Constraints(ts) => ts,
@@ -225,11 +225,7 @@ impl Variance {
     }
 }
 
-impl Variance {
-    pub fn inv(self) -> Variance {
-        self.compose(Variance::Contravariant)
-    }
-}
+impl Variance {}
 
 impl Display for Variance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

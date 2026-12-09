@@ -7,15 +7,15 @@
 
 //! A small, programmatic type-checking API for embedders (e.g. sandboxed
 //! interpreters, REPLs) that want "source in, diagnostics out" against a reused,
-//! warm checker — without driving the editor-oriented [`crate::playground`].
+//! warm checker — without driving the editor-oriented `playground`.
 //!
 //! This interface is experimental and NOT stable. It will change without notice
 //! during minor version increments, and should not be relied upon.
 //!
-//! [`Checker`] holds one warm [`State`]. The first [`Checker::check`] pays the
+//! [`Checker`] holds one warm `State`. The first [`Checker::check`] pays the
 //! one-time typeshed load; later checks reuse it, overlaying the supplied module
 //! contents in a single transaction and solving only the target module
-//! ([`Require::Errors`]) — so context modules (stubs) and typeshed are resolved at
+//! (`Require::Errors`) — so context modules (stubs) and typeshed are resolved at
 //! export level, not re-checked, and only the target's diagnostics are collected.
 
 use std::path::Path;
@@ -25,6 +25,9 @@ use std::sync::Arc;
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_build::source_db::map_db::MapDatabase;
+use pyrefly_config::config::ConfigFile;
+pub use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::sys_info::SysInfo;
@@ -32,9 +35,6 @@ use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::thread_pool::ThreadCount;
 use starlark_map::small_set::SmallSet;
 
-use crate::config::config::ConfigFile;
-pub use crate::config::error_kind::Severity;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::Error;
 pub use crate::memory_project::InvalidPythonVersionError;
 use crate::memory_project::SharedMapDatabase;
@@ -45,7 +45,7 @@ use crate::state::state::State;
 
 const EMBEDDED_TYPESHED_PATH: &str = "__typeshed__";
 
-/// A reusable type checker holding one warm [`State`].
+/// A reusable type checker holding one warm `State`.
 ///
 /// Construct once, amortizing the typeshed load, then call [`check`](Checker::check)
 /// per snippet.

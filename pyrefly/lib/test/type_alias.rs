@@ -5,12 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_types::types::Type;
 use ruff_python_ast::name::Name;
 
 use crate::binding::binding::KeyExport;
 use crate::test::util::TestEnv;
 use crate::testcase;
-use crate::types::types::Type;
 
 testcase!(
     test_type_alias_simple,
@@ -858,9 +858,9 @@ ExplicitAlias: TypeAlias = list[T]
 type ScopedAlias[S: (int, bytes)] = list[S]
 
 def f(
-    x: ImplicitAlias[str],  # E: `str` is not assignable to upper bound `bytes | int` of type variable `T`
-    y: ExplicitAlias[str],  # E: `str` is not assignable to upper bound `bytes | int`
-    z: ScopedAlias[str],  # E: `str` is not assignable to upper bound `bytes | int`
+    x: ImplicitAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `T`, got `str`
+    y: ExplicitAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `T`, got `str`
+    z: ScopedAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `S`, got `str`
 ): ...
     "#,
 );

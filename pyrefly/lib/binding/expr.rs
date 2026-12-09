@@ -5,11 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::callable::unexpected_keyword;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::AtomicNodeIndex;
@@ -68,11 +71,8 @@ use crate::binding::scope::FlowStyle;
 use crate::binding::scope::Scope;
 use crate::binding::scope::TerminationKind;
 use crate::binding::scope::is_constant_name;
-use crate::config::error_kind::ErrorKind;
 use crate::export::deprecation::parse_deprecation;
 use crate::export::special::SpecialExport;
-use crate::types::callable::unexpected_keyword;
-use crate::types::types::AnyStyle;
 
 /// Detect assignments to `__class__` in the current lambda scope before binding any reads.
 fn assigns_dunder_class(expr: &Expr) -> bool {
@@ -128,7 +128,7 @@ fn chase_static_attr_chain(mut expr: &Expr) -> Option<(ExprName, Vec1<Identifier
 /// type variable declarations, and match patterns - that we want to skip for usage
 /// tracking.
 #[derive(Debug, Clone)]
-pub enum Usage {
+pub(crate) enum Usage {
     /// Normal usage context that may pin partial types.
     /// The idx is the current binding being computed.
     CurrentIdx(Idx<Key>),
@@ -145,7 +145,7 @@ pub enum Usage {
 
 /// The kind of static context a name is looked up in.
 #[derive(Debug, Clone, Copy)]
-pub enum StaticUsage {
+pub(crate) enum StaticUsage {
     /// A type expression.
     TypeExpression(TypeExpressionContext),
     /// A value expression within a static context, such as the contents of `Literal[...]`.
@@ -154,7 +154,7 @@ pub enum StaticUsage {
 
 /// When a static context is evaluated, relative to the code around it.
 #[derive(Debug, Clone, Copy)]
-pub enum Evaluation {
+pub(crate) enum Evaluation {
     /// Where it appears, such as a legacy type alias value or a `cast` argument.
     Eager,
     /// After the code around it has run, such as a string annotation, any annotation when
@@ -164,7 +164,7 @@ pub enum Evaluation {
 
 /// Where a type expression appears, for the positions that need special handling.
 #[derive(Debug, Clone, Copy)]
-pub enum TypeExpressionContext {
+pub(crate) enum TypeExpressionContext {
     /// The value of a type alias. Names that resolve to type aliases produce
     /// `Binding::TypeAliasRef` instead of `Binding::Forward`.
     TypeAliasValue,
@@ -175,7 +175,7 @@ pub enum TypeExpressionContext {
 
 impl Usage {
     /// The usage for a condition within an expression that has this usage.
-    pub fn as_condition(&self) -> Self {
+    fn as_condition(&self) -> Self {
         match self {
             Self::CurrentIdx(idx) | Self::Condition(idx) => Self::Condition(*idx),
             Self::Inspection | Self::Static(..) | Self::Unchecked => self.clone(),
@@ -183,7 +183,7 @@ impl Usage {
     }
 
     /// The usage for a type argument, preserving the context of an enclosing type expression.
-    pub fn as_type(&self) -> Self {
+    pub(crate) fn as_type(&self) -> Self {
         match self {
             Self::Static(StaticUsage::TypeExpression(_), _) => self.clone(),
             _ => Self::Static(
@@ -194,13 +194,13 @@ impl Usage {
     }
 
     /// The usage for a value inside a static context, such as the contents of `Literal[...]`.
-    pub fn as_static_value(&self) -> Self {
+    pub(crate) fn as_static_value(&self) -> Self {
         Self::Static(StaticUsage::Value, self.evaluation())
     }
 
     /// The usage for the contents of a string annotation, a shape string, or a shape comment,
     /// none of which are evaluated where they appear.
-    pub fn as_postponed(&self) -> Self {
+    pub(crate) fn as_postponed(&self) -> Self {
         match self {
             Self::Static(kind, _) => Self::Static(*kind, Evaluation::Postponed),
             _ => self.clone(),
@@ -208,7 +208,7 @@ impl Usage {
     }
 
     /// The usage for the same read evaluated where it appears.
-    pub fn as_eager(&self) -> Self {
+    pub(crate) fn as_eager(&self) -> Self {
         match self {
             Self::Static(kind, _) => Self::Static(*kind, Evaluation::Eager),
             _ => self.clone(),
@@ -225,12 +225,12 @@ impl Usage {
     }
 
     /// Whether this usage is in a static context that is evaluated after the code around it.
-    pub fn is_postponed(&self) -> bool {
+    pub(crate) fn is_postponed(&self) -> bool {
         matches!(self, Self::Static(_, Evaluation::Postponed))
     }
 
     /// Get the current binding idx, if any.
-    pub fn current_idx(&self) -> Option<Idx<Key>> {
+    pub(crate) fn current_idx(&self) -> Option<Idx<Key>> {
         match self {
             Usage::CurrentIdx(idx) | Usage::Condition(idx) => Some(*idx),
             Usage::Inspection | Usage::Static(..) | Usage::Unchecked => None,
@@ -238,16 +238,16 @@ impl Usage {
     }
 
     /// Whether this usage context may pin partial types.
-    pub fn may_pin_partial_type(&self) -> bool {
+    pub(crate) fn may_pin_partial_type(&self) -> bool {
         matches!(self, Usage::CurrentIdx(_))
     }
 
     /// Whether this usage is in a static type.
-    pub fn is_static(&self) -> bool {
+    pub(crate) fn is_static(&self) -> bool {
         matches!(self, Usage::Static(..))
     }
 
-    pub fn checks_initialization(&self) -> bool {
+    pub(crate) fn checks_initialization(&self) -> bool {
         !self.is_static() && !matches!(self, Usage::Unchecked)
     }
 }
@@ -268,7 +268,7 @@ enum TestAssertion {
 }
 
 impl TestAssertion {
-    pub fn to_narrow_ops(&self, builder: &BindingsBuilder, args: &[Expr]) -> Option<NarrowOps> {
+    fn to_narrow_ops(&self, builder: &BindingsBuilder, args: &[Expr]) -> Option<NarrowOps> {
         match self {
             Self::AssertTrue if let Some(arg0) = args.first() => {
                 Some(NarrowOps::from_expr(builder, Some(arg0)))
@@ -384,7 +384,7 @@ impl TestAssertion {
 impl<'a> BindingsBuilder<'a> {
     /// Ensure the name in an `ExprName`. Note that unlike `ensure_expr`, it
     /// does not require a mutable ref.
-    pub fn ensure_expr_name(&mut self, x: &ExprName, usage: &mut Usage) -> Idx<Key> {
+    pub(crate) fn ensure_expr_name(&mut self, x: &ExprName, usage: &mut Usage) -> Idx<Key> {
         let name = Ast::expr_name_identifier(x.clone());
         self.ensure_name(&name, usage, None)
     }
@@ -592,7 +592,6 @@ impl<'a> BindingsBuilder<'a> {
         range: TextRange,
         comprehensions: &mut [Comprehension],
         usage: &mut Usage,
-        is_generator: bool,
     ) {
         for (i, comp) in comprehensions.iter_mut().enumerate() {
             // Resolve the type of the iteration value *before* binding the target of the iteration.
@@ -600,7 +599,7 @@ impl<'a> BindingsBuilder<'a> {
             // the `in x` lookup.
             self.ensure_expr(&mut comp.iter, usage);
             if i == 0 {
-                self.scopes.push(Scope::comprehension(range, is_generator));
+                self.scopes.push(Scope::comprehension(range));
             }
             // Incomplete nested comprehensions can have identical iterators
             // for inner and outer loops. It is safe to overwrite it because it literally the same.
@@ -627,7 +626,12 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn bind_lambda(&mut self, lambda: &mut ExprLambda, usage: &mut Usage, kind: LambdaKind) {
+    pub(crate) fn bind_lambda(
+        &mut self,
+        lambda: &mut ExprLambda,
+        usage: &mut Usage,
+        kind: LambdaKind,
+    ) {
         // Process default values in the enclosing scope before pushing the lambda scope,
         // because default values are evaluated at function definition time.
         if let Some(parameters) = &mut lambda.parameters {
@@ -650,7 +654,7 @@ impl<'a> BindingsBuilder<'a> {
         };
         let name = Identifier::new("<lambda>", lambda.range);
         self.def_path(&name);
-        self.scopes.push(Scope::lambda(lambda.range, name, false));
+        self.scopes.push(Scope::lambda(lambda.range, name));
         if let Some(parameters) = &lambda.parameters {
             for x in parameters {
                 self.bind_lambda_param(x.name(), kind, usage);
@@ -745,7 +749,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Synthesize a NamedTuple class from a functional call like `NamedTuple("X", ...)`
     /// and insert an anonymous `ClassDef` binding for it. Returns the binding index.
-    pub fn bind_inline_functional_named_tuple(
+    pub(crate) fn bind_inline_functional_named_tuple(
         &mut self,
         call: &mut ExprCall,
         kind: SpecialExport,
@@ -838,7 +842,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Execute through the expr, ensuring every name has a binding.
-    pub fn ensure_expr(&mut self, x: &mut Expr, usage: &mut Usage) {
+    pub(crate) fn ensure_expr(&mut self, x: &mut Expr, usage: &mut Usage) {
         match x {
             Expr::Attribute(attr) => {
                 self.ensure_expr(&mut attr.value, usage);
@@ -1236,17 +1240,17 @@ impl<'a> BindingsBuilder<'a> {
                 self.bind_lambda(x, usage, LambdaKind::Ordinary);
             }
             Expr::ListComp(x) => {
-                self.bind_comprehensions(x.range, &mut x.generators, usage, false);
+                self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
                 self.scopes.pop();
             }
             Expr::SetComp(x) => {
-                self.bind_comprehensions(x.range, &mut x.generators, usage, false);
+                self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
                 self.scopes.pop();
             }
             Expr::DictComp(x) => {
-                self.bind_comprehensions(x.range, &mut x.generators, usage, false);
+                self.bind_comprehensions(x.range, &mut x.generators, usage);
                 if let Some(key) = &mut x.key {
                     self.ensure_expr(key, usage);
                 }
@@ -1254,7 +1258,7 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.pop();
             }
             Expr::Generator(x) => {
-                self.bind_comprehensions(x.range, &mut x.generators, usage, true);
+                self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
                 self.scopes.pop();
             }
@@ -1290,14 +1294,14 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Execute through the expr, ensuring every name has a binding.
-    pub fn ensure_expr_opt(&mut self, x: Option<&mut Expr>, usage: &mut Usage) {
+    pub(crate) fn ensure_expr_opt(&mut self, x: Option<&mut Expr>, usage: &mut Usage) {
         if let Some(x) = x {
             self.ensure_expr(x, usage);
         }
     }
 
     /// Execute through the expr, ensuring every name has a binding.
-    pub fn ensure_type(
+    pub(crate) fn ensure_type(
         &mut self,
         x: &mut Expr,
         tparams_builder: Option<&mut LegacyTParamCollector>,
@@ -1315,7 +1319,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Like `ensure_type`, but with a specific usage context. Used by type alias
     /// construction sites to pass `TypeExpressionContext::TypeAliasValue`.
-    pub fn ensure_type_with_usage(
+    pub(crate) fn ensure_type_with_usage(
         &mut self,
         x: &mut Expr,
         mut tparams_builder: Option<&mut LegacyTParamCollector>,
@@ -1326,7 +1330,7 @@ impl<'a> BindingsBuilder<'a> {
         self.bind_shape_comment(x, written_range, tparams_builder, usage);
     }
 
-    pub(super) fn ensure_type_impl(
+    pub(crate) fn ensure_type_impl(
         &mut self,
         x: &mut Expr,
         mut tparams_builder: Option<&mut LegacyTParamCollector>,
@@ -1630,7 +1634,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn ensure_and_bind_decorators(
+    pub(crate) fn ensure_and_bind_decorators(
         &mut self,
         decorators: ThinVec<Decorator>,
         usage: &mut Usage,

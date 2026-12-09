@@ -17,6 +17,7 @@ use lsp_types::Range;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::qname::QName;
 use pyrefly_types::class::Class;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncFlags;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::types::BoundMethodType;
@@ -32,9 +33,8 @@ use crate::alt::answers_solver::AnswersSolver;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
 use crate::tsp::type_conversion::path_to_uri;
-use crate::types::env::TypeEnv;
 
-pub const TYPE_FACTS_METHOD: &str = "pyrefly/typeFacts";
+pub(crate) const TYPE_FACTS_METHOD: &str = "pyrefly/typeFacts";
 
 /// How many levels of type arguments, union members and return types to describe.
 /// Two covers `Callable[..., ClassType[T]]`-shaped questions without letting a
@@ -43,39 +43,39 @@ const NESTING: usize = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TypeFactsParams {
-    pub uri: String,
-    pub snapshot: i32,
-    pub queries: Vec<TypeFactsQuery>,
+pub(crate) struct TypeFactsParams {
+    pub(crate) uri: String,
+    pub(crate) snapshot: i32,
+    pub(crate) queries: Vec<TypeFactsQuery>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TypeFactsQuery {
-    pub range: Range,
+pub(crate) struct TypeFactsQuery {
+    pub(crate) range: Range,
     /// Ask for the type the surrounding code expects at `range.start` (a call
     /// argument's parameter type, an annotated target's type) instead of the
     /// type computed for `range`. Unlike `typeServer/getExpectedType` there is no
     /// fallback to the computed type, so `null` means "no expectation here".
     #[serde(default)]
-    pub expected: bool,
+    pub(crate) expected: bool,
     /// For a class or an instance, also list what the class defines in its own body.
     #[serde(default)]
-    pub members: bool,
+    pub(crate) members: bool,
 }
 
 /// Where a class or function is defined: the file of its module and the range of its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Definition {
-    pub uri: String,
-    pub range: Range,
+pub(crate) struct Definition {
+    pub(crate) uri: String,
+    pub(crate) range: Range,
 }
 
 /// What a function's own definition says about it: `async def`, and decorators that
 /// Pyrefly interprets rather than applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum FunctionFlag {
+pub(crate) enum FunctionFlag {
     Async,
     Staticmethod,
     Classmethod,
@@ -91,41 +91,41 @@ pub enum FunctionFlag {
 
 /// What `class` and `instance` facts say about the class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ClassFacts {
-    pub qname: String,
-    pub definition: Definition,
-    pub mro: Vec<String>,
+pub(crate) struct ClassFacts {
+    pub(crate) qname: String,
+    pub(crate) definition: Definition,
+    pub(crate) mro: Vec<String>,
     /// Present for a dataclass, an attrs class, or another `dataclass_transform` class.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub dataclass: Option<DataclassFacts>,
+    pub(crate) dataclass: Option<DataclassFacts>,
     /// What the class's own body defines, in source order. Present only when the
     /// query asks for members.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub members: Option<Vec<Member>>,
+    pub(crate) members: Option<Vec<Member>>,
     #[serde(rename = "typeArgs", skip_serializing_if = "Vec::is_empty")]
-    pub type_args: Vec<TypeFact>,
+    pub(crate) type_args: Vec<TypeFact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DataclassFacts {
-    pub frozen: bool,
+pub(crate) struct DataclassFacts {
+    pub(crate) frozen: bool,
 }
 
 /// A name a class body binds (a method, a nested class, or an assigned or annotated
 /// attribute) and its type after decorators, described without nesting. A `def` whose
 /// decorator returns another object, such as `functools.lru_cache`, has that object's type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Member {
-    pub name: String,
+pub(crate) struct Member {
+    pub(crate) name: String,
     #[serde(rename = "type")]
-    pub ty: TypeFact,
+    pub(crate) ty: TypeFact,
 }
 
 /// What a type is, reduced to what an analysis compares on. Qualified names are
 /// the defining module plus the name (`pkg.mod.Cls`), not the re-exported path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub enum TypeFact {
+pub(crate) enum TypeFact {
     /// A class object: `C` or `type[C]`. Type arguments are present when the
     /// class object is specialized, as in the annotation `list[int]`.
     Class(ClassFacts),
@@ -159,7 +159,12 @@ pub enum TypeFact {
 
 /// Describe `ty`, resolving classes through `handle`'s transaction. `members` lists
 /// the members of the class `ty` names, but not of the classes nested in it.
-pub fn type_fact(transaction: &Transaction, handle: &Handle, ty: &Type, members: bool) -> TypeFact {
+pub(crate) fn type_fact(
+    transaction: &Transaction,
+    handle: &Handle,
+    ty: &Type,
+    members: bool,
+) -> TypeFact {
     describe(
         transaction,
         handle,

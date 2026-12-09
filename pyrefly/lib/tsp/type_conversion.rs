@@ -66,6 +66,7 @@ use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType as PyreflyClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::literal::Lit;
@@ -74,6 +75,8 @@ use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::sentinel::Sentinel;
+#[cfg(test)]
+use pyrefly_types::test_type_env::TestTypeEnv;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_alias::TypeAliasRef;
@@ -85,9 +88,6 @@ use ruff_text_size::TextRange;
 
 use crate::lsp::module_helpers::to_real_path;
 use crate::state::state::Transaction;
-use crate::types::env::TypeEnv;
-#[cfg(test)]
-use crate::types::test_type_env::TestTypeEnv;
 
 /// Monotonic counter used to assign unique ids to converted types.
 static NEXT_TYPE_ID: AtomicI32 = AtomicI32::new(1);
@@ -101,18 +101,18 @@ fn next_id() -> i32 {
 /// name in source. When available, the resolver reads the range from the
 /// function's row in its module's metadata, avoiding the need to store ranges
 /// on every `FuncDefId`.
-pub type FuncRangeResolver<'a> = dyn Fn(&FuncDefId) -> Option<TextRange> + 'a;
+type FuncRangeResolver<'a> = dyn Fn(&FuncDefId) -> Option<TextRange> + 'a;
 
 /// Callback that resolves a module name (e.g. `pkg.subpkg`) to a canonical
 /// filesystem path for that module (preferably package `__init__.py[i]` for
 /// packages).
-pub type ModulePathResolver<'a> = dyn Fn(&PyreflyModuleType) -> Option<PathBuf> + 'a;
+type ModulePathResolver<'a> = dyn Fn(&PyreflyModuleType) -> Option<PathBuf> + 'a;
 
 /// Callback that resolves an exported symbol (by defining module and name) to
 /// the `ModulePath` and `lsp_types::Range` of its original definition,
 /// following re-exports. Used to give real source locations to special forms,
 /// `typing` classes, and functions whose binding-table range is unavailable.
-pub type ExportLocationResolver<'a> =
+type ExportLocationResolver<'a> =
     dyn Fn(ModuleName, &Name) -> Option<(ModulePath, lsp_types::Range)> + 'a;
 
 /// The stdlib classes used to encode pyrefly types that would otherwise be
@@ -123,15 +123,15 @@ pub type ExportLocationResolver<'a> =
 /// `types` on Python 3.10+ and `_typeshed` before — and identical to writing
 /// the annotation explicitly.
 #[derive(Clone, Copy)]
-pub struct StdlibClasses<'a> {
+struct StdlibClasses<'a> {
     /// `NoneType`, encoding `None`.
-    pub none_type: &'a PyreflyClassType,
+    pub(crate) none_type: &'a PyreflyClassType,
     /// `bool`, encoding `TypeGuard`/`TypeIs` (their runtime type).
-    pub bool_type: &'a PyreflyClassType,
+    pub(crate) bool_type: &'a PyreflyClassType,
     /// `int`, encoding `Size`/`Dim` (integer tensor dimensions).
-    pub int_type: &'a PyreflyClassType,
+    pub(crate) int_type: &'a PyreflyClassType,
     /// `tuple`, encoding concrete, unbounded, and unpacked tuples.
-    pub tuple_class: &'a Class,
+    pub(crate) tuple_class: &'a Class,
 }
 
 /// Convert `ty` using the transaction and import context that produced it.
@@ -139,7 +139,7 @@ pub struct StdlibClasses<'a> {
 /// The caller must compute the type first so this transaction's stdlib is warm.
 /// Reusing the source handle's `SysInfo` keeps cross-module declarations in the
 /// same analysis context, even when the transaction holds multiple platforms.
-pub fn convert_type_in_transaction(
+pub(crate) fn convert_type_in_transaction(
     transaction: &Transaction,
     source_handle: &Handle,
     ty: &PyreflyType,
@@ -215,7 +215,7 @@ pub(crate) fn resolve_export_location(
 /// Convert a pyrefly `Type` to a TSP protocol `Type` using optional
 /// source-range and module-URI resolvers, plus the stdlib classes used to
 /// encode sentinel-like types (see [`StdlibClasses`]).
-pub fn convert_type_with_resolvers<'a>(
+fn convert_type_with_resolvers<'a>(
     env: &'a dyn TypeEnv,
     ty: &PyreflyType,
     func_range_resolver: Option<&'a FuncRangeResolver<'a>>,
@@ -239,7 +239,7 @@ pub fn convert_type_with_resolvers<'a>(
 /// resolver is available. Use [`convert_type_with_resolvers`] when source
 /// locations are needed.
 #[cfg(test)]
-pub fn convert_type(env: &TestTypeEnv, ty: &PyreflyType) -> TspType {
+fn convert_type(env: &TestTypeEnv, ty: &PyreflyType) -> TspType {
     let stdlib = TestStdlib::new(env);
     convert_type_with_resolvers(env, ty, None, None, None, stdlib.classes())
 }

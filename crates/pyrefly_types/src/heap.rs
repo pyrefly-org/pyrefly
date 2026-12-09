@@ -14,18 +14,9 @@
 //! Currently this is a pass-through factory that returns boxed types, allowing
 //! incremental migration of construction sites before switching to arena allocation.
 
-use std::sync::LazyLock;
-
-use dupe::Dupe;
-use pyrefly_python::module_name::ModuleName;
-use pyrefly_util::uniques::Unique;
-use pyrefly_util::uniques::UniqueFactory;
-use ruff_python_ast::name::Name;
-
 use crate::callable::Callable;
 use crate::callable::Param;
 use crate::callable::ParamList;
-use crate::callable::Params;
 use crate::callable::PrefixParam;
 use crate::class::Class;
 use crate::class::ClassType;
@@ -37,7 +28,6 @@ use crate::keywords::CallMetadata;
 use crate::keywords::CallWithMetadata;
 use crate::keywords::KwCall;
 use crate::literal::LitStyle;
-use crate::literal::Literal;
 use crate::module::ModuleType;
 use crate::param_spec::ParamSpec;
 use crate::quantified::Quantified;
@@ -45,7 +35,6 @@ use crate::sentinel::Sentinel;
 use crate::shaped_array::IntTuple;
 use crate::special_form::SpecialForm;
 use crate::tuple::Tuple;
-use crate::type_alias::TypeAliasData;
 use crate::type_var::TypeVar;
 use crate::type_var_tuple::TypeVarTuple;
 use crate::typed_dict::AnonymousTypedDictInner;
@@ -61,80 +50,16 @@ use crate::types::Union;
 use crate::types::UnpackKind;
 use crate::types::Var;
 
-/// Global factory for producing unique heap identifiers.
-static HEAP_UNIQUE_FACTORY: LazyLock<UniqueFactory> = LazyLock::new(UniqueFactory::new);
-
-/// A type reference with an erased lifetime.
-///
-/// Used in contexts where a lifetime parameter would be problematic,
-/// such as structs that own both a `TypeHeap` and store types.
-/// The `id` field records which `TypeHeap` created this pointer,
-/// and `TypeHeap::unptr` verifies the match at runtime (panicking on mismatch).
-#[derive(Debug, Clone, Copy, Dupe)]
-pub struct TypePtr {
-    /// Not used in Equality. Only used as a dynamic check to ensure the `unptr`
-    /// uses the same `TypeHeap` that created the `TypePtr`.
-    id: Unique,
-    /// The `'static` lifetime is erased; use `TypeHeap::unptr` to recover
-    /// a reference with the correct lifetime.
-    ptr: &'static Type,
-}
-
 /// A factory for constructing types.
 ///
 /// Currently returns boxed types; will be backed by an arena in the future.
-/// Each TypeHeap has a unique identifier for debugging and tracking purposes.
 #[derive(Debug)]
-pub struct TypeHeap {
-    unique: Unique,
-}
+pub struct TypeHeap;
 
 impl TypeHeap {
-    /// Create a new type heap with a unique identifier.
+    /// Create a new type heap.
     pub fn new() -> Self {
-        Self {
-            unique: HEAP_UNIQUE_FACTORY.fresh(),
-        }
-    }
-
-    /// Get the unique identifier for this heap.
-    pub fn unique(&self) -> Unique {
-        self.unique
-    }
-
-    /// Erase the lifetime of a type reference, creating a `TypePtr`.
-    ///
-    /// # Safety invariant
-    ///
-    /// The caller must ensure that the referenced `Type` lives at least as long
-    /// as this `TypeHeap`. Once types are arena-allocated, this invariant will
-    /// be enforced by the arena's lifetime.
-    pub fn ptr(&self, ty: &Type) -> TypePtr {
-        // SAFETY: We erase the lifetime to 'static. The TypePtr stores our
-        // unique id, and unptr will verify it matches before returning the
-        // reference. The caller must ensure the Type outlives this heap.
-        let ptr: &'static Type = unsafe { &*(ty as *const Type) };
-        TypePtr {
-            id: self.unique,
-            ptr,
-        }
-    }
-
-    /// Recover a type reference from a `TypePtr`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if this `TypePtr` was not created by this `TypeHeap`.
-    pub fn unptr<'t>(&'t self, type_ptr: &TypePtr) -> &'t Type {
-        assert_eq!(self.unique, type_ptr.id, "TypePtr used with wrong TypeHeap");
-        type_ptr.ptr
-    }
-
-    /// Allocate a type in the heap.
-    ///
-    /// Currently this is a pass-through; in the future it will allocate in the arena.
-    pub fn mk(&self, ty: Type) -> Type {
-        ty
+        Self
     }
 
     /// Create a `Type::None`.
@@ -153,19 +78,6 @@ impl TypeHeap {
             members,
             display_name: IdentityIgnored(None),
         }))
-    }
-
-    /// Create a `Type::Union` with a display name.
-    pub fn mk_union_with_name(&self, members: Vec<Type>, display_name: (ModuleName, Name)) -> Type {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(Some(display_name)),
-        }))
-    }
-
-    /// Create a `Type::Callable` from params and return type.
-    pub fn mk_callable(&self, params: Params, ret: Type) -> Type {
-        Type::Callable(Box::new(Callable { params, ret }))
     }
 
     /// Create a `Type::Callable` from an existing Callable.
@@ -318,7 +230,7 @@ impl TypeHeap {
     }
 
     /// Create a `Type::Var` from a Var.
-    pub fn mk_var(&self, var: Var) -> Type {
+    pub(crate) fn mk_var(&self, var: Var) -> Type {
         Type::Var(var)
     }
 
@@ -361,11 +273,6 @@ impl TypeHeap {
         Type::callable_concatenate(params, param_spec, ret)
     }
 
-    /// Create a `Type::Literal` from a Literal.
-    pub fn mk_literal(&self, literal: Literal) -> Type {
-        Type::Literal(Box::new(literal))
-    }
-
     /// Create a `Type::LiteralString` with the given style.
     pub fn mk_literal_string(&self, style: LitStyle) -> Type {
         Type::LiteralString(style)
@@ -396,23 +303,18 @@ impl TypeHeap {
         Type::Module(module)
     }
 
-    /// Create a `Type::QuantifiedValue` from a Quantified.
-    pub fn mk_quantified_value(&self, quantified: Quantified) -> Type {
-        Type::QuantifiedValue(Box::new(quantified))
-    }
-
     /// Create a `Type::TypeVar` from a TypeVar.
-    pub fn mk_type_var(&self, type_var: TypeVar) -> Type {
+    pub(crate) fn mk_type_var(&self, type_var: TypeVar) -> Type {
         Type::TypeVar(type_var)
     }
 
     /// Create a `Type::ParamSpec` from a ParamSpec.
-    pub fn mk_param_spec(&self, param_spec: ParamSpec) -> Type {
+    pub(crate) fn mk_param_spec(&self, param_spec: ParamSpec) -> Type {
         Type::ParamSpec(param_spec)
     }
 
     /// Create a `Type::TypeVarTuple` from a TypeVarTuple.
-    pub fn mk_type_var_tuple(&self, type_var_tuple: TypeVarTuple) -> Type {
+    pub(crate) fn mk_type_var_tuple(&self, type_var_tuple: TypeVarTuple) -> Type {
         Type::TypeVarTuple(type_var_tuple)
     }
 
@@ -429,16 +331,6 @@ impl TypeHeap {
     /// Create a `Type::Kwargs` from a Quantified.
     pub fn mk_kwargs(&self, quantified: Quantified) -> Type {
         Type::Kwargs(Box::new(quantified))
-    }
-
-    /// Create a `Type::TypeAlias` from a TypeAliasData.
-    pub fn mk_type_alias(&self, type_alias: TypeAliasData) -> Type {
-        Type::TypeAlias(Box::new(type_alias))
-    }
-
-    /// Create a `Type::Materialization`.
-    pub fn mk_materialization(&self) -> Type {
-        Type::Materialization
     }
 
     /// Create a `Type::Any` with the given style.
@@ -459,29 +351,5 @@ impl TypeHeap {
     /// Create a `Type::IntTuple` from a IntTuple.
     pub fn mk_int_tuple(&self, int_tuple: IntTuple) -> Type {
         Type::IntTuple(Box::new(int_tuple))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_type_ptr_round_trip() {
-        let heap = TypeHeap::new();
-        let ty = Type::None;
-        let ptr = heap.ptr(&ty);
-        let recovered = heap.unptr(&ptr);
-        assert_eq!(&ty, recovered);
-    }
-
-    #[test]
-    #[should_panic(expected = "TypePtr used with wrong TypeHeap")]
-    fn test_type_ptr_wrong_heap_panics() {
-        let heap1 = TypeHeap::new();
-        let heap2 = TypeHeap::new();
-        let ty = Type::None;
-        let ptr = heap1.ptr(&ty);
-        heap2.unptr(&ptr);
     }
 }

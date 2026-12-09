@@ -14,6 +14,9 @@ use std::sync::Arc;
 use anstream::eprintln;
 use anyhow::Context as _;
 use dupe::Dupe;
+use pyrefly_config::config::BaselineFormat;
+use pyrefly_config::config::BaselineMatchingMode;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_python::ignore::Ignore;
@@ -40,9 +43,6 @@ use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
-use crate::config::config::BaselineFormat;
-use crate::config::config::BaselineMatchingMode;
-use crate::config::config::ConfigFile;
 use crate::error::baseline::BaselineProcessor;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::TrackedBaselineProcessor;
@@ -64,7 +64,7 @@ use crate::state::load::Load;
 /// the AST, including plain strings, byte strings, f-strings, and t-strings.
 /// Single-line strings (where start == end) are excluded. The returned list
 /// is sorted by start_line.
-pub fn sorted_multi_line_string_ranges(
+pub(crate) fn sorted_multi_line_string_ranges(
     ast: &ModModule,
     module: &Module,
 ) -> Vec<(LineNumber, LineNumber)> {
@@ -119,7 +119,7 @@ fn collect_string_ranges(expr: &Expr, module: &Module, ranges: &mut Vec<(LineNum
 /// `x = 1  # comment \` is not treated as a continuation. Lines inside
 /// multiline strings are also excluded, since `\` at end of line inside a
 /// triple-quoted string is string content, not a line continuation.
-pub fn sorted_backslash_continuation_ranges(
+pub(crate) fn sorted_backslash_continuation_ranges(
     lines: &[&str],
     multiline_string_ranges: &[(LineNumber, LineNumber)],
     ignore: &Ignore,
@@ -166,7 +166,7 @@ pub fn sorted_backslash_continuation_ranges(
 }
 
 /// Binary search over sorted f-string ranges to find the range containing `line`.
-pub fn find_containing_range(
+pub(crate) fn find_containing_range(
     ranges: &[(LineNumber, LineNumber)],
     line: LineNumber,
 ) -> Option<(LineNumber, LineNumber)> {
@@ -201,7 +201,7 @@ pub fn find_containing_range(
 /// expressions (e.g. a binary operator inside a ternary) are merged into a
 /// single enclosing range, preserving the binary-search invariant of
 /// `find_containing_range`.
-pub fn sorted_bracketed_continuation_ranges(
+pub(crate) fn sorted_bracketed_continuation_ranges(
     ast: &ModModule,
     module: &Module,
 ) -> Vec<(LineNumber, LineNumber)> {
@@ -252,19 +252,19 @@ pub fn sorted_bracketed_continuation_ranges(
 
 /// Per-module multi-line ranges and ignore-all directives, computed after parsing.
 #[derive(Debug, Clone)]
-pub struct ModuleRanges {
+pub(crate) struct ModuleRanges {
     /// Multi-line string and backslash-continuation ranges.
-    pub multi_line: Vec<(LineNumber, LineNumber)>,
+    pub(crate) multi_line: Vec<(LineNumber, LineNumber)>,
     /// Top-level ignore-all directives (e.g. `# pyrefly: ignore-errors`).
-    pub ignore_all: Vec<Suppression>,
+    pub(crate) ignore_all: Vec<Suppression>,
     /// Lines of pyrefly `ignore-errors` directives placed after the preamble,
     /// where they are inert. Surfaced as `misplaced-ignore` warnings.
-    pub misplaced_ignore_all: Vec<LineNumber>,
+    pub(crate) misplaced_ignore_all: Vec<LineNumber>,
 }
 
 impl ModuleRanges {
     /// Compute multi-line ranges and ignore-all directives from the AST and module source.
-    pub fn compute(ast: &ModModule, module_info: &Module) -> Self {
+    pub(crate) fn compute(ast: &ModModule, module_info: &Module) -> Self {
         let mut multi_line = sorted_multi_line_string_ranges(ast, module_info);
         let lines = physical_lines(module_info.contents());
         multi_line.extend(sorted_backslash_continuation_ranges(
@@ -285,7 +285,7 @@ impl ModuleRanges {
 
 /// A module's diagnostics, with what collating them needs.
 #[derive(Debug)]
-pub struct LoadErrors {
+pub(crate) struct LoadErrors {
     pub(crate) load: Arc<Load>,
     pub(crate) parse_errors: Option<ModuleDiagnostics>,
     pub(crate) binding_errors: Option<ModuleDiagnostics>,
@@ -343,7 +343,7 @@ impl<'a, E> BaselineGroup<'a, E> {
 
 /// Outcome of applying a baseline file.
 #[derive(Debug)]
-pub enum BaselineApplyResult {
+pub(crate) enum BaselineApplyResult {
     /// A path was configured but no file exists on disk. Tolerated as
     /// `NotCompared` in ordinary `check`; `--prune`/`--error-stale-baseline`
     /// require an existing file elsewhere.
@@ -369,7 +369,7 @@ impl BaselineApplyResult {
     /// Returns the `BaselineStatus` to assign to ordinary errors, plus
     /// pruning data (0/empty when not applicable).
     /// `tolerate_read_error` should be `true` when `--update-baseline` is set.
-    pub fn resolve(
+    pub(crate) fn resolve(
         self,
         tolerate_read_error: bool,
     ) -> anyhow::Result<(BaselineStatus, usize, BaselineErrors)> {
@@ -394,7 +394,7 @@ impl BaselineApplyResult {
 }
 
 impl Errors {
-    pub fn new(mut loads: Vec<LoadErrors>) -> Self {
+    pub(crate) fn new(mut loads: Vec<LoadErrors>) -> Self {
         loads.sort_by_key(|x| x.load.module_info.path().dupe());
         Self { loads }
     }
@@ -594,7 +594,8 @@ impl Errors {
     ///
     /// Paths recorded in a baseline resolve relative to its config's source root, falling
     /// back to the baseline file's own directory.
-    pub fn collect_lsp_errors_with_baselines(&self) -> (Vec<Error>, Vec<Error>) {
+    #[cfg(test)]
+    pub(crate) fn collect_lsp_errors_with_baselines(&self) -> (Vec<Error>, Vec<Error>) {
         let mut unused = Vec::new();
         let (normal, baselined) = self.collect_lsp_error_refs_with_baselines(&mut unused);
         let owned = |errors: Vec<CollectedDiagnostic<'_>>| {
@@ -748,12 +749,13 @@ impl Errors {
             .collect()
     }
 
-    pub fn collect_display_errors(&self) -> Vec<Error> {
+    #[cfg(test)]
+    pub(crate) fn collect_display_errors(&self) -> Vec<Error> {
         let errors = self.collect_errors();
         Self::merge_display_errors(errors.ordinary, errors.directives)
     }
 
-    pub fn collect_display_errors_with_unused_ignores(&self) -> Vec<Error> {
+    pub(crate) fn collect_display_errors_with_unused_ignores(&self) -> Vec<Error> {
         let collected = self.collect_errors();
         let unused = self.collect_unused_ignore_errors_for_display(&collected);
         let mut ordinary = collected.ordinary;
@@ -761,21 +763,11 @@ impl Errors {
         Self::merge_display_errors(ordinary, collected.directives)
     }
 
-    pub fn collect_ignores(&self) -> SmallMap<&ModulePath, &Ignore> {
-        let mut ignore_collection: SmallMap<&ModulePath, &Ignore> = SmallMap::new();
-        for LoadErrors { load, .. } in &self.loads {
-            let module_path = load.module_info.path();
-            let ignores = load.module_info.ignore();
-            ignore_collection.insert(module_path, ignores);
-        }
-        ignore_collection
-    }
-
     /// Collects errors for unused ignore comments.
     /// Returns a vector of errors with ErrorKind::UnusedIgnore for each
     /// suppression comment that doesn't suppress any actual error.
     /// Accepts pre-collected errors to avoid redundant error collection.
-    pub fn collect_unused_ignore_errors(&self, collected: &CollectedErrors) -> Vec<Error> {
+    pub(crate) fn collect_unused_ignore_errors(&self, collected: &CollectedErrors) -> Vec<Error> {
         self.collect_unused_ignore_errors_from(
             collected
                 .suppressed
@@ -812,7 +804,7 @@ impl Errors {
 
     /// Collects errors for the unused ignore comments of one module, given the module's
     /// diagnostics that a suppression affects.
-    pub(crate) fn collect_unused_ignore_errors_for_module<'a>(
+    fn collect_unused_ignore_errors_for_module<'a>(
         LoadErrors {
             load,
             module_ranges,
@@ -1046,7 +1038,7 @@ impl Errors {
 
     /// Collects unused ignore errors for display, respecting severity configuration.
     /// Accepts pre-collected errors to avoid redundant error collection.
-    pub fn collect_unused_ignore_errors_for_display(
+    pub(crate) fn collect_unused_ignore_errors_for_display(
         &self,
         collected: &CollectedErrors,
     ) -> CollectedErrors {
@@ -1081,7 +1073,7 @@ impl Errors {
         result
     }
 
-    pub fn check_against_expectations(&self) -> anyhow::Result<()> {
+    pub(crate) fn check_against_expectations(&self) -> anyhow::Result<()> {
         for module in &self.loads {
             let Some(errors) = Self::collect_module_error_refs(module) else {
                 continue;
@@ -1106,8 +1098,10 @@ mod tests {
     use dupe::Dupe;
     use pyrefly_build::handle::Handle;
     use pyrefly_config::base::Preset;
+    use pyrefly_config::config::ConfigFile;
     use pyrefly_config::error_kind::ErrorKind;
     use pyrefly_config::error_kind::Severity;
+    use pyrefly_config::finder::ConfigFinder;
     use pyrefly_python::ast::Ast;
     use pyrefly_python::ignore::Ignore;
     use pyrefly_python::ignore::Tool;
@@ -1122,8 +1116,6 @@ mod tests {
     use ruff_text_size::Ranged;
     use tempfile::TempDir;
 
-    use crate::config::config::ConfigFile;
-    use crate::config::finder::ConfigFinder;
     use crate::error::error::ErrorRenderer;
     use crate::error::style::ErrorStyle;
     use crate::error::suppress::SerializedError;
@@ -1131,13 +1123,14 @@ mod tests {
     use crate::error::suppress::remove_unused_ignores_from_serialized;
     use crate::state::errors::Errors;
     use crate::state::errors::PARALLEL_COLLATION_MIN_MODULES;
+    use crate::state::errors::sorted_multi_line_string_ranges;
     use crate::state::load::FileContents;
     use crate::state::require::Require;
     use crate::state::state::State;
     use crate::test::util::TestEnv;
 
     impl Errors {
-        pub fn check_var_leak(&self) -> anyhow::Result<()> {
+        pub(crate) fn check_var_leak(&self) -> anyhow::Result<()> {
             // Match variable ids such as `@12`, but not source locations such as
             // `@128:7-21` that qualified names in messages can carry.
             let regex = Regex::new(r"@\d+(?:$|[^0-9:])").unwrap();
@@ -1216,7 +1209,7 @@ mod tests {
         );
         let ast = Ast::parse(module.contents(), module.source_type()).0;
 
-        assert!(super::sorted_multi_line_string_ranges(&ast, &module).is_empty());
+        assert!(sorted_multi_line_string_ranges(&ast, &module).is_empty());
     }
 
     #[test]
@@ -2288,7 +2281,7 @@ x: int = "oops"  # pyrefly: ignore
     fn test_backslash_continuation_ranges_ignores_comment_backslash() {
         use pyrefly_util::lined_buffer::LineNumber;
 
-        use super::sorted_backslash_continuation_ranges;
+        use crate::state::errors::sorted_backslash_continuation_ranges;
 
         let no_strings = vec![];
 
@@ -2320,7 +2313,7 @@ x: int = "oops"  # pyrefly: ignore
     fn test_backslash_continuation_ranges_ignores_multiline_strings() {
         use pyrefly_util::lined_buffer::LineNumber;
 
-        use super::sorted_backslash_continuation_ranges;
+        use crate::state::errors::sorted_backslash_continuation_ranges;
 
         // A backslash at end of line inside a triple-quoted string should
         // NOT be detected as a continuation.

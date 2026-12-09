@@ -6,6 +6,7 @@
  */
 
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::keywords::ConverterMap;
@@ -13,6 +14,7 @@ use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
+use pyrefly_types::types::Type;
 use ruff_python_ast::name::Name;
 use starlark_map::ordered_map::OrderedMap;
 
@@ -20,8 +22,6 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::types::class_metadata::DataclassKind;
 use crate::module::typeshed::typeshed;
-use crate::types::class::Class;
-use crate::types::types::Type;
 
 const LAX_PREFIX: &str = "Lax";
 
@@ -141,7 +141,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Check each union alternative with its lax conversion and refine bool's literal inputs.
-    pub fn pydantic_lax_accepts_literal(&self, expected: &Type, literal: &Type) -> bool {
+    pub(crate) fn pydantic_lax_accepts_literal(&self, expected: &Type, literal: &Type) -> bool {
         if let Type::Union(union) = expected {
             return union
                 .members
@@ -228,7 +228,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn expand_type_for_lax_mode(&self, ty: &Type) -> Type {
+    pub(crate) fn expand_type_for_lax_mode(&self, ty: &Type) -> Type {
         match ty {
             Type::None => ty.clone(),
             // Literal types have no lax coercion - they require exact values
@@ -343,7 +343,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn build_pydantic_lax_conversion_table(&self, field_types: &[Type]) -> ConverterMap {
+    pub(crate) fn build_pydantic_lax_conversion_table(&self, field_types: &[Type]) -> ConverterMap {
         let mut table = OrderedMap::new();
 
         for field_ty in field_types {

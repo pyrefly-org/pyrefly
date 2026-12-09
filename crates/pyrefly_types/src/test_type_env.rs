@@ -366,7 +366,8 @@ impl TestTypeEnv {
     }
 
     /// Declare a PEP 695 type parameter `name` of kind `kind`, with `restriction` and `default`.
-    pub fn type_param(
+    #[cfg(test)]
+    pub(crate) fn type_param(
         &self,
         name: &str,
         kind: QuantifiedKind,
@@ -393,7 +394,7 @@ impl TestTypeEnv {
     }
 
     /// Define a class `name` with type parameters `tparams` at the top level of `module`.
-    pub fn generic_class(&self, module: &str, name: &str, tparams: TParams) -> Class {
+    pub(crate) fn generic_class(&self, module: &str, name: &str, tparams: TParams) -> Class {
         self.define(
             Identifier::new(Name::new(name), TextRange::default()),
             NestingContext::toplevel(),
@@ -520,7 +521,8 @@ impl TestTypeEnv {
         &self.declarations[index]
     }
 
-    pub fn define_function(&self, qname: QName, cls: Option<Class>) -> FuncDefId {
+    #[cfg(test)]
+    pub(crate) fn define_function(&self, qname: QName, cls: Option<Class>) -> FuncDefId {
         let module = qname.module().key();
         let mut function_indices = self.function_indices.borrow_mut();
         let path_index = function_indices.len() as u32;
@@ -743,10 +745,8 @@ mod tests {
             Restriction::Bound(int.clone()),
             Some(int.clone()),
         );
-        assert_eq!(t.name_in(&env).as_str(), "T");
         assert_eq!(t.restriction(&env), &Restriction::Bound(int.clone()));
         assert_eq!(t.default(&env), Some(&int));
-        assert_eq!(t.variance_in(&env), PreInferenceVariance::Invariant);
 
         let u = env.type_param(
             "U",
@@ -827,7 +827,6 @@ mod tests {
         stdlib.dict(x(), x());
         stdlib.dict_object();
         stdlib.dict_items(x(), x());
-        stdlib.dict_keys(x(), x());
         stdlib.dict_values(x(), x());
         stdlib.mapping(x(), x());
         stdlib.mapping_object();
@@ -836,7 +835,6 @@ mod tests {
         stdlib.iterable(x());
         stdlib.iterator(x());
         stdlib.async_iterable(x());
-        stdlib.async_iterator(x());
         stdlib.mutable_sequence(x());
         stdlib.sequence(x());
         stdlib.generator(x(), x(), x());

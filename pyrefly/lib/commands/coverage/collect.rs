@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::finder::ConfigFinder;
 use pyrefly_graph::index::Idx;
@@ -24,6 +25,7 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::annotation::Annotation;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::PropertyRole;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::types::Type;
@@ -68,14 +70,12 @@ use crate::commands::coverage::types::*;
 use crate::error::error::Error;
 use crate::export::exports::ExportLocation;
 use crate::export::exports::Exports;
-use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
 use crate::module::finder::ImportLookupMode;
 use crate::module::finder::find_import_with_mode;
 use crate::state::require::Require;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
-use crate::types::env::TypeEnv;
 
 /// All parameters with merge keys: positional-only → index, keyword-capable → name,
 /// variadic → singleton, implicit receiver → `None`.
@@ -1472,7 +1472,7 @@ fn count_symbols(symbol_reports: &[SymbolReport], module_prefix: &str) -> Symbol
 }
 
 /// Calculate the aggregate summary by summing per-module symbol counts.
-pub fn calculate_summary(module_reports: &[ModuleReport]) -> ReportSummary {
+pub(crate) fn calculate_summary(module_reports: &[ModuleReport]) -> ReportSummary {
     let mut slots = SlotCounts::default();
     let mut symbols = SymbolCounts::default();
     for module in module_reports {
@@ -1968,7 +1968,7 @@ impl ModuleCollector {
     }
 }
 
-pub fn collect_module_reports(
+pub(crate) fn collect_module_reports(
     files_to_check: Box<dyn Includes>,
     config_finder: ConfigFinder,
     prefer_stubs: bool,

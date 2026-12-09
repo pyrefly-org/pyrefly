@@ -46,7 +46,7 @@ impl MessageReader {
     /// Receive the next message, blocking until one is available.
     /// Returns `None` if the connection is closed (channel disconnected or
     /// stdin EOF).
-    pub fn recv(&mut self) -> Option<Message> {
+    pub(crate) fn recv(&mut self) -> Option<Message> {
         match self {
             MessageReader::Channel(r) => r.recv().ok(),
             MessageReader::Stdio(r) => read_lsp_message(r).ok().flatten(),
@@ -55,12 +55,12 @@ impl MessageReader {
     }
 }
 
-pub struct IoThread {
+pub(crate) struct IoThread {
     writer: JoinHandle<std::io::Result<()>>,
 }
 
 impl IoThread {
-    pub fn join(self) -> std::io::Result<()> {
+    pub(crate) fn join(self) -> std::io::Result<()> {
         match self.writer.join() {
             Ok(result) => result,
             Err(e) => std::panic::panic_any(e),
@@ -128,7 +128,7 @@ impl Connection {
     /// Create a connection that reads directly from stdin and writes to stdout.
     /// Only the writer uses a background thread; reads happen inline in the
     /// calling thread, eliminating a context switch per LSP message.
-    pub fn stdio() -> (Self, MessageReader, IoThread) {
+    pub(crate) fn stdio() -> (Self, MessageReader, IoThread) {
         let (writer_sender, writer_receiver) = crossbeam_channel::unbounded();
         let writer = std::thread::spawn(move || {
             let mut stdout = std::io::stdout().lock();
@@ -150,14 +150,14 @@ impl Connection {
     /// Create a connection over a local IPC mechanism (Unix domain socket on
     /// Unix, named pipe on Windows). The `pipe_name` is a socket path on Unix
     /// or a pipe name on Windows (automatically prefixed with `\\.\pipe\`).
-    pub fn ipc(pipe_name: &str) -> std::io::Result<(Self, MessageReader, IoThread)> {
+    pub(crate) fn ipc(pipe_name: &str) -> std::io::Result<(Self, MessageReader, IoThread)> {
         let (writer_stream, reader_stream) = Self::connect_ipc(pipe_name)?;
         Ok(Self::from_ipc_streams(writer_stream, reader_stream))
     }
 
     /// Create a connection over IPC endpoints that may be provided either as
     /// one full-duplex endpoint or as separate inbound and outbound endpoints.
-    pub fn ipc_split(
+    pub(crate) fn ipc_split(
         input_pipe_name: &str,
         output_pipe_name: &str,
     ) -> std::io::Result<(Self, MessageReader, IoThread)> {
@@ -252,7 +252,9 @@ impl Connection {
     /// Create a connection from a transport specification string.
     /// Supported values: `"stdio"` for stdin/stdout, or `"ipc://<name>"` for a
     /// local socket / named pipe.
-    pub fn from_transport(transport: &str) -> std::io::Result<(Self, MessageReader, IoThread)> {
+    pub(crate) fn from_transport(
+        transport: &str,
+    ) -> std::io::Result<(Self, MessageReader, IoThread)> {
         if transport == "stdio" {
             return Ok(Self::stdio());
         }
@@ -334,10 +336,10 @@ mod tests {
         use std::io::BufReader;
         use std::thread;
 
-        use super::super::Connection;
-        use super::assert_notification_method;
-        use super::expect_io_error;
-        use super::notification_message;
+        use crate::lsp::non_wasm::connection::Connection;
+        use crate::lsp::non_wasm::connection::tests::assert_notification_method;
+        use crate::lsp::non_wasm::connection::tests::expect_io_error;
+        use crate::lsp::non_wasm::connection::tests::notification_message;
         use crate::lsp::non_wasm::protocol::Message;
         use crate::lsp::non_wasm::protocol::read_lsp_message;
         use crate::lsp::non_wasm::protocol::write_lsp_message;
@@ -357,28 +359,28 @@ mod tests {
 
             use tempfile::TempDir;
 
-            use super::SplitEndpointMode;
+            use crate::lsp::non_wasm::connection::tests::ipc_transport::SplitEndpointMode;
 
-            pub type PeerStream = UnixStream;
+            pub(crate) type PeerStream = UnixStream;
 
-            pub struct SingleEndpoint {
-                pub name: String,
+            pub(crate) struct SingleEndpoint {
+                pub(crate) name: String,
                 listener: UnixListener,
                 _tempdir: TempDir,
             }
 
-            pub struct SplitEndpoint {
-                pub input_name: String,
-                pub output_name: String,
+            pub(crate) struct SplitEndpoint {
+                pub(crate) input_name: String,
+                pub(crate) output_name: String,
                 mode: SplitEndpointMode,
                 input_listener: UnixListener,
                 output_listener: UnixListener,
                 _tempdir: TempDir,
             }
 
-            pub struct MissingSplitOutputEndpoint {
-                pub input_name: String,
-                pub output_name: String,
+            pub(crate) struct MissingSplitOutputEndpoint {
+                pub(crate) input_name: String,
+                pub(crate) output_name: String,
                 _input_listener: UnixListener,
                 _tempdir: TempDir,
             }
@@ -392,7 +394,7 @@ mod tests {
                     .to_owned()
             }
 
-            pub fn single_endpoint(_label: &str) -> io::Result<SingleEndpoint> {
+            pub(crate) fn single_endpoint(_label: &str) -> io::Result<SingleEndpoint> {
                 let tempdir = tempfile::tempdir()?;
                 let name = socket_name(&tempdir, "single.sock");
                 let listener = UnixListener::bind(&name)?;
@@ -403,12 +405,14 @@ mod tests {
                 })
             }
 
-            pub fn accept_single_endpoint(endpoint: SingleEndpoint) -> io::Result<PeerStream> {
+            pub(crate) fn accept_single_endpoint(
+                endpoint: SingleEndpoint,
+            ) -> io::Result<PeerStream> {
                 let (stream, _) = endpoint.listener.accept()?;
                 Ok(stream)
             }
 
-            pub fn split_endpoint(
+            pub(crate) fn split_endpoint(
                 label: &str,
                 mode: SplitEndpointMode,
             ) -> io::Result<SplitEndpoint> {
@@ -427,7 +431,7 @@ mod tests {
                 })
             }
 
-            pub fn accept_split_endpoint(
+            pub(crate) fn accept_split_endpoint(
                 endpoint: SplitEndpoint,
             ) -> io::Result<(PeerStream, PeerStream)> {
                 let (output_stream, _) = endpoint.output_listener.accept()?;
@@ -442,12 +446,13 @@ mod tests {
                 Ok((input_stream, output_stream))
             }
 
-            pub fn missing_endpoint_name(_label: &str) -> io::Result<String> {
+            pub(crate) fn missing_endpoint_name(_label: &str) -> io::Result<String> {
                 let tempdir = tempfile::tempdir()?;
                 Ok(socket_name(&tempdir, "missing.sock"))
             }
 
-            pub fn missing_split_output_endpoint() -> io::Result<MissingSplitOutputEndpoint> {
+            pub(crate) fn missing_split_output_endpoint() -> io::Result<MissingSplitOutputEndpoint>
+            {
                 let tempdir = tempfile::tempdir()?;
                 let input_name = socket_name(&tempdir, "input.sock");
                 let output_name = socket_name(&tempdir, "missing-output.sock");
@@ -474,25 +479,25 @@ mod tests {
 
             use uuid::Uuid;
 
-            use super::SplitEndpointMode;
+            use crate::lsp::non_wasm::connection::tests::ipc_transport::SplitEndpointMode;
 
-            pub type PeerStream = File;
+            pub(crate) type PeerStream = File;
 
-            pub struct SingleEndpoint {
-                pub name: String,
+            pub(crate) struct SingleEndpoint {
+                pub(crate) name: String,
                 pipe: File,
             }
 
-            pub struct SplitEndpoint {
-                pub input_name: String,
-                pub output_name: String,
+            pub(crate) struct SplitEndpoint {
+                pub(crate) input_name: String,
+                pub(crate) output_name: String,
                 input_pipe: File,
                 output_pipe: File,
             }
 
-            pub struct MissingSplitOutputEndpoint {
-                pub input_name: String,
-                pub output_name: String,
+            pub(crate) struct MissingSplitOutputEndpoint {
+                pub(crate) input_name: String,
+                pub(crate) output_name: String,
                 _input_pipe: File,
             }
 
@@ -566,18 +571,20 @@ mod tests {
                 }
             }
 
-            pub fn single_endpoint(label: &str) -> io::Result<SingleEndpoint> {
+            pub(crate) fn single_endpoint(label: &str) -> io::Result<SingleEndpoint> {
                 let name = pipe_name(label);
                 let pipe = create_named_pipe(&name, PIPE_ACCESS_DUPLEX)?;
                 Ok(SingleEndpoint { name, pipe })
             }
 
-            pub fn accept_single_endpoint(endpoint: SingleEndpoint) -> io::Result<PeerStream> {
+            pub(crate) fn accept_single_endpoint(
+                endpoint: SingleEndpoint,
+            ) -> io::Result<PeerStream> {
                 connect_named_pipe(&endpoint.pipe)?;
                 Ok(endpoint.pipe)
             }
 
-            pub fn split_endpoint(
+            pub(crate) fn split_endpoint(
                 label: &str,
                 mode: SplitEndpointMode,
             ) -> io::Result<SplitEndpoint> {
@@ -597,7 +604,7 @@ mod tests {
                 })
             }
 
-            pub fn accept_split_endpoint(
+            pub(crate) fn accept_split_endpoint(
                 endpoint: SplitEndpoint,
             ) -> io::Result<(PeerStream, PeerStream)> {
                 connect_named_pipe(&endpoint.output_pipe)?;
@@ -605,11 +612,12 @@ mod tests {
                 Ok((endpoint.input_pipe, endpoint.output_pipe))
             }
 
-            pub fn missing_endpoint_name(label: &str) -> io::Result<String> {
+            pub(crate) fn missing_endpoint_name(label: &str) -> io::Result<String> {
                 Ok(pipe_name(label))
             }
 
-            pub fn missing_split_output_endpoint() -> io::Result<MissingSplitOutputEndpoint> {
+            pub(crate) fn missing_split_output_endpoint() -> io::Result<MissingSplitOutputEndpoint>
+            {
                 let input_name = pipe_name("existing-input");
                 let output_name = pipe_name("missing-output");
                 let input_pipe = create_named_pipe(&input_name, PIPE_ACCESS_OUTBOUND)?;

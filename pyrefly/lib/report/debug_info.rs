@@ -11,6 +11,7 @@ use std::sync::Arc;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::visit::VisitMut;
@@ -28,12 +29,14 @@ use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
 use crate::binding::table::TableKeyed;
 use crate::error::collector::CollectedErrors;
-use crate::module::module_info::ModuleInfo;
 use crate::state::state::Transaction;
 use crate::table_for_each;
-use crate::types::env::TypeEnv;
 
-pub fn debug_info(transaction: &Transaction, handles: &[Handle], is_javascript: bool) -> String {
+pub(crate) fn debug_info(
+    transaction: &Transaction,
+    handles: &[Handle],
+    is_javascript: bool,
+) -> String {
     fn f(transaction: &Transaction, handles: &[Handle]) -> Option<Vec<Arc<Answers>>> {
         handles.iter().map(|x| transaction.get_answers(x)).collect()
     }
@@ -65,7 +68,7 @@ pub fn debug_info(transaction: &Transaction, handles: &[Handle], is_javascript: 
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DebugInfo {
+struct DebugInfo {
     modules: SmallMap<ModuleName, Module>,
 }
 
@@ -90,13 +93,13 @@ struct Error {
 }
 
 impl DebugInfo {
-    pub fn new(
-        modules: &[(&ModuleInfo, &Answers, &dyn TypeEnv)],
+    pub(crate) fn new(
+        modules: &[(&pyrefly_python::module::Module, &Answers, &dyn TypeEnv)],
         errors: &CollectedErrors,
     ) -> Self {
         fn f<K: Keyed>(
             _t: &AnswerEntry<K>,
-            module_info: &ModuleInfo,
+            module_info: &pyrefly_python::module::Module,
             answers: &Answers,
             env: &dyn TypeEnv,
             res: &mut Vec<Binding>,

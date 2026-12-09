@@ -5,7 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use crate::config::base::UntypedDefBehavior;
+use pyrefly_config::base::UntypedDefBehavior;
+
 use crate::state::require::Require;
 use crate::test::util::TestEnv;
 use crate::testcase;
@@ -528,6 +529,53 @@ class C:
 assert_type(f(0), Any)
 assert_type(C(42).x, Any)
 "#,
+);
+
+testcase!(
+    test_no_type_check_signature_annotations,
+    r#"
+from __future__ import annotations
+from typing import no_type_check, Any, assert_type
+from typing_extensions import no_type_check as no_check
+
+@no_type_check
+def ignored(value: Missing) -> Missing:
+    return body_missing
+
+@no_check
+def quoted(value: "Missing") -> "Missing":
+    return body_missing
+
+@no_type_check
+def invalid(value: 123) -> list[123]:
+    return body_missing
+
+assert_type(ignored(1), Any)
+assert_type(quoted(1), Any)
+assert_type(invalid(1), Any)
+
+def checked(value: Missing) -> Missing:  # E: Could not find name `Missing`  # E: Could not find name `Missing`
+    return body_missing  # E: Could not find name `body_missing`
+    "#,
+);
+
+testcase!(
+    test_no_type_check_generic_annotations,
+    r#"
+from __future__ import annotations
+from typing import no_type_check, assert_type, Any
+
+@no_type_check
+def generic[T: Missing](value: T) -> T:
+    return body_missing
+
+@no_type_check
+def defaults[T = Missing](value: T) -> T:
+    return body_missing
+
+assert_type(generic(1), Any)
+assert_type(defaults(1), Any)
+    "#,
 );
 
 // @no_type_check must return Any even when infer-return-types=never.

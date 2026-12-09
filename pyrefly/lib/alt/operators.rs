@@ -5,21 +5,27 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
+use pyrefly_types::class::Class;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::canonicalize;
 use pyrefly_types::dimension::int_type_is_provably_nonnegative;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::lit_int::LitInt;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::simplify::intersect;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::BoundMethodType;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::VecExt;
 use ruff_python_ast::CmpOp;
@@ -43,17 +49,11 @@ use crate::alt::narrow::IntersectFallback;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::unwrap::HintRef;
 use crate::binding::binding::KeyAnnotation;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::module::typeshed::typeshed;
-use crate::types::class::Class;
-use crate::types::literal::Lit;
-use crate::types::tuple::Tuple;
-use crate::types::types::BoundMethodType;
-use crate::types::types::Type;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EqualityCompatibilityGroup {
@@ -85,6 +85,42 @@ enum OperatorCallOutcome {
         ret: Type,
     },
     Returned(OperatorReturn),
+}
+
+// A successful result records whether the two tuples are equal, which is needed
+// to know whether a containing tuple continues to the next position.
+fn known_tuple_ordering(left: &[Type], right: &[Type], budget: &mut usize) -> Option<bool> {
+    for (left, right) in left.iter().zip(right) {
+        *budget = budget.checked_sub(1)?;
+        match (left, right) {
+            (Type::None, Type::None) => {}
+            (Type::Tuple(Tuple::Concrete(left)), Type::Tuple(Tuple::Concrete(right))) => {
+                if !known_tuple_ordering(left, right, budget)? {
+                    return Some(false);
+                }
+            }
+            (Type::Literal(left), Type::Literal(right)) => {
+                match (&left.value, &right.value) {
+                    // A tuple treats identical objects as equal before calling __eq__.
+                    (Lit::Enum(a), Lit::Enum(b))
+                        if a.member == b.member
+                            && a.class.class_object() == b.class.class_object() => {}
+                    (Lit::Int(a), Lit::Int(b)) if a == b => {}
+                    (Lit::Bool(a), Lit::Bool(b)) if a == b => {}
+                    (Lit::Int(a), Lit::Bool(b)) | (Lit::Bool(b), Lit::Int(a))
+                        if a.as_i64() == Some(i64::from(*b)) => {}
+                    (Lit::Str(a), Lit::Str(b)) if a == b => {}
+                    (Lit::Bytes(a), Lit::Bytes(b)) if a == b => {}
+                    (Lit::Int(_) | Lit::Bool(_), Lit::Int(_) | Lit::Bool(_))
+                    | (Lit::Str(_), Lit::Str(_))
+                    | (Lit::Bytes(_), Lit::Bytes(_)) => return Some(false),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(left.len() == right.len())
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
@@ -539,7 +575,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || HintRef::soft(lhs))
     }
 
-    pub fn binop_infer(
+    pub(crate) fn binop_infer(
         &self,
         x: &ExprBinOp,
         hint: Option<HintRef>,
@@ -912,7 +948,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub fn augassign_infer(
+    pub(crate) fn augassign_infer(
         &self,
         ann: Option<Idx<KeyAnnotation>>,
         x: &StmtAugAssign,
@@ -1006,7 +1042,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         result
     }
 
-    pub fn compare_infer(&self, x: &ExprCompare, errors: &ErrorCollector) -> Type {
+    pub(crate) fn compare_infer(&self, x: &ExprCompare, errors: &ErrorCollector) -> Type {
         // For chained comparisons like `a < b < c`, Python evaluates as `(a < b) and (b < c)`.
         // We need to track the current left operand as we iterate through the chain.
         let mut current_left = self.expr_infer(x.first_operand(), errors);
@@ -1200,13 +1236,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 ];
                                 let identity_fallback = matches!(op, CmpOp::Eq | CmpOp::NotEq)
                                     .then(|| self.heap.mk_class_type(self.stdlib.bool().clone()));
+                                // The tuple stub's homogeneous element bound cannot express
+                                // lexicographic ordering. Suppress only its unsupported-operation
+                                // diagnostic when concrete singleton values prove it safe.
+                                let literal_tuple_errors = (matches!(
+                                    op,
+                                    CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE,
+                                ) && matches!(
+                                    (left, right),
+                                    (Type::Tuple(Tuple::Concrete(left)), Type::Tuple(Tuple::Concrete(right)))
+                                        if known_tuple_ordering(left, right, &mut 256).is_some()
+                                )).then(|| self.error_collector());
                                 let ret = self.try_binop_calls(
                                     &calls_to_try,
                                     x.range,
-                                    errors,
+                                    literal_tuple_errors.as_ref().unwrap_or(errors),
                                     &context,
                                     identity_fallback,
                                 );
+                                if let Some(literal_errors) = literal_tuple_errors {
+                                    errors.extend_filtered(literal_errors, |error| {
+                                        error.error_kind() != ErrorKind::UnsupportedOperation
+                                    });
+                                }
                                 if ret.is_error() {
                                     self.heap.mk_class_type(self.stdlib.bool().clone())
                                 } else {
@@ -1307,7 +1359,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub fn unop_infer(&self, x: &ExprUnaryOp, errors: &ErrorCollector) -> Type {
+    pub(crate) fn unop_infer(&self, x: &ExprUnaryOp, errors: &ErrorCollector) -> Type {
         let t = self.expr_infer(&x.operand, errors);
         if x.op == UnaryOp::Not {
             self.check_implicit_bool(&t, x.operand.range(), errors);
@@ -1599,5 +1651,34 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         left_class != right_class
             && left_group.is_some()
             && left_group == compatibility_group(right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_literal_tuple_ordering_proof() {
+        let one = || LitInt::new(1).to_implicit_type();
+        let two = || LitInt::new(2).to_implicit_type();
+        let text = || Lit::Str("value".into()).to_implicit_type();
+
+        assert_eq!(known_tuple_ordering(&[one()], &[one()], &mut 1), Some(true));
+        assert_eq!(
+            known_tuple_ordering(&[one()], &[one(), Type::None], &mut 1),
+            Some(false)
+        );
+        assert_eq!(known_tuple_ordering(&[one()], &[text()], &mut 1), None);
+        assert_eq!(known_tuple_ordering(&[Type::None], &[one()], &mut 1), None);
+        assert_eq!(
+            known_tuple_ordering(&[one(), Type::None], &[two(), text()], &mut 1),
+            Some(false)
+        );
+
+        let left = [Type::Tuple(Tuple::Concrete(vec![one()])), Type::None];
+        let right = [Type::Tuple(Tuple::Concrete(vec![two()])), text()];
+        assert_eq!(known_tuple_ordering(&left, &right, &mut 1), None);
+        assert_eq!(known_tuple_ordering(&left, &right, &mut 2), Some(false));
     }
 }

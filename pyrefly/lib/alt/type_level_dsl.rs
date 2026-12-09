@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::slice;
 use std::sync::Arc;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::callable::Param;
 use pyrefly_types::dimension::is_gradual_size_bound_type_var;
 use pyrefly_types::dimension::is_optional_int;
 use pyrefly_types::dimension::is_optional_int_bound_type_var;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
@@ -57,9 +59,7 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::expr::DimensionExprError;
 use crate::alt::solve::TypeFormContext;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::env::TypeEnv;
 
 impl TypeFormContext<'_> {
     pub(crate) fn allows_type_level_dsl_call(self) -> bool {
@@ -280,7 +280,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Validates resolved DSL annotations, emitting diagnostics and metadata only on success.
-    pub(super) fn validate_type_shape_dsl_declaration(
+    pub(crate) fn validate_type_shape_dsl_declaration(
         &self,
         dsl: &Arc<ParsedTypeShapeDslFunction>,
         params: &[Param],

@@ -10,7 +10,11 @@ use std::mem;
 
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
+use pyrefly_python::module::Module;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::facet::UnresolvedFacetChain;
+use pyrefly_types::facet::UnresolvedFacetKind;
+use pyrefly_types::types::Type;
 use pyrefly_util::assert_words;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
@@ -47,10 +51,6 @@ use crate::binding::bindings::BindingsBuilder;
 use crate::binding::polars::PolarsMutationKind;
 use crate::binding::scope::FlowIdx;
 use crate::export::special::SpecialExport;
-use crate::module::module_info::ModuleInfo;
-use crate::types::facet::UnresolvedFacetChain;
-use crate::types::facet::UnresolvedFacetKind;
-use crate::types::types::Type;
 
 assert_words!(AtomicNarrowOp, 9);
 assert_words!(NarrowOp, 11);
@@ -58,7 +58,7 @@ assert_words!(NarrowOp, 11);
 /// Indicates where an isinstance-style narrow operation originated from.
 /// This determines whether validation needs to happen during narrowing.
 #[derive(Clone, Copy, Debug)]
-pub enum NarrowSource {
+pub(crate) enum NarrowSource {
     /// From an isinstance() call - validation already happened in special_calls.rs.
     Call,
     /// From a match pattern - needs validation during narrowing.
@@ -66,7 +66,7 @@ pub enum NarrowSource {
 }
 
 #[derive(Clone, Debug)]
-pub enum AtomicNarrowOp {
+pub(crate) enum AtomicNarrowOp {
     Is(Expr),
     IsNot(Expr),
     Eq(Expr),
@@ -160,7 +160,7 @@ pub enum AtomicNarrowOp {
 }
 
 #[derive(Clone, Debug)]
-pub enum NarrowOp {
+pub(crate) enum NarrowOp {
     Atomic(Option<FacetSubject>, AtomicNarrowOp),
     And(Vec<NarrowOp>),
     Or(Vec<NarrowOp>),
@@ -168,7 +168,7 @@ pub enum NarrowOp {
 
 impl NarrowOp {
     /// Narrows of the name itself, without facet subjects or mutation operations.
-    pub(super) fn is_plain_root(&self) -> bool {
+    pub(crate) fn is_plain_root(&self) -> bool {
         match self {
             Self::Atomic(None, op) => matches!(
                 op,
@@ -204,8 +204,8 @@ impl NarrowOp {
     }
 }
 
-impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for AtomicNarrowOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
             AtomicNarrowOp::Is(expr) => write!(f, "Is({})", expr.display_with(ctx)),
             AtomicNarrowOp::IsNot(expr) => write!(f, "IsNot({})", expr.display_with(ctx)),
@@ -318,8 +318,8 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
     }
 }
 
-impl DisplayWith<ModuleInfo> for NarrowOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &ModuleInfo) -> fmt::Result {
+impl DisplayWith<Module> for NarrowOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
             Self::Atomic(prop, op) => match prop {
                 None => write!(f, "{}", op.display_with(ctx)),
@@ -350,7 +350,7 @@ impl AtomicNarrowOp {
     /// `snippet` converts a `TextRange` to a cleaned-up source string; it returns
     /// `None` for empty or unresolvable ranges, which propagates to the output.
     /// Returns `None` for `Placeholder` since it carries no useful information.
-    pub fn as_python_snippet(
+    pub(crate) fn as_python_snippet(
         &self,
         subject: &str,
         snippet: &impl Fn(TextRange) -> Option<String>,
@@ -452,7 +452,7 @@ impl AtomicNarrowOp {
         }
     }
 
-    pub fn negate(&self) -> Self {
+    pub(crate) fn negate(&self) -> Self {
         match self {
             Self::Is(v) => Self::IsNot(v.clone()),
             Self::IsNot(v) => Self::Is(v.clone()),
@@ -513,7 +513,7 @@ impl AtomicNarrowOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FacetOrigin {
+pub(crate) enum FacetOrigin {
     // This facet is a direct access, like `x.y`, `x[0]`, `x["key"]`
     Direct,
     // This facet came from a call to a `get` method, like `x.get("key")`
@@ -523,29 +523,29 @@ pub enum FacetOrigin {
 }
 
 #[derive(Clone, Debug)]
-pub struct FacetSubject {
-    pub chain: UnresolvedFacetChain,
-    pub origin: FacetOrigin,
+pub(crate) struct FacetSubject {
+    pub(crate) chain: UnresolvedFacetChain,
+    pub(crate) origin: FacetOrigin,
     /// When true, narrowing this facet may collapse a non-union base to `Never`.
     /// Set only for match-pattern subtraction (the negation of a fully-characterized
     /// arm), where subtracting a fully-matched member is sound.
-    pub allow_never_collapse: bool,
+    pub(crate) allow_never_collapse: bool,
 }
 
 #[derive(Clone, Debug)]
-pub enum NarrowingSubject {
+pub(crate) enum NarrowingSubject {
     Name(Name),
     Facets(Name, FacetSubject),
 }
 
 impl NarrowingSubject {
-    pub fn name(&self) -> &Name {
+    pub(crate) fn name(&self) -> &Name {
         match self {
             Self::Name(name) | Self::Facets(name, _) => name,
         }
     }
 
-    pub fn with_facet(&self, prop: UnresolvedFacetKind) -> Self {
+    pub(crate) fn with_facet(&self, prop: UnresolvedFacetKind) -> Self {
         match self {
             Self::Name(name) => Self::Facets(
                 name.clone(),
@@ -588,7 +588,7 @@ impl NarrowOp {
     ///
     /// `base_name` is the variable being narrowed. `snippet` converts a
     /// `TextRange` to a cleaned-up source string.
-    pub fn as_python_snippet(
+    pub(crate) fn as_python_snippet(
         &self,
         base_name: &Name,
         snippet: &impl Fn(TextRange) -> Option<String>,
@@ -626,7 +626,7 @@ impl NarrowOp {
         }
     }
 
-    pub fn negate(&self) -> Self {
+    pub(crate) fn negate(&self) -> Self {
         match self {
             Self::Atomic(attr, op) => Self::Atomic(attr.clone(), op.negate()),
             // A walrus assigns its value whether or not the test passes, so that fact stays
@@ -647,7 +647,7 @@ impl NarrowOp {
     /// Mark every facet subject in this op tree as allowed to collapse a non-union
     /// base to `Never`. Used on the negation of a match arm so that subtracting a
     /// fully-matched member soundly reduces the subject (see `FacetSubject`).
-    pub fn set_allow_never_collapse(&mut self) {
+    pub(crate) fn set_allow_never_collapse(&mut self) {
         match self {
             Self::Atomic(Some(facet_subject), _) => facet_subject.allow_never_collapse = true,
             Self::Atomic(None, _) => {}
@@ -661,7 +661,7 @@ impl NarrowOp {
 
     /// Whether this operation imposes no narrowing constraint (for example, an `Or`
     /// where at least one branch is an unconstrained `Placeholder`).
-    pub fn is_placeholder(&self) -> bool {
+    pub(crate) fn is_placeholder(&self) -> bool {
         match self {
             Self::Atomic(_, AtomicNarrowOp::Placeholder) => true,
             Self::Atomic(..) => false,
@@ -681,7 +681,7 @@ impl NarrowOp {
     /// Used when all sub-patterns of a class pattern are irrefutable, meaning the
     /// Placeholders (added by `and_all` for unmerged names) are spurious and would
     /// incorrectly block negative narrowing.
-    pub fn strip_placeholders(&mut self) {
+    pub(crate) fn strip_placeholders(&mut self) {
         match self {
             Self::Atomic(_, AtomicNarrowOp::Placeholder) => {
                 // Replace standalone Placeholder with nothing — caller handles this case
@@ -718,7 +718,7 @@ impl NarrowOp {
     /// to mirror the narrowing from the alias back to the original match subject. The
     /// transformation merges facet chains: if the new subject has facets (e.g., `obj.attr`)
     /// and this operation has facets, they are concatenated.
-    pub fn for_subject(&self, subject: &NarrowingSubject) -> Self {
+    pub(crate) fn for_subject(&self, subject: &NarrowingSubject) -> Self {
         fn merge_facet_subjects(base: &FacetSubject, extra: &FacetSubject) -> FacetSubject {
             let mut chain = base.chain.facets().clone();
             chain.extend(extra.chain.facets().clone());
@@ -786,7 +786,7 @@ impl NarrowOp {
     /// - We produce no answer from an `Or` unless *all* of the components can be
     ///   rebased (because if any part of an `Or` is not about a subject, then this
     ///   means that at negation time we don't know anything about that subject).
-    pub fn rebase_onto_subject(&self, subject: &NarrowingSubject) -> Option<Self> {
+    pub(crate) fn rebase_onto_subject(&self, subject: &NarrowingSubject) -> Option<Self> {
         fn rebase_facet_subject(
             base: &FacetSubject,
             extra: &FacetSubject,
@@ -859,12 +859,12 @@ impl NarrowOp {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct NarrowOps(pub SmallMap<Name, (NarrowOp, TextRange)>);
+pub(crate) struct NarrowOps(pub(crate) SmallMap<Name, (NarrowOp, TextRange)>);
 
 impl AtomicNarrowOp {
     /// Whether both ops are the same truthiness test or the same comparison against a
     /// literal, so that they agree while the tested name is not reassigned.
-    pub fn is_same_value_test(&self, other: &Self) -> bool {
+    pub(crate) fn is_same_value_test(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::IsTruthy, Self::IsTruthy) | (Self::IsFalsy, Self::IsFalsy) => true,
             (Self::Is(x), Self::Is(y))
@@ -895,7 +895,7 @@ impl AtomicNarrowOp {
 
 impl NarrowOp {
     /// Whether this op guarantees the value test `test`.
-    pub fn implies(&self, test: &AtomicNarrowOp) -> bool {
+    pub(crate) fn implies(&self, test: &AtomicNarrowOp) -> bool {
         match self {
             Self::Atomic(None, op) => op.is_same_value_test(test),
             Self::Atomic(Some(_), _) => false,
@@ -907,7 +907,7 @@ impl NarrowOp {
 
 impl NarrowOps {
     /// The name and value test that these ops consist of, if they are a single value test.
-    pub fn as_value_test(&self) -> Option<(&Name, &AtomicNarrowOp)> {
+    pub(crate) fn as_value_test(&self) -> Option<(&Name, &AtomicNarrowOp)> {
         if self.0.len() != 1 {
             return None;
         }
@@ -921,11 +921,11 @@ impl NarrowOps {
 
 /// A canonical pair of distinct names that cannot both be `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExcludedNonePair([Name; 2]);
+pub(crate) struct ExcludedNonePair([Name; 2]);
 
 impl ExcludedNonePair {
     /// Extract the relationship implied when exactly `x is None and y is None` is false.
-    pub fn from_test(test: &Expr) -> Option<Self> {
+    pub(crate) fn from_test(test: &Expr) -> Option<Self> {
         let Expr::BoolOp(ExprBoolOp {
             op: BoolOp::And,
             values,
@@ -958,23 +958,23 @@ impl ExcludedNonePair {
 /// enclosing finally suites and eager class scopes have completed, and discards pairs at
 /// loop and exception boundaries. Materialized narrows share ordinary exception-flow limits.
 #[derive(Clone, Debug, Default)]
-pub struct ExcludedNonePairs(Vec<ExcludedNonePair>);
+pub(crate) struct ExcludedNonePairs(Vec<ExcludedNonePair>);
 
 impl ExcludedNonePairs {
     /// Record a pair without duplicating an existing relationship.
-    pub fn insert(&mut self, pair: ExcludedNonePair) {
+    pub(crate) fn insert(&mut self, pair: ExcludedNonePair) {
         if !self.0.contains(&pair) {
             self.0.push(pair);
         }
     }
 
     /// Remove relationships that depend on the previous value of `name`.
-    pub fn invalidate(&mut self, name: &Name) {
+    pub(crate) fn invalidate(&mut self, name: &Name) {
         self.0.retain(|pair| !pair.0.contains(name));
     }
 
     /// Retain only the relationships that hold on every incoming path.
-    pub fn intersection<'a>(mut paths: impl Iterator<Item = &'a Self>) -> Self {
+    pub(crate) fn intersection<'a>(mut paths: impl Iterator<Item = &'a Self>) -> Self {
         let Some(first) = paths.next() else {
             return Self::default();
         };
@@ -986,7 +986,7 @@ impl ExcludedNonePairs {
     }
 
     /// Build only additional operations implied by existing pairs and `None` narrows.
-    pub fn implied_narrows(&self, narrow_ops: &NarrowOps) -> NarrowOps {
+    pub(crate) fn implied_narrows(&self, narrow_ops: &NarrowOps) -> NarrowOps {
         let mut implied = NarrowOps::new();
         if self.0.is_empty() {
             return implied;
@@ -1018,7 +1018,7 @@ impl ExcludedNonePairs {
 }
 
 impl NarrowOps {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(SmallMap::new())
     }
 
@@ -1027,7 +1027,12 @@ impl NarrowOps {
     /// If the subject's name already has a narrowing operation, combines them with AND.
     /// Otherwise, inserts a new entry. Used when rebasing alias narrowing operations
     /// back onto the original match subject.
-    pub fn and_for_subject(&mut self, subject: &NarrowingSubject, op: NarrowOp, range: TextRange) {
+    pub(crate) fn and_for_subject(
+        &mut self,
+        subject: &NarrowingSubject,
+        op: NarrowOp,
+        range: TextRange,
+    ) {
         let name = subject.name().clone();
         match self.0.entry(name) {
             Entry::Occupied(mut entry) => {
@@ -1040,7 +1045,7 @@ impl NarrowOps {
         }
     }
 
-    pub fn negate(&self) -> Self {
+    pub(crate) fn negate(&self) -> Self {
         Self(
             self.0
                 .iter()
@@ -1049,7 +1054,7 @@ impl NarrowOps {
         )
     }
 
-    pub fn set_allow_never_collapse(&mut self) {
+    pub(crate) fn set_allow_never_collapse(&mut self) {
         for (op, _) in self.0.values_mut() {
             op.set_allow_never_collapse();
         }
@@ -1068,7 +1073,7 @@ impl NarrowOps {
         existing_op.and(op)
     }
 
-    pub fn and_all(&mut self, other: Self) {
+    pub(crate) fn and_all(&mut self, other: Self) {
         let mut seen = SmallSet::new();
         for (name, (op, range)) in other.0 {
             seen.insert(name.clone());
@@ -1102,7 +1107,7 @@ impl NarrowOps {
         existing_op.or(op)
     }
 
-    pub fn or_all(&mut self, other: Self) {
+    pub(crate) fn or_all(&mut self, other: Self) {
         let mut seen = SmallSet::new();
         for (name, (op, range)) in other.0 {
             seen.insert(name.clone());
@@ -1130,45 +1135,34 @@ impl NarrowOps {
         }
     }
 
-    pub fn from_single_narrow_op(left: &Expr, op: AtomicNarrowOp, range: TextRange) -> Self {
-        let mut narrow_ops = Self::new();
-        for subject in expr_to_subjects(left) {
-            let (name, prop) = match subject {
-                NarrowingSubject::Name(name) => (name, None),
-                NarrowingSubject::Facets(name, facets) => (name, Some(facets)),
-            };
-            if let Some((existing, _)) = narrow_ops.0.get_mut(&name) {
-                existing.and(NarrowOp::Atomic(prop, op.clone()));
-            } else {
-                narrow_ops
-                    .0
-                    .insert(name, (NarrowOp::Atomic(prop, op.clone()), range));
-            }
-        }
-        narrow_ops
-    }
-
-    pub fn from_single_narrow_op_for_subject(
+    /// Adds the atomic `op` on `subject`, which narrows the facets of the subject if it has any,
+    /// combined with `and` with any operation already on the name of the subject.
+    fn and_atomic_for_subject(
+        &mut self,
         subject: NarrowingSubject,
         op: AtomicNarrowOp,
         range: TextRange,
-    ) -> Self {
-        let mut narrow_ops = Self::new();
+    ) {
         let (name, prop) = match subject {
             NarrowingSubject::Name(name) => (name, None),
             NarrowingSubject::Facets(name, facets) => (name, Some(facets)),
         };
-        if let Some((existing, _)) = narrow_ops.0.get_mut(&name) {
-            existing.and(NarrowOp::Atomic(prop, op.clone()));
+        if let Some((existing, _)) = self.0.get_mut(&name) {
+            existing.and(NarrowOp::Atomic(prop, op));
         } else {
-            narrow_ops
-                .0
-                .insert(name, (NarrowOp::Atomic(prop, op.clone()), range));
+            self.0.insert(name, (NarrowOp::Atomic(prop, op), range));
+        }
+    }
+
+    pub(crate) fn from_single_narrow_op(left: &Expr, op: AtomicNarrowOp, range: TextRange) -> Self {
+        let mut narrow_ops = Self::new();
+        for subject in expr_to_subjects(left) {
+            narrow_ops.and_atomic_for_subject(subject, op.clone(), range);
         }
         narrow_ops
     }
 
-    pub fn from_expr(builder: &BindingsBuilder, test: Option<&Expr>) -> Self {
+    pub(crate) fn from_expr(builder: &BindingsBuilder, test: Option<&Expr>) -> Self {
         Self::from_expr_helper(builder, test, SmallSet::new())
     }
 
@@ -1579,7 +1573,7 @@ impl NarrowOps {
         name: &ExprName,
     ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
         let name = ShortIdentifier::expr_name(name);
-        builder.get_original_binding(builder.value_idx_at_name_read(&name)?)
+        builder.get_original_binding(builder.value_idx_at_name_read(name)?)
     }
 
     fn op_is_still_valid(
@@ -1733,7 +1727,9 @@ fn parse_identifier_chain_inner(
 /// Given an expression, determine whether it is a chain of properties (attribute/concrete index) rooted at a name,
 /// and if so, return the name and the chain of properties.
 /// For example: x.y.[0].z
-pub fn identifier_and_chain_for_expr(expr: &Expr) -> Option<(Identifier, UnresolvedFacetChain)> {
+pub(crate) fn identifier_and_chain_for_expr(
+    expr: &Expr,
+) -> Option<(Identifier, UnresolvedFacetChain)> {
     let mut rev_chain = Vec::new();
     let id = parse_identifier_chain_inner(expr, &mut rev_chain, false)?;
     let mut chain = Vec1::try_from_vec(rev_chain).ok()?;
@@ -1744,7 +1740,7 @@ pub fn identifier_and_chain_for_expr(expr: &Expr) -> Option<(Identifier, Unresol
 /// Similar to identifier_and_chain_for_expr, except if we encounter a non-concrete subscript in the chain
 /// we only return the prefix before that location.
 /// For example: w.x[y].z -> w.x
-pub fn identifier_and_chain_prefix_for_expr(
+pub(crate) fn identifier_and_chain_prefix_for_expr(
     expr: &Expr,
 ) -> Option<(Identifier, Vec<UnresolvedFacetKind>)> {
     if matches!(expr, Expr::Name(_)) {
@@ -1798,7 +1794,7 @@ fn dict_get_subject_for_call_expr(call_expr: &ExprCall) -> Option<NarrowingSubje
     None
 }
 
-pub fn expr_to_subjects(expr: &Expr) -> Vec<NarrowingSubject> {
+pub(crate) fn expr_to_subjects(expr: &Expr) -> Vec<NarrowingSubject> {
     fn f(expr: &Expr, res: &mut Vec<NarrowingSubject>) {
         match expr {
             Expr::Name(name) => res.push(NarrowingSubject::Name(name.id.clone())),

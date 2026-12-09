@@ -22,10 +22,10 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use starlark_map::Hashed;
 
-use super::association_summary::Declaration;
-use super::provenance;
 use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
+use crate::state::lsp::fastapi_endpoint_support::association_summary::Declaration;
+use crate::state::lsp::fastapi_endpoint_support::provenance;
 use crate::state::state::Transaction;
 
 struct Definition {
@@ -159,7 +159,7 @@ fn direct_constructor(transaction: &Transaction<'_>, handle: &Handle, callee: &E
 
 /// Only a direct constructor exposes the meaning of its `app` argument; factories and
 /// custom subclass constructors can give those arguments a different meaning.
-pub(super) fn application_for_client(
+pub(crate) fn application_for_client(
     transaction: &Transaction<'_>,
     handle: &Handle,
     receiver: &Expr,

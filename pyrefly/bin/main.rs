@@ -18,10 +18,10 @@ use clap::Subcommand;
 use clap_complete::Shell;
 use clap_complete::generate;
 use library::Command as StandardCommand;
+use library::filter_unrecognized_lsp_args;
 use library::util::CommandExitStatus;
 use library::util::CommonGlobalArgs;
 use library::util::VersionMismatch;
-use pyrefly::commands::lsp::filter_unrecognized_lsp_args;
 use pyrefly::library::library::library::library;
 use pyrefly_util::args::get_args_expanded;
 use pyrefly_util::panic::exit_on_panic;
@@ -34,7 +34,7 @@ use pyrefly_util::version::VERSION;
 #[global_allocator]
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
-    not(target_arch = "arm"),
+    not(any(target_arch = "arm", target_arch = "powerpc64")),
     not(fbcode_build)
 ))]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

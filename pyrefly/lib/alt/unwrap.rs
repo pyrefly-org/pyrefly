@@ -8,44 +8,45 @@
 use std::slice;
 
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_types::callable::Param;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::stdlib::Stdlib;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::types::TArgs;
 use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
+use pyrefly_types::types::Var;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::error::collector::ErrorCollector;
-use crate::types::callable::Param;
-use crate::types::class::ClassType;
-use crate::types::literal::Lit;
-use crate::types::tuple::Tuple;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
 /// Maximum size for a union hint. Hints wider than this are not tried
 /// individually, as doing so would be prohibitively expensive.
-pub const MAX_HINT_WIDTH: usize = 32;
+pub(crate) const MAX_HINT_WIDTH: usize = 32;
 
 // The error collector is None for a "soft" type hint, where we try to
 // match an expression against a hint, but fall back to the inferred type
 // without any errors if the hint is incompatible.
 // Soft type hints are used for `e1 or e1` expressions.
 #[derive(Clone, Copy, Debug)]
-pub struct HintRef<'a, 'b>(&'b [Type], Option<&'a ErrorCollector>);
+pub(crate) struct HintRef<'a, 'b>(&'b [Type], Option<&'a ErrorCollector>);
 
 impl<'a, 'b> HintRef<'a, 'b> {
-    pub fn new(hint: &'b Type, errors: Option<&'a ErrorCollector>) -> Self {
+    pub(crate) fn new(hint: &'b Type, errors: Option<&'a ErrorCollector>) -> Self {
         Self(Self::split(hint), errors)
     }
 
     /// Construct a "soft" type hint that doesn't report an error when the hint is incompatible.
-    pub fn soft(hint: &'b Type) -> Self {
+    pub(crate) fn soft(hint: &'b Type) -> Self {
         Self::new(hint, None)
     }
 
-    pub fn with_ty_opt(hint: Option<Self>, ty: Option<&'b Type>) -> Option<Self> {
+    pub(crate) fn with_ty_opt(hint: Option<Self>, ty: Option<&'b Type>) -> Option<Self> {
         let hint = hint?;
         let ty = ty?;
         Some(Self::new(ty, hint.1))
@@ -58,27 +59,27 @@ impl<'a, 'b> HintRef<'a, 'b> {
         }
     }
 
-    pub fn types(&self) -> &'b [Type] {
+    pub(crate) fn types(&self) -> &'b [Type] {
         self.0
     }
 
-    pub fn errors(&self) -> Option<&ErrorCollector> {
+    pub(crate) fn errors(&self) -> Option<&ErrorCollector> {
         self.1
     }
 
     /// Retains the hint members while directing diagnostics to another attempt.
-    pub fn with_errors<'c>(self, errors: Option<&'c ErrorCollector>) -> HintRef<'c, 'b> {
+    pub(crate) fn with_errors<'c>(self, errors: Option<&'c ErrorCollector>) -> HintRef<'c, 'b> {
         HintRef(self.0, errors)
     }
 
-    pub fn filter_for_call(hint: Option<Self>, tparams: Option<&TParams>) -> Option<Self> {
+    pub(crate) fn filter_for_call(hint: Option<Self>, tparams: Option<&TParams>) -> Option<Self> {
         // Function return hints only affect calls whose type parameters can be contextually instantiated.
         // Note that by invariant, constructor calls get hint=None, so we only have to care about the
         // function's own type parameters and not type parameters from any enclosing class.
         hint.filter(|_| tparams.is_some())
     }
 
-    pub fn filter_for_constructor(hint: Option<Self>, targs: &TArgs) -> Option<Self> {
+    pub(crate) fn filter_for_constructor(hint: Option<Self>, targs: &TArgs) -> Option<Self> {
         // A constructor hint is useful only when matching it can constrain the constructor or its caller.
         hint.filter(|hint| {
             targs
@@ -140,12 +141,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn behaves_like_any(&self, ty: &Type) -> bool {
+    pub(crate) fn behaves_like_any(&self, ty: &Type) -> bool {
         ty.is_any() || (!ty.is_never() && self.is_subset_eq(ty, &self.heap.mk_never()))
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_mapping(&self, ty: &Type) -> Option<(Type, Type)> {
+    pub(crate) fn unwrap_mapping(&self, ty: &Type) -> Option<(Type, Type)> {
         let key = self.fresh_var();
         let value = self.fresh_var();
         let dict_type = self.heap.mk_class_type(
@@ -160,7 +161,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Extract key and value types for dictionary unpacking, including structural mappings.
-    pub fn unwrap_mapping_for_unpacking(&self, ty: &Type) -> Option<(Type, Type)> {
+    pub(crate) fn unwrap_mapping_for_unpacking(&self, ty: &Type) -> Option<(Type, Type)> {
         let ordinary = self.unwrap_mapping(ty).or_else(|| {
             let key = self.fresh_var();
             let value = self.fresh_var();
@@ -202,7 +203,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_awaitable(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn unwrap_awaitable(&self, ty: &Type) -> Option<Type> {
         let var = self.fresh_var();
         let awaitable_ty = self
             .heap
@@ -220,7 +221,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Warning: this returns `true` if the type is `Any` or a class that extends `Any`
-    pub fn is_coroutine(&self, ty: &Type) -> bool {
+    pub(crate) fn is_coroutine(&self, ty: &Type) -> bool {
         let var1 = self.fresh_var();
         let var2 = self.fresh_var();
         let var3 = self.fresh_var();
@@ -244,7 +245,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// - str, bytes, bytearray
     ///
     /// Warning: this returns `true` if the type is `Any` or a class that extends `Any`
-    pub fn is_sequence_for_pattern(&self, ty: &Type) -> bool {
+    pub(crate) fn is_sequence_for_pattern(&self, ty: &Type) -> bool {
         // Handle special exclusions first - str, bytes, bytearray are NOT sequences
         // for pattern matching per PEP 634
         match ty {
@@ -270,47 +271,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_coroutine(&self, ty: &Type) -> Option<(Type, Type, Type)> {
+    pub(crate) fn unwrap_coroutine(&self, ty: &Type) -> Option<(Type, Type, Type)> {
+        self.unwrap_yield_send_return(ty, Stdlib::coroutine)
+    }
+
+    /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
+    pub(crate) fn unwrap_generator(&self, ty: &Type) -> Option<(Type, Type, Type)> {
+        self.unwrap_yield_send_return(ty, Stdlib::generator)
+    }
+
+    /// The yield, send and return types of `ty` as an instance of the class that `class_type`
+    /// applies to them, such as `Coroutine` or `Generator`.
+    fn unwrap_yield_send_return(
+        &self,
+        ty: &Type,
+        class_type: fn(&Stdlib, Type, Type, Type) -> ClassType,
+    ) -> Option<(Type, Type, Type)> {
         let yield_ty = self.fresh_var();
         let send_ty = self.fresh_var();
         let return_ty = self.fresh_var();
-        let coroutine_ty = self.heap.mk_class_type(self.stdlib.coroutine(
+        let expected = self.heap.mk_class_type(class_type(
+            self.stdlib,
             yield_ty.to_type(self.heap),
             send_ty.to_type(self.heap),
             return_ty.to_type(self.heap),
         ));
-        if self.is_subset_eq(ty, &coroutine_ty) {
-            let yield_ty: Type = self.resolve_var(ty, yield_ty);
-            let send_ty = self.resolve_var(ty, send_ty);
-            let return_ty = self.resolve_var(ty, return_ty);
-            Some((yield_ty, send_ty, return_ty))
-        } else {
-            None
+        if !self.is_subset_eq(ty, &expected) {
+            return None;
         }
+        Some((
+            self.resolve_var(ty, yield_ty),
+            self.resolve_var(ty, send_ty),
+            self.resolve_var(ty, return_ty),
+        ))
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_generator(&self, ty: &Type) -> Option<(Type, Type, Type)> {
-        let yield_ty = self.fresh_var();
-        let send_ty = self.fresh_var();
-        let return_ty = self.fresh_var();
-        let generator_ty = self.heap.mk_class_type(self.stdlib.generator(
-            yield_ty.to_type(self.heap),
-            send_ty.to_type(self.heap),
-            return_ty.to_type(self.heap),
-        ));
-        if self.is_subset_eq(ty, &generator_ty) {
-            let yield_ty: Type = self.resolve_var(ty, yield_ty);
-            let send_ty = self.resolve_var(ty, send_ty);
-            let return_ty = self.resolve_var(ty, return_ty);
-            Some((yield_ty, send_ty, return_ty))
-        } else {
-            None
-        }
-    }
-
-    /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_iterable(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn unwrap_iterable(&self, ty: &Type) -> Option<Type> {
         let iter_ty = self.fresh_var();
         let iterable_ty = self
             .heap
@@ -323,7 +320,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub fn unwrap_async_iterable(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn unwrap_async_iterable(&self, ty: &Type) -> Option<Type> {
         let iter_ty = self.fresh_var();
         let iterable_ty = self
             .heap
@@ -339,7 +336,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// type, or if it is one but contributes neither a key nor a value hint. A hint containing
     /// placeholder vars (e.g. `dict[K, V]` from a generic signature) is still a match even when
     /// neither var is resolved: inferring against it is what pins those vars.
-    pub fn decompose_dict(&self, hint: &Type) -> Option<(Option<Type>, Option<Type>)> {
+    pub(crate) fn decompose_dict(&self, hint: &Type) -> Option<(Option<Type>, Option<Type>)> {
         let key = self.fresh_var();
         let value = self.fresh_var();
         let dict_type = self.heap.mk_class_type(
@@ -358,7 +355,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decompose_set(&self, hint: &Type) -> Option<Type> {
+    pub(crate) fn decompose_set(&self, hint: &Type) -> Option<Type> {
         let elem = self.fresh_var();
         let set_type = self
             .heap
@@ -370,7 +367,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decompose_list(&self, hint: &Type) -> Option<Type> {
+    pub(crate) fn decompose_list(&self, hint: &Type) -> Option<Type> {
         let elem = self.fresh_var();
         let list_type = self
             .heap
@@ -382,7 +379,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decompose_tuple(&self, hint: &Type) -> Option<Type> {
+    pub(crate) fn decompose_tuple(&self, hint: &Type) -> Option<Type> {
         let elem = self.fresh_var();
         let tuple_type = self
             .heap
@@ -447,7 +444,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         (param_hints, vararg_hint, kwarg_hint, return_hint)
     }
 
-    pub fn decompose_generator(&self, ty: &Type) -> Option<(Type, Type, Type)> {
+    pub(crate) fn decompose_generator(&self, ty: &Type) -> Option<(Type, Type, Type)> {
         let yield_ty = self.fresh_var();
         let send_ty = self.fresh_var();
         let return_ty = self.fresh_var();
@@ -471,7 +468,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decompose_async_generator(&self, ty: &Type) -> Option<(Type, Type)> {
+    pub(crate) fn decompose_async_generator(&self, ty: &Type) -> Option<(Type, Type)> {
         let yield_ty = self.fresh_var();
         let send_ty = self.fresh_var();
         let async_generator_ty = self.heap.mk_class_type(
@@ -493,7 +490,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Erase the structural information (length, ordering) Type::Tuple return the union of the contents
     /// Use to generate the type parameters for the Type::ClassType representation of tuple
-    pub fn erase_tuple_type(&self, tuple: Tuple) -> ClassType {
+    pub(crate) fn erase_tuple_type(&self, tuple: Tuple) -> ClassType {
         match tuple {
             Tuple::Unbounded(element) => self.stdlib.tuple(*element),
             Tuple::Concrete(elements) => {
@@ -524,7 +521,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decompose_hint<D>(
+    pub(crate) fn decompose_hint<D>(
         &self,
         hint: HintRef,
         decompose: impl Fn(&Type) -> Option<D>,
@@ -564,7 +561,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ret
     }
 
-    pub fn infer_with_decomposed_hint<D>(
+    pub(crate) fn infer_with_decomposed_hint<D>(
         &self,
         hint: Option<HintRef<'_, '_>>,
         decompose: impl Fn(&Type) -> Option<D>,

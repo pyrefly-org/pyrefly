@@ -233,7 +233,7 @@ impl TParams {
 
     /// The type parameters with their bounds or constraints and their defaults, separated by
     /// commas (e.g. `T: int, U = T`).
-    pub fn display_with_bounds<'a>(&'a self, env: &'a dyn TypeEnv) -> impl Display + 'a {
+    pub(crate) fn display_with_bounds<'a>(&'a self, env: &'a dyn TypeEnv) -> impl Display + 'a {
         Fmt(move |f| {
             let heap = TypeHeap::new();
             for (index, q) in self.0.iter().enumerate() {
@@ -599,7 +599,7 @@ impl TArgs {
 
     /// Returns the number of type arguments to display, stripping trailing args
     /// that match their parameter defaults (WYSIWYG display per issue #2461).
-    pub fn display_count(&self, env: &dyn TypeEnv) -> usize {
+    pub(crate) fn display_count(&self, env: &dyn TypeEnv) -> usize {
         let mut last_non_default = 0;
         for (i, (param, arg)) in self.iter_paired().enumerate() {
             if param.default(env).is_none() || arg != &param.as_gradual_type(env) {
@@ -621,7 +621,7 @@ impl TArgs {
     /// Unions in the substituted arguments are simplified, so type arguments that differ only in
     /// the order, nesting or duplication of union members compare equal. Specialization types
     /// are substituted without that simplification.
-    pub fn substitute_with(&self, substitution: &Substitution, env: &dyn TypeEnv) -> Self {
+    pub(crate) fn substitute_with(&self, substitution: &Substitution, env: &dyn TypeEnv) -> Self {
         let Some(inner) = self.0.as_deref() else {
             return Self::default();
         };
@@ -701,7 +701,7 @@ impl<'a> Substitution<'a> {
         Self(tparams.iter().zip(args).collect())
     }
 
-    pub fn substitute_into_mut(&self, ty: &mut Type) {
+    pub(crate) fn substitute_into_mut(&self, ty: &mut Type) {
         ty.subst_mut(&self.0)
     }
 
@@ -754,7 +754,7 @@ impl AnyStyle {
     /// Combine the styles of two `Any`s that flow into a single value. An error `Any` wins, so
     /// that fallout from an earlier error is never blamed on the user's explicit `Any`, and an
     /// implicit `Any` beats an explicit one for the same reason.
-    pub fn merge(self, other: Self) -> Type {
+    pub(crate) fn merge(self, other: Self) -> Type {
         match (self, other) {
             (Self::MissingImport, _) | (_, Self::MissingImport) => Type::Any(Self::MissingImport),
             (Self::Error, _) | (_, Self::Error) => Type::Any(Self::Error),
@@ -816,13 +816,6 @@ pub struct BoundMethod {
 }
 
 impl BoundMethod {
-    pub fn with_bound_object(&self, obj: Type) -> Self {
-        Self {
-            obj,
-            func: self.func.clone(),
-        }
-    }
-
     pub fn as_type(self) -> Type {
         Type::BoundMethod(Box::new(self))
     }
@@ -851,7 +844,7 @@ impl BoundMethodType {
     ///
     /// This is a display-only view: `bind_bound_method_type` in the solver performs the
     /// same strip, and additionally instantiates type parameters against the receiver.
-    pub fn strip_receiver(&self) -> Option<Self> {
+    pub(crate) fn strip_receiver(&self) -> Option<Self> {
         match self {
             Self::Function(func) => func.signature.strip_first_param().map(|signature| {
                 Self::Function(Function {
@@ -903,18 +896,6 @@ impl BoundMethodType {
                         metadata: overload.metadata.clone(),
                     })
                 }),
-        }
-    }
-
-    pub fn subst_self_type_mut(&mut self, replacement: &Type) {
-        match self {
-            Self::Function(func) => func.signature.subst_self_type_mut(replacement),
-            Self::Forall(forall) => forall.body.signature.subst_self_type_mut(replacement),
-            Self::Overload(overload) => {
-                for sig in overload.signatures.iter_mut() {
-                    sig.subst_self_type_mut(replacement)
-                }
-            }
         }
     }
 
@@ -997,13 +978,6 @@ impl OverloadType {
             Self::Forall(forall) => {
                 Forallable::Function(forall.body.clone()).forall(forall.tparams.clone())
             }
-        }
-    }
-
-    fn subst_self_type_mut(&mut self, replacement: &Type) {
-        match self {
-            Self::Function(f) => f.signature.subst_self_type_mut(replacement),
-            Self::Forall(forall) => forall.body.signature.subst_self_type_mut(replacement),
         }
     }
 
@@ -1128,14 +1102,32 @@ impl Forallable {
     }
 }
 
+/// How the second argument to a `super` call relates to the class whose MRO is
+/// searched, which decides what an attribute found there binds to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Visit, VisitMut, TypeEq, TypeOrd)]
+pub enum SuperReceiver {
+    /// Attributes bind through the ordinary class type, as in `super(B, C())`
+    /// or `super(B, C)`, rather than through a method receiver or instance TypeVar.
+    Exact,
+    /// The argument is the enclosing method's `Self`, as in a zero-argument
+    /// `super()` or an explicit `super(B, self)`.
+    SelfType,
+    /// The argument is a type variable bounded by that class, so attributes bind
+    /// to the variable rather than to its bound.
+    TypeVar(Quantified),
+}
+
 /// The second argument (implicit or explicit) to a super() call.
 /// Either an instance of a class (inside an instance method) or a
-/// class object (inside a classmethod or staticmethod)
+/// class object (inside a classmethod or staticmethod). The `ClassType` is the
+/// class whose MRO is searched; the `SuperReceiver` says how the argument itself
+/// relates to it. An explicit call need not bind attributes to the enclosing method's `Self`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub enum SuperObj {
-    Instance(ClassType),
-    Class(ClassType),
+    Instance(ClassType, SuperReceiver),
+    Class(ClassType, SuperReceiver),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1444,10 +1436,6 @@ impl VisitMut for Type {
 }
 
 impl Type {
-    pub fn arc_clone(self: Arc<Self>) -> Self {
-        Arc::unwrap_or_clone(self)
-    }
-
     pub fn never() -> Self {
         Type::Never(NeverStyle::Never)
     }
@@ -1459,15 +1447,15 @@ impl Type {
         }
     }
 
-    pub fn callable(params: Vec<Param>, ret: Type) -> Self {
+    pub(crate) fn callable(params: Vec<Param>, ret: Type) -> Self {
         Type::Callable(Box::new(Callable::list(ParamList::new(params), ret)))
     }
 
-    pub fn callable_ellipsis(ret: Type) -> Self {
+    pub(crate) fn callable_ellipsis(ret: Type) -> Self {
         Type::Callable(Box::new(Callable::ellipsis(ret)))
     }
 
-    pub fn callable_param_spec(p: Type, ret: Type) -> Self {
+    pub(crate) fn callable_param_spec(p: Type, ret: Type) -> Self {
         Type::Callable(Box::new(Callable::param_spec(p, ret)))
     }
 
@@ -1610,7 +1598,11 @@ impl Type {
         }
     }
 
-    pub fn callable_concatenate(args: Box<[PrefixParam]>, param_spec: Type, ret: Type) -> Self {
+    pub(crate) fn callable_concatenate(
+        args: Box<[PrefixParam]>,
+        param_spec: Type,
+        ret: Type,
+    ) -> Self {
         Type::Callable(Box::new(Callable::concatenate(args, param_spec, ret)))
     }
 
@@ -1634,7 +1626,7 @@ impl Type {
         Type::Tuple(Tuple::unpacked(prefix, middle, suffix))
     }
 
-    pub fn any_tuple() -> Self {
+    pub(crate) fn any_tuple() -> Self {
         Self::unbounded_tuple(Type::any_implicit())
     }
 
@@ -1782,7 +1774,7 @@ impl Type {
 
     /// Recurses through type-variable positions while tracking type parameters declared by
     /// enclosing generic types.
-    pub(crate) fn recurse_with_type_parameter_scopes<'a>(
+    fn recurse_with_type_parameter_scopes<'a>(
         &'a self,
         in_scope: &mut Vec<&'a Quantified>,
         f: &mut dyn FnMut(&'a Type, &mut Vec<&'a Quantified>),
@@ -2663,7 +2655,7 @@ impl Type {
 
     /// For an intersection of a type and a truthiness marker, the type users see: the type without
     /// the marker. For any other type, the type itself.
-    pub fn ignoring_truthiness_marker(&self) -> &Type {
+    pub(crate) fn ignoring_truthiness_marker(&self) -> &Type {
         if let Type::Intersect(x) = self
             && let [a, b] = x.0.as_slice()
         {
@@ -2711,7 +2703,7 @@ impl Type {
     }
 
     /// Extract the literal value from a `Int::Literal`, if this is one.
-    pub fn as_shape_literal(&self) -> Option<i64> {
+    pub(crate) fn as_shape_literal(&self) -> Option<i64> {
         match self {
             Type::Int(Int::Literal(n)) => Some(*n),
             _ => None,

@@ -42,6 +42,8 @@ use tracing::info;
 use tracing::warn;
 
 use crate::commands::lsp::IndexingMode;
+use crate::lsp::non_wasm::connection::Connection;
+use crate::lsp::non_wasm::connection::MessageReader;
 use crate::lsp::non_wasm::initial_configuration::InitialConfigurationEvents;
 use crate::lsp::non_wasm::lsp::new_response;
 use crate::lsp::non_wasm::protocol::Message;
@@ -50,8 +52,6 @@ use crate::lsp::non_wasm::protocol::Request;
 use crate::lsp::non_wasm::protocol::Response;
 use crate::lsp::non_wasm::queue::LspEvent;
 use crate::lsp::non_wasm::queue::QueuedEvent;
-use crate::lsp::non_wasm::server::Connection;
-use crate::lsp::non_wasm::server::MessageReader;
 use crate::lsp::non_wasm::server::ProcessEvent;
 use crate::lsp::non_wasm::server::ServerCapabilitiesWithTypeHierarchy;
 use crate::lsp::non_wasm::server::TspInterface;
@@ -61,6 +61,7 @@ use crate::tsp::type_facts::TYPE_FACTS_METHOD;
 use crate::tsp::type_facts::TypeFactsParams;
 use crate::tsp::validation::internal_error;
 use crate::tsp::validation::invalid_params_error;
+use crate::tsp::validation::parse_uri;
 use crate::tsp::validation::snapshot_outdated_error;
 
 struct ExtraConnectionHandle {
@@ -129,7 +130,7 @@ impl IpcTransportNames {
     }
 }
 
-pub struct TspServer<T: TspInterface> {
+pub(crate) struct TspServer<T: TspInterface> {
     inner: Arc<T>,
     /// The number of opens, edits, and closes of documents. See `get_snapshot`.
     pub(super) open_file_events: AtomicU64,
@@ -207,8 +208,8 @@ impl<T: TspInterface> TspServer<T> {
 ///
 /// Each connection has its own response channel but shares the underlying
 /// `TspServer` core with all other connections.
-pub struct TspConnection<T: TspInterface> {
-    pub(crate) server: Arc<TspServer<T>>,
+struct TspConnection<T: TspInterface> {
+    server: Arc<TspServer<T>>,
     response_sender: crossbeam_channel::Sender<Message>,
 }
 
@@ -415,7 +416,12 @@ impl<T: TspInterface> TspServer<T> {
             }
         };
         let snapshot = params.snapshot;
-        self.answer_at_snapshot(id, reply, snapshot, || handler(params));
+        self.answer_at_snapshot(id, reply, snapshot, || {
+            // Reject a malformed URI. Any valid scheme is accepted, because the handlers resolve
+            // notebook cell URIs to notebook paths.
+            parse_uri(params.uri())?;
+            handler(params)
+        });
     }
 }
 
@@ -756,7 +762,7 @@ fn parse_tsp_request(request: &Request) -> Option<TSPRequests> {
     serde_json::from_value::<TSPRequests>(wrapper).ok()
 }
 
-pub fn tsp_loop(
+pub(crate) fn tsp_loop(
     lsp_server: impl TspInterface,
     mut reader: MessageReader,
     initial_configuration_request: Option<(RequestId, Instant)>,
@@ -840,7 +846,7 @@ fn is_semantic_tokens_request(request: &Request) -> bool {
 }
 
 /// Generate TSP-specific server capabilities.
-pub fn tsp_capabilities(
+pub(crate) fn tsp_capabilities(
     indexing_mode: IndexingMode,
     initialization_params: &InitializeParams,
 ) -> ServerCapabilitiesWithTypeHierarchy {
@@ -858,7 +864,7 @@ mod tests {
     use pyrefly_tsp_types::ConnectionRequestParams;
     use pyrefly_tsp_types::ConnectionTransportKind;
 
-    use super::IpcTransportNames;
+    use crate::tsp::server::IpcTransportNames;
 
     fn ipc_params(args: &[&str]) -> ConnectionRequestParams {
         ConnectionRequestParams {

@@ -9,11 +9,26 @@ use std::borrow::Cow;
 use std::fmt;
 
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 use pyrefly_python::dunder;
+use pyrefly_types::callable::Params;
+use pyrefly_types::class::Class;
 use pyrefly_types::dimension::Int;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::FuncDefId;
+use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::type_var::Variance;
+use pyrefly_types::types::CallableView;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWith;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
@@ -26,25 +41,10 @@ use crate::alt::class::class_field::ClassBodyJoin;
 use crate::alt::class::class_field::ClassField;
 use crate::alt::class::class_field::ClassFieldVariance;
 use crate::binding::binding::KeyClassField;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::callable::Params;
-use crate::types::class::Class;
-use crate::types::env::TypeEnv;
-use crate::types::function::FuncDefId;
-use crate::types::known_class::KnownClass;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::tuple::Tuple;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::type_var::Restriction;
-use crate::types::type_var::Variance;
-use crate::types::types::CallableView;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 #[derive(Debug, Clone, PartialEq, Eq, TypeEq, Default, Visit, VisitMut)]
-pub struct VarianceMap(SmallMap<Name, Variance>);
+pub(crate) struct VarianceMap(SmallMap<Name, Variance>);
 
 static EMPTY_VARIANCE_MAP: VarianceMap = VarianceMap(SmallMap::new());
 
@@ -59,11 +59,11 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for VarianceMap {
 }
 
 impl VarianceMap {
-    pub fn empty() -> &'static Self {
+    pub(crate) fn empty() -> &'static Self {
         &EMPTY_VARIANCE_MAP
     }
 
-    pub fn get(&self, parameter: &Name) -> Variance {
+    pub(crate) fn get(&self, parameter: &Name) -> Variance {
         self.0
             .get(parameter)
             .copied()
@@ -919,7 +919,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Fully specified classes do not need to visit their fields or bases.
-    pub fn compute_variance(&self, class: &Class) -> VarianceMap {
+    pub(crate) fn compute_variance(&self, class: &Class) -> VarianceMap {
         let tparams = self.get_class_tparams(class).map(|p| &**p);
         let initial = initial_inference_map(tparams);
         let env = if initial.is_empty() {

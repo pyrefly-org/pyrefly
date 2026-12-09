@@ -112,7 +112,7 @@ mod watchman_query {
     use watchman_client::prelude::*;
 
     query_result_type! {
-        pub struct SubscriptionFields {
+        pub(crate) struct SubscriptionFields {
             name: NameField,
             file_type: FileTypeField,
             exists: ExistsField,
@@ -121,7 +121,7 @@ mod watchman_query {
     }
 
     impl SubscriptionFields {
-        pub fn into_event(self, root: &Path) -> Option<Event> {
+        pub(crate) fn into_event(self, root: &Path) -> Option<Event> {
             match *self.file_type {
                 FileType::BlockSpecial
                 | FileType::CharSpecial

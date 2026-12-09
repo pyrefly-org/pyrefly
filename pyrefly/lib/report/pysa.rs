@@ -5,26 +5,27 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-pub mod ast_visitor;
-pub mod call_graph;
-pub mod capnp_writer;
-pub mod captured_variable;
-pub mod class;
-pub mod collect;
-pub mod context;
-pub mod function;
-pub mod global_variable;
-pub mod is_test_module;
-pub mod location;
-pub mod module;
-pub mod module_index;
-pub mod override_graph;
+mod ast_visitor;
+pub(crate) mod call_graph;
+mod capnp_writer;
+pub(crate) mod captured_variable;
+pub(crate) mod class;
+pub(crate) mod collect;
+pub(crate) mod context;
+pub(crate) mod function;
+pub(crate) mod global_variable;
+pub(crate) mod is_test_module;
+pub(crate) mod location;
+pub(crate) mod module;
+mod module_index;
+pub(crate) mod override_graph;
 #[allow(clippy::all)]
-pub mod pysa_report_capnp;
-pub mod scope;
-pub mod step_logger;
-pub mod type_of_expression;
-pub mod types;
+#[expect(unreachable_pub, reason = "Generated code")]
+pub(crate) mod pysa_report_capnp;
+pub(crate) mod scope;
+mod step_logger;
+mod type_of_expression;
+pub(crate) mod types;
 
 use core::panic;
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePathDetails;
 use pyrefly_python::sys_info::PythonPlatform;
 use pyrefly_python::sys_info::PythonVersion;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_util::fs_anyhow;
 use pyrefly_util::interned_path::InternedPath;
 use ruff_python_ast::name::Name;
@@ -88,101 +90,100 @@ use crate::report::pysa::step_logger::StepLogger;
 use crate::report::pysa::type_of_expression::export_type_of_expressions;
 use crate::report::pysa::types::PysaType;
 use crate::state::state::Transaction;
-use crate::types::env::TypeEnv;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum PysaFormat {
+pub(crate) enum PysaFormat {
     Capnp,
     Json,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaProjectModule {
-    pub module_id: ModuleId,
-    pub module_name: ModuleName,        // e.g, `foo.bar`
-    pub source_path: ModulePathDetails, // Path to the source code
+struct PysaProjectModule {
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_name: ModuleName,        // e.g, `foo.bar`
+    pub(crate) source_path: ModulePathDetails, // Path to the source code
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub relative_source_path: Option<PathBuf>, // Path relative to a root or search path
-    pub info_filename: Option<PathBuf>, // Filename for info files
-    pub python_version: PythonVersion,
-    pub platform: PythonPlatform,
+    pub(crate) relative_source_path: Option<PathBuf>, // Path relative to a root or search path
+    pub(crate) info_filename: Option<PathBuf>, // Filename for info files
+    pub(crate) python_version: PythonVersion,
+    pub(crate) platform: PythonPlatform,
     #[serde(skip_serializing_if = "<&bool>::not")]
-    pub is_test: bool, // Uses a set of heuristics to determine if the module is a test file.
+    pub(crate) is_test: bool, // Uses a set of heuristics to determine if the module is a test file.
     #[serde(skip_serializing_if = "<&bool>::not")]
-    pub is_interface: bool, // Is this a .pyi file?
+    pub(crate) is_interface: bool, // Is this a .pyi file?
     #[serde(skip_serializing_if = "<&bool>::not")]
-    pub is_init: bool, // Is this a __init__.py(i) file?
+    pub(crate) is_init: bool, // Is this a __init__.py(i) file?
     #[serde(skip_serializing_if = "<&bool>::not")]
-    pub is_internal: bool, // Is this a module from the project (as opposed to a dependency)?
+    pub(crate) is_internal: bool, // Is this a module from the project (as opposed to a dependency)?
     #[serde(skip_serializing_if = "<&bool>::not")]
-    pub failed_to_load: bool, // Source file could not be loaded (common case: non-UTF-8 encoding)
+    pub(crate) failed_to_load: bool, // Source file could not be loaded (common case: non-UTF-8 encoding)
 }
 
 /// Format of the index file `pyrefly.pysa.json`
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaProjectFile {
-    pub format_version: u32,
-    pub modules: HashMap<ModuleId, PysaProjectModule>,
-    pub builtin_module_ids: Vec<ModuleId>,
-    pub object_class_refs: Vec<ClassRef>,
-    pub dict_class_refs: Vec<ClassRef>,
-    pub typing_module_ids: Vec<ModuleId>,
-    pub typing_mapping_class_refs: Vec<ClassRef>,
+struct PysaProjectFile {
+    pub(crate) format_version: u32,
+    pub(crate) modules: HashMap<ModuleId, PysaProjectModule>,
+    pub(crate) builtin_module_ids: Vec<ModuleId>,
+    pub(crate) object_class_refs: Vec<ClassRef>,
+    pub(crate) dict_class_refs: Vec<ClassRef>,
+    pub(crate) typing_module_ids: Vec<ModuleId>,
+    pub(crate) typing_mapping_class_refs: Vec<ClassRef>,
 }
 
 /// Format of the file `definitions/id-my.module.json` containing all definitions
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaModuleDefinitions {
-    pub format_version: u32,
-    pub module_id: ModuleId,
-    pub module_name: ModuleName,
-    pub source_path: ModulePathDetails,
-    pub function_definitions: ModuleFunctionDefinitions<FunctionDefinition>,
-    pub class_definitions: HashMap<ClassId, ClassDefinition>,
-    pub global_variables: HashMap<Name, GlobalVariable>,
+struct PysaModuleDefinitions {
+    pub(crate) format_version: u32,
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_name: ModuleName,
+    pub(crate) source_path: ModulePathDetails,
+    pub(crate) function_definitions: ModuleFunctionDefinitions<FunctionDefinition>,
+    pub(crate) class_definitions: HashMap<ClassId, ClassDefinition>,
+    pub(crate) global_variables: HashMap<Name, GlobalVariable>,
 }
 
 /// Type identifier within a function's deduplicated type table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-pub struct LocalTypeId(pub u32);
+struct LocalTypeId(pub(crate) u32);
 
 /// Per-function type-of-expression data, with deduplicated types.
 #[derive(Debug, Clone, Serialize)]
-pub struct FunctionTypeOfExpressions {
+struct FunctionTypeOfExpressions {
     /// Deduplicated type table. `LocalTypeId(n)` refers to `type_table[n]`.
-    pub type_table: Vec<PysaType>,
+    pub(crate) type_table: Vec<PysaType>,
     /// Map from expression location to its LocalTypeId in the type table.
-    pub locations: HashMap<PysaLocation, LocalTypeId>,
+    pub(crate) locations: HashMap<PysaLocation, LocalTypeId>,
 }
 
 /// Format of the file `type_of_expressions/id-my.module.json` containing type of expressions
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaModuleTypeOfExpressions {
-    pub format_version: u32,
-    pub module_id: ModuleId,
-    pub module_name: ModuleName,
-    pub source_path: ModulePathDetails,
-    pub functions: HashMap<FunctionId, FunctionTypeOfExpressions>,
+struct PysaModuleTypeOfExpressions {
+    pub(crate) format_version: u32,
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_name: ModuleName,
+    pub(crate) source_path: ModulePathDetails,
+    pub(crate) functions: HashMap<FunctionId, FunctionTypeOfExpressions>,
 }
 
 /// Format of the file `call_graphs/id-my.module.json` containing module call graphs
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaModuleCallGraphs {
-    pub format_version: u32,
-    pub module_id: ModuleId,
-    pub module_name: ModuleName,
-    pub source_path: ModulePathDetails,
-    pub call_graphs: HashMap<FunctionId, CallGraph<ExpressionIdentifier, FunctionRef>>,
+struct PysaModuleCallGraphs {
+    pub(crate) format_version: u32,
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_name: ModuleName,
+    pub(crate) source_path: ModulePathDetails,
+    pub(crate) call_graphs: HashMap<FunctionId, CallGraph<ExpressionIdentifier, FunctionRef>>,
 }
 
 /// Per-module intermediate information required by Pysa for its report step.
 /// Stored as `Arc<PysaSolutions>` inside pyrefly `Solutions` when pysa reporting is enabled.
-pub struct PysaSolutions {
-    pub module_id: ModuleId,
-    pub module_index: PysaModuleIndex,
-    pub function_base_definitions: ModuleFunctionDefinitions<FunctionBaseDefinition>,
-    pub global_variables: ModuleGlobalVariables,
-    pub is_test_module: bool,
+pub(crate) struct PysaSolutions {
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_index: PysaModuleIndex,
+    pub(crate) function_base_definitions: ModuleFunctionDefinitions<FunctionBaseDefinition>,
+    pub(crate) global_variables: ModuleGlobalVariables,
+    pub(crate) is_test_module: bool,
 }
 
 impl std::fmt::Debug for PysaSolutions {
@@ -197,7 +198,7 @@ impl std::fmt::Debug for PysaSolutions {
 impl PysaSolutions {
     /// Build per-module intermediate information required by Pysa for its report step.
     /// This only depends on non-cross-module information, currently represented as `ModuleAnswersContext`.
-    pub fn build(context: &ModuleAnswersContext, env: &dyn TypeEnv) -> Arc<Self> {
+    pub(crate) fn build(context: &ModuleAnswersContext, env: &dyn TypeEnv) -> Arc<Self> {
         let module_index = PysaModuleIndex::build(context, env);
         let global_variables = collect_global_variables_for_module(context);
         let function_base_definitions = export_all_functions(context, env);
@@ -233,18 +234,18 @@ fn module_info_filename(handle: &Handle, module_id: ModuleId, extension: &str) -
 }
 
 /// Marker stored in `Transaction` to indicate that Pysa reporting is in progress.
-pub struct PysaReporter {
-    pub module_ids: ModuleIds,
-    pub pysa_directory: PathBuf,
-    pub definitions_directory: PathBuf,
-    pub type_of_expressions_directory: PathBuf,
-    pub call_graphs_directory: PathBuf,
-    pub format: PysaFormat,
+pub(crate) struct PysaReporter {
+    pub(crate) module_ids: ModuleIds,
+    pub(crate) pysa_directory: PathBuf,
+    pub(crate) definitions_directory: PathBuf,
+    pub(crate) type_of_expressions_directory: PathBuf,
+    pub(crate) call_graphs_directory: PathBuf,
+    pub(crate) format: PysaFormat,
 }
 
 impl PysaReporter {
     /// Create a new PysaReporter, setting up report directories.
-    pub fn new(
+    pub(crate) fn new(
         pysa_directory: &Path,
         handles: &[Handle],
         format: PysaFormat,
@@ -281,7 +282,7 @@ impl PysaReporter {
     /// Write output files about the current module/handle.
     ///
     /// This can perform cross-module lookups using the `transaction` (wrapped in `PysaResolver`).
-    pub fn report_module(&self, handle: &Handle, transaction: &Transaction) {
+    pub(crate) fn report_module(&self, handle: &Handle, transaction: &Transaction) {
         if let Some(info_filename) = module_info_filename(
             handle,
             self.module_ids.get_from_handle(handle),
@@ -363,7 +364,7 @@ fn absolutize_source_path(details: &ModulePathDetails) -> ModulePathDetails {
     }
 }
 
-pub fn export_module_definitions(
+fn export_module_definitions(
     context: &ModuleContext,
     captured_variables: &ModuleCapturedVariables<FunctionRef>,
     reversed_override_graph: &ModuleReversedOverrideGraph,
@@ -387,7 +388,7 @@ pub fn export_module_definitions(
     }
 }
 
-pub fn export_module_type_of_expressions(context: &ModuleContext) -> PysaModuleTypeOfExpressions {
+fn export_module_type_of_expressions(context: &ModuleContext) -> PysaModuleTypeOfExpressions {
     let functions = export_type_of_expressions(context);
     PysaModuleTypeOfExpressions {
         format_version: 1,
@@ -398,7 +399,7 @@ pub fn export_module_type_of_expressions(context: &ModuleContext) -> PysaModuleT
     }
 }
 
-pub fn export_module_call_graphs(
+fn export_module_call_graphs(
     context: &ModuleContext,
     captured_variables: &ModuleCapturedVariables<FunctionRef>,
 ) -> PysaModuleCallGraphs {
@@ -530,18 +531,18 @@ fn write_typeshed_files(results_directory: &Path) -> anyhow::Result<()> {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaTypeError {
-    pub module_name: ModuleName,
-    pub module_path: ModulePathDetails,
-    pub location: PysaLocation,
-    pub kind: pyrefly_config::error_kind::ErrorKind,
-    pub message: String,
+struct PysaTypeError {
+    pub(crate) module_name: ModuleName,
+    pub(crate) module_path: ModulePathDetails,
+    pub(crate) location: PysaLocation,
+    pub(crate) kind: pyrefly_config::error_kind::ErrorKind,
+    pub(crate) message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PysaTypeErrorsFile {
-    pub format_version: u32,
-    pub errors: Vec<PysaTypeError>,
+struct PysaTypeErrorsFile {
+    pub(crate) format_version: u32,
+    pub(crate) errors: Vec<PysaTypeError>,
 }
 
 fn write_errors_file(
@@ -587,7 +588,7 @@ fn write_errors_file(
 /// already written by `PysaReporter::report_module` during type checking.
 /// This function writes the remaining project-level files:
 /// module mapping, typeshed files, errors, and `pyrefly.pysa.json`.
-pub fn write_project_file(
+pub(crate) fn write_project_file(
     pysa_reporter: &PysaReporter,
     transaction: &Transaction,
     project_handles: &[Handle],

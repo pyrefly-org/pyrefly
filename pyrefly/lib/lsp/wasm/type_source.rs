@@ -23,7 +23,7 @@ use crate::state::state::Transaction;
 /// Set the URL fragment to a position suitable for editor navigation.
 /// Handles both regular source files (`L{line},{col}`) and notebook cells
 /// (`{cell},L{line},{col}`).
-pub fn set_display_pos_fragment(url: &mut Uri, pos: DisplayPos) {
+pub(crate) fn set_display_pos_fragment(url: &mut Uri, pos: DisplayPos) {
     let fragment = if let Some(cell) = pos.cell() {
         format!(
             "{},L{},{}",
@@ -52,11 +52,11 @@ mod impl_ {
     use ruff_text_size::TextSize;
     use starlark_map::small_set::SmallSet;
 
-    use super::set_display_pos_fragment;
     use crate::binding::binding::Binding;
     use crate::binding::binding::FirstUse;
     use crate::binding::binding::Key;
     use crate::binding::bindings::Bindings;
+    use crate::lsp::wasm::type_source::set_display_pos_fragment;
     use crate::state::lsp::IdentifierContext;
     use crate::state::state::Transaction;
 
@@ -193,7 +193,7 @@ mod impl_ {
     }
 
     /// Collect type source information (narrowing, first-use inference) for hover display.
-    pub fn type_sources_for_hover(
+    pub(crate) fn type_sources_for_hover(
         transaction: &Transaction<'_>,
         handle: &Handle,
         position: TextSize,
@@ -250,10 +250,10 @@ mod impl_ {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use impl_::type_sources_for_hover;
+pub(crate) use impl_::type_sources_for_hover;
 
 #[cfg(target_arch = "wasm32")]
-pub fn type_sources_for_hover(
+pub(crate) fn type_sources_for_hover(
     _transaction: &Transaction<'_>,
     _handle: &Handle,
     _position: TextSize,

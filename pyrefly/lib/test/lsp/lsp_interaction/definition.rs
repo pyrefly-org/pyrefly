@@ -30,9 +30,9 @@ use tempfile::TempDir;
 
 use crate::test::lsp::lsp_interaction::util::bundled_typeshed_path;
 use crate::test::lsp::lsp_interaction::util::expect_definition_points_to_symbol;
-use crate::test::lsp::lsp_interaction::util::get_test_files_root;
 use crate::test::lsp::lsp_interaction::util::line_at_location;
 use crate::test::lsp::lsp_interaction::util::wait_for_disk_invalidation;
+use crate::test::util::get_test_files_root;
 
 fn test_go_to_def(
     root: PathBuf,
@@ -1349,6 +1349,105 @@ fn definition_for_attribute_on_module_replaced_with_any_finds_no_source() {
             .expect_response_with(|response| response.is_none())
             .unwrap();
     }
+
+    interaction.shutdown().unwrap();
+}
+
+// bug = "Go-to-definition cannot resolve transitive re-exports or methods for replace-imports-with-any."
+#[test]
+fn definition_for_transitive_replace_imports_with_any() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join("site_packages/pandas/core")).unwrap();
+    fs::write(
+        root.path().join("pyrefly.toml"),
+        "search-path = [\".\"]\nsite-packages-path = [\"site_packages\"]\nreplace-imports-with-any = [\"pandas.*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("site_packages/pandas/__init__.py"),
+        "from pandas.core.frame import DataFrame\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("site_packages/pandas/core/__init__.py"),
+        "",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("site_packages/pandas/core/frame.py"),
+        "class DataFrame:\n    def head(self, n: int = 5) -> \"DataFrame\":\n        return self\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("main.py"),
+        "import pandas\nfrom pandas import DataFrame\n\ndf = DataFrame()\ndf.head()\npandas.DataFrame\n",
+    )
+    .unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings::default())
+        .unwrap();
+    interaction.client.did_open("main.py");
+
+    interaction
+        .client
+        .definition("main.py", 4, 4)
+        .expect_response_with(|response| response.is_none())
+        .unwrap();
+    interaction
+        .client
+        .definition("main.py", 5, 8)
+        .expect_response_with(|response| response.is_none())
+        .unwrap();
+
+    interaction.shutdown().unwrap();
+}
+
+// bug = "Go-to-definition cannot resolve symbols or methods for replace-untyped-imports-with-any."
+#[test]
+fn definition_for_replace_untyped_imports_with_any() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join("site_packages/untyped_pkg")).unwrap();
+    fs::write(
+        root.path().join("pyrefly.toml"),
+        "search-path = [\".\"]\nsite-packages-path = [\"site_packages\"]\nreplace-untyped-imports-with-any = [\"untyped_pkg.*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("site_packages/untyped_pkg/__init__.py"),
+        "from untyped_pkg.sub import Widget\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("site_packages/untyped_pkg/sub.py"),
+        "class Widget:\n    def render(self, width: int) -> str:\n        return \"\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("main.py"),
+        "import untyped_pkg\nfrom untyped_pkg import Widget\n\nw = Widget()\nw.render(10)\nuntyped_pkg.Widget\n",
+    )
+    .unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings::default())
+        .unwrap();
+    interaction.client.did_open("main.py");
+
+    interaction
+        .client
+        .definition("main.py", 4, 3)
+        .expect_response_with(|response| response.is_none())
+        .unwrap();
+    interaction
+        .client
+        .definition("main.py", 5, 13)
+        .expect_response_with(|response| response.is_none())
+        .unwrap();
 
     interaction.shutdown().unwrap();
 }

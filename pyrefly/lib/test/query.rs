@@ -8,6 +8,9 @@
 //! Tests for the query interface.
 
 use pretty_assertions::assert_eq;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_types::literal::Lit;
@@ -18,12 +21,9 @@ use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::finder::ConfigFinder;
 use crate::query::Query;
 use crate::query::ResolveTargetError;
-use crate::query::SerializedTypeTableEntry;
+use crate::query::type_table::SerializedTypeTableEntry;
 use crate::test::util::init_test;
 
 /// Helper to create a Query with a ConfigFinder that doesn't use sourcedb.

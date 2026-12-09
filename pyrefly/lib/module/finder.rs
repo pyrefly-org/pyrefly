@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
-pub use pyrefly_build::module_resolver::DirEntryCache;
+use dupe::Dupe;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_build::module_resolver::FindResult;
 use pyrefly_build::module_resolver::ModuleResolutionObserver;
 use pyrefly_build::module_resolver::StubSearchResult;
@@ -33,7 +34,8 @@ use vec1::Vec1;
 static STDLIB_SUGGESTION_CACHE: LazyLock<LockedMap<ModuleName, Option<ModuleName>>> =
     LazyLock::new(LockedMap::new);
 
-use crate::config::config::ConfigFile;
+use pyrefly_config::config::ConfigFile;
+
 use crate::module::bundled::BundledStub;
 use crate::module::third_party::get_bundled_third_party;
 use crate::module::typeshed::custom_typeshed_excludes;
@@ -539,20 +541,20 @@ fn find_third_party_stub(
 ///     ..FindImportOptions::new(&dir_cache)
 /// }
 /// ```
-pub struct FindImportOptions<'a> {
+pub(crate) struct FindImportOptions<'a> {
     /// The file we're importing from. Determines whether imports are replaced
     /// with `typing.Any` and scopes lookups within a `SourceDatabase`. Only
     /// `None` when importing from typeshed or builtins.
-    pub origin: Option<&'a ModulePath>,
+    pub(crate) origin: Option<&'a ModulePath>,
     /// Paths that were checked but did not exist are appended here.
-    pub phantom_paths: Option<&'a mut Vec<PathBuf>>,
+    pub(crate) phantom_paths: Option<&'a mut Vec<PathBuf>>,
     /// Directory listings cached across one resolution transaction.
-    pub dir_cache: &'a DirEntryCache,
-    pub timing: Option<&'a TransactionTimingCounters>,
+    pub(crate) dir_cache: &'a DirEntryCache,
+    pub(crate) timing: Option<&'a TransactionTimingCounters>,
 }
 
 impl<'a> FindImportOptions<'a> {
-    pub fn new(dir_cache: &'a DirEntryCache) -> Self {
+    pub(crate) fn new(dir_cache: &'a DirEntryCache) -> Self {
         Self {
             origin: None,
             phantom_paths: None,
@@ -579,8 +581,9 @@ impl<'a> FindImportOptions<'a> {
     }
 }
 
-/// Controls whether a lookup follows `replace-imports-with-any`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Controls whether a lookup follows `replace-imports-with-any` and
+/// `replace-untyped-imports-with-any`.
+#[derive(Clone, Copy, Dupe, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ImportReplacementPolicy {
     Respect,
     Bypass,
@@ -592,6 +595,13 @@ pub(crate) enum ImportReplacementPolicy {
 pub(crate) enum ImportLookupMode {
     /// Resolve the import as the type checker would.
     TypeChecking,
+    /// Resolve the import in type-checking precedence order, ignoring
+    /// `replace-imports-with-any` and `replace-untyped-imports-with-any`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "currently constructed only in tests")
+    )]
+    TypeCheckingBypass,
     /// Resolve the import for a particular module style.
     Style {
         style: ModuleStyle,
@@ -614,7 +624,7 @@ impl ImportLookupMode {
 
     fn style_filter(self) -> Option<ModuleStyle> {
         match self {
-            Self::TypeChecking => None,
+            Self::TypeChecking | Self::TypeCheckingBypass => None,
             Self::Style { style, .. } => Some(style),
         }
     }
@@ -622,6 +632,7 @@ impl ImportLookupMode {
     fn replacement_policy(self) -> ImportReplacementPolicy {
         match self {
             Self::TypeChecking => ImportReplacementPolicy::Respect,
+            Self::TypeCheckingBypass => ImportReplacementPolicy::Bypass,
             Self::Style {
                 replacement_policy, ..
             } => replacement_policy,
@@ -630,7 +641,7 @@ impl ImportLookupMode {
 
     fn include_interpreter_stdlib(self) -> bool {
         match self {
-            Self::TypeChecking => false,
+            Self::TypeChecking | Self::TypeCheckingBypass => false,
             Self::Style {
                 include_interpreter_stdlib,
                 ..
@@ -826,10 +837,10 @@ pub(crate) fn find_import_with_mode(
                 editable_roots: &config.python_environment.interpreter_editable_path,
                 typeshed_third_party_stub: find_third_party_stub(module, style_filter),
                 from_real_config_file,
-                // A style-filtered search asks where a module's implementation file
-                // lives, not whether to trust the package's types, so it must keep
-                // resolving to the real source.
+                // A style-filtered or replacement-bypassing search asks for the module's
+                // real source or stub, not whether to replace untyped packages with `Any`.
                 replace_untyped: style_filter.is_none()
+                    && lookup_mode.replacement_policy() == ImportReplacementPolicy::Respect
                     && config.replace_untyped_imports_with_any(origin, module),
             }),
             ..options.module_options(style_filter, include_shape_stubs, &mut namespaces_found)
@@ -851,6 +862,7 @@ pub(crate) fn find_import_with_mode(
         // Before namespace packages and the directory-relative fallback, which only guess.
         FindingOrError::new_finding(path)
     } else if style_filter.is_none()
+        && lookup_mode.replacement_policy() == ImportReplacementPolicy::Respect
         && config.replace_untyped_imports_with_any(origin, module)
         && !namespaces_found.is_empty()
         && namespaces_found.iter().all(|namespace| {
@@ -896,7 +908,7 @@ pub(crate) fn find_import_with_mode(
 /// Get the given [`ModuleName`] from this config's search and site package paths,
 /// resolving it the way the type checker would.
 /// Return `Err` when indicating the module could not be found.
-pub fn find_import(
+pub(crate) fn find_import(
     config: &ConfigFile,
     module: ModuleName,
     options: FindImportOptions<'_>,
@@ -905,7 +917,7 @@ pub fn find_import(
 }
 
 /// Find all legitimate imports that start with `module`
-pub fn find_import_prefixes(config: &ConfigFile, module: ModuleName) -> Vec<ModuleName> {
+pub(crate) fn find_import_prefixes(config: &ConfigFile, module: ModuleName) -> Vec<ModuleName> {
     let mut results = find_module_prefixes(
         module,
         config.search_path().chain(config.site_package_path()),
@@ -957,7 +969,7 @@ fn recommended_stubs_package(module: ModuleName) -> Option<ModuleName> {
 /// Suggest a similar stdlib module name for a mistyped import.
 /// Uses Levenshtein distance to find the closest match from typeshed's stdlib modules.
 /// Results are cached globally since typeshed doesn't change during a session.
-pub fn suggest_stdlib_import(missing: ModuleName) -> Option<ModuleName> {
+pub(crate) fn suggest_stdlib_import(missing: ModuleName) -> Option<ModuleName> {
     *STDLIB_SUGGESTION_CACHE
         .ensure(&missing, || suggest_stdlib_import_uncached(missing))
         .0
@@ -3672,6 +3684,32 @@ mod tests {
         assert_eq!(
             find("namespace.typed_package"),
             found(root.join("site_packages/namespace/typed_package/__init__.py"))
+        );
+
+        // `TypeCheckingBypass` resolves untyped packages and namespaces to their real files.
+        let find_bypass = |module| {
+            find_import_with_mode(
+                &config,
+                ModuleName::from_str(module),
+                ImportLookupMode::TypeCheckingBypass,
+                FindImportOptions::new(&DirEntryCache::new()),
+            )
+        };
+        assert_eq!(
+            find_bypass("untyped_package").finding(),
+            Some(ModulePath::filesystem(
+                root.join("site_packages/untyped_package/__init__.py")
+            ))
+        );
+        assert_eq!(
+            find_bypass("namespace").finding(),
+            Some(ModulePath::namespace(root.join("site_packages/namespace")))
+        );
+        assert_eq!(
+            find_bypass("namespace.untyped_package").finding(),
+            Some(ModulePath::filesystem(
+                root.join("site_packages/namespace/untyped_package/__init__.py")
+            ))
         );
     }
 

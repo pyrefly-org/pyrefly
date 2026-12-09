@@ -8,6 +8,62 @@
 use crate::testcase;
 
 testcase!(
+    test_super_any_bound_preserves_gradual_receiver,
+    r#"
+from typing import Any, TypeVar, assert_type
+
+class A: ...
+T = TypeVar("T", bound=Any)
+
+def explicit(value: T) -> None:
+    assert_type(super(A, value), Any)
+    assert_type(super(A, value).unknown_member, Any)
+    "#,
+);
+
+// A variable bounded by `type[B]` denotes a class object. An inherited `Self`
+// result denotes an instance of B, not that class-object variable.
+testcase!(
+    test_super_class_object_bound,
+    r#"
+from typing import Self, TypeVar, assert_type
+
+class A:
+    @classmethod
+    def make(cls) -> str:
+        return "ok"
+
+    @classmethod
+    def identity(cls) -> Self:
+        return cls()
+
+class B(A):
+    pass
+
+class Other:
+    pass
+
+T = TypeVar("T", bound=type[B])
+U = TypeVar("U", bound=type[Other])
+
+def legacy(c: T) -> str:
+    return super(B, c).make()
+
+def pep695[T: type[B]](c: T) -> str:
+    return super(B, c).make()
+
+def factory(c: T) -> B:
+    return super(B, c).__new__(c)
+
+def identity(c: T) -> None:
+    assert_type(super(B, c).identity(), B)
+
+def unrelated(c: U) -> str:
+    return super(B, c).make()  # E: is not an instance or subclass
+    "#,
+);
+
+testcase!(
     test_class_super_no_args,
     r#"
 from typing import assert_type
@@ -473,4 +529,100 @@ class UnannotatedChild(UnannotatedParent):
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
     "#,
+);
+
+// A type variable bound by `A` denotes a subclass of `A`, so it is as valid a second
+// argument to `super(A, ...)` as `A` itself; mypy, pyright and ty all accept these.
+// A bound unrelated to the first argument stays an error in every checker.
+testcase!(
+    test_super_explicit_bounded_type_var,
+    r#"
+from typing import TypeVar
+
+class Base:
+    @classmethod
+    def make(cls) -> str:
+        return ""
+    def m(self) -> int:
+        return 0
+
+class A(Base):
+    @classmethod
+    def make(cls) -> str:
+        return "a"
+    def m(self) -> int:
+        return 1
+
+class Unrelated: ...
+
+T = TypeVar("T", bound=A)
+U = TypeVar("U", bound=Unrelated)
+
+def from_class(cls: type[T]) -> str:
+    return super(A, cls).make()
+
+def from_instance(x: T) -> int:
+    return super(A, x).m()
+
+def from_concrete(cls: type[A]) -> str:
+    return super(A, cls).make()
+
+def unrelated_bound(cls: type[U]) -> None:
+    super(A, cls).make()  # E: `Unrelated` is not an instance or subclass of `type[A]`
+"#,
+);
+
+// A `super` call whose second argument is the enclosing method's own receiver keeps
+// `Self`, so a `Self`-returning method stays `Self` through it, whether the call is
+// zero-argument or passes `self` or `cls` explicitly.
+testcase!(
+    test_super_preserves_self,
+    r#"
+from typing import Self, assert_type
+
+class A:
+    def clone(self) -> Self:
+        return self
+    @classmethod
+    def build(cls) -> Self:
+        return cls()
+
+class B(A):
+    def clone(self) -> Self:
+        return super().clone()
+    @classmethod
+    def build(cls) -> Self:
+        return super().build()
+
+class C(B):
+    def clone(self) -> Self:
+        return super(C, self).clone()
+    @classmethod
+    def build(cls) -> Self:
+        return super(C, cls).build()
+
+def f(c: C) -> None:
+    assert_type(c.clone(), C)
+    assert_type(C.build(), C)
+"#,
+);
+
+// An explicit two-argument `super` binds attributes to the second argument's own type,
+// so a `Self`-returning method called through it returns that type. mypy, pyright and
+// ty agree on both of these.
+testcase!(
+    test_super_explicit_self_binding,
+    r#"
+from typing import TypeVar
+
+class A: ...
+
+T = TypeVar("T", bound=A)
+
+def concrete(cls: type[A]) -> A:
+    return super(A, cls).__new__(cls)
+
+def bounded(cls: type[T]) -> T:
+    return super(A, cls).__new__(cls)
+"#,
 );

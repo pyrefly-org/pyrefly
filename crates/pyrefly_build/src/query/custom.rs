@@ -33,15 +33,15 @@ pub struct CustomQueryArgs {
     ///
     /// `<arg-flag>` is either `--file` or `--target`, depending on the type
     /// of `<arg>`, and `<arg>` is an absolute path to a file or a build system's target.
-    pub command: Vec1<String>,
+    pub(crate) command: Vec1<String>,
 
     /// The root of the repository. Repo roots here will be shared between configs.
     #[serde(default)]
-    pub repo_root: Option<PathBuf>,
+    pub(crate) repo_root: Option<PathBuf>,
 }
 
 impl CustomQueryArgs {
-    pub fn get_repo_root(&self, cwd: &std::path::Path) -> anyhow::Result<PathBuf> {
+    pub(crate) fn get_repo_root(&self, cwd: &std::path::Path) -> anyhow::Result<PathBuf> {
         Ok(self.repo_root.as_deref().unwrap_or(cwd).to_path_buf())
     }
 }
@@ -58,10 +58,10 @@ impl Display for CustomQueryArgs {
 
 /// A querier allowing for a custom command when querying and constructing source DB.
 #[derive(Debug)]
-pub struct CustomQuerier(CustomQueryArgs);
+pub(crate) struct CustomQuerier(CustomQueryArgs);
 
 impl CustomQuerier {
-    pub fn new(args: CustomQueryArgs) -> Self {
+    pub(crate) fn new(args: CustomQueryArgs) -> Self {
         Self(args)
     }
 }

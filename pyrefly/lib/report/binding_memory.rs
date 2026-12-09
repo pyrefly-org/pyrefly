@@ -25,7 +25,7 @@ use crate::table_for_each;
 
 table!(
     #[derive(Default)]
-    pub struct PhantomTable(PhantomData)
+    pub(crate) struct PhantomTable(PhantomData)
 );
 
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
@@ -59,7 +59,7 @@ impl ReportKey {
 }
 
 /// Report on how many there are of each binding, and how much memory they take up, per module.
-pub fn binding_memory(transaction: &Transaction) -> String {
+pub(crate) fn binding_memory(transaction: &Transaction) -> String {
     #[allow(clippy::trivially_copy_pass_by_ref)] // required to match the macro signature
     fn f<K: Keyed>(
         _: &PhantomData<K>,
@@ -114,6 +114,8 @@ pub fn binding_memory(transaction: &Transaction) -> String {
 mod tests {
     use pyrefly_graph::index::Idx;
     use pyrefly_python::short_identifier::ShortIdentifier;
+    use pyrefly_types::class::ClassDefId;
+    use pyrefly_types::def_path::DefPath;
     use ruff_python_ast::Identifier;
     use ruff_text_size::TextRange;
 
@@ -122,8 +124,6 @@ mod tests {
     use crate::binding::binding::BindingClassMetadata;
     use crate::binding::binding::Key;
     use crate::binding::pydantic::PydanticConfigDict;
-    use crate::types::class::ClassDefId;
-    use crate::types::def_path::DefPath;
 
     #[test]
     fn test_binding_memory() {

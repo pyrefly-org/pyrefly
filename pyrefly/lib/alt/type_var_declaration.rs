@@ -8,6 +8,13 @@
 //! Parsing of legacy `TypeVar`, `ParamSpec`, and `TypeVarTuple` declarations, and validation
 //! of type variable defaults.
 
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::TypeVarLike;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
@@ -19,14 +26,7 @@ use ruff_text_size::TextRange;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::solve::TypeFormContext;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::literal::Lit;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::TypeVarLike;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::type_var::Restriction;
-use crate::types::types::Type;
 
 /// The variance declared by a variance keyword argument to a legacy type variable.
 fn keyword_variance(keyword: &str) -> Option<PreInferenceVariance> {
@@ -52,7 +52,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Check the arguments to a legacy `TypeVar`, `ParamSpec`, or `TypeVarTuple` call, except for
     /// the bound or constraints, the default and the variance, which the declaration's own keys
     /// evaluate.
-    pub fn check_type_var_like_call(
+    pub(crate) fn check_type_var_like_call(
         &self,
         name: &Identifier,
         x: &ExprCall,
@@ -164,7 +164,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// The variance that a legacy type variable call `x` declares with its variance keywords.
-    pub fn legacy_type_var_variance(
+    pub(crate) fn legacy_type_var_variance(
         &self,
         x: &ExprCall,
         kind: QuantifiedKind,
@@ -192,7 +192,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// The constraints or the bound that a legacy `TypeVar` call `x` declares for `name`.
-    pub fn legacy_type_var_restriction(
+    pub(crate) fn legacy_type_var_restriction(
         &self,
         name: &Name,
         x: &ExprCall,
@@ -265,7 +265,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn validate_type_var_default(
+    pub(crate) fn validate_type_var_default(
         &self,
         name: &Name,
         kind: QuantifiedKind,

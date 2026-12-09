@@ -34,6 +34,9 @@ use std::sync::Arc;
 use dupe::Dupe;
 use dupe::OptionDupedExt;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
@@ -49,12 +52,9 @@ use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 
-use crate::config::config::ConfigFile;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
-use crate::module::module_info::ModuleInfo;
 use crate::module::parse::module_parse;
 use crate::state::load::Load;
 use crate::state::state::Transaction;
@@ -81,7 +81,7 @@ struct Node {
 
 /// The result of the last import-cycle analysis.
 #[derive(Debug, Clone, Default)]
-pub struct ImportCycles {
+pub(crate) struct ImportCycles {
     /// The import targets of each module that the analysis visited. A module whose `Load` is
     /// unchanged has unchanged source, so the next analysis reuses its targets.
     imports: Arc<HashMap<Handle, ModuleImports>>,
@@ -90,7 +90,7 @@ pub struct ImportCycles {
 }
 
 impl ImportCycles {
-    pub fn errors(&self, handle: &Handle) -> Option<ModuleDiagnostics> {
+    pub(crate) fn errors(&self, handle: &Handle) -> Option<ModuleDiagnostics> {
         self.errors.get(handle).duped()
     }
 
@@ -100,7 +100,11 @@ impl ImportCycles {
     /// Only finding the modules that report `import-cycle` scans the whole transaction. When
     /// there are none, as under the default configuration, the analysis does no graph work and
     /// keeps no results.
-    pub fn update(&self, transaction: &Transaction, pool: &ThreadPool) -> Result<Self, Cancelled> {
+    pub(crate) fn update(
+        &self,
+        transaction: &Transaction,
+        pool: &ThreadPool,
+    ) -> Result<Self, Cancelled> {
         let reporters: HashSet<Handle> = transaction
             .handles()
             .into_iter()
@@ -331,9 +335,9 @@ fn shortest_cycle(
 }
 
 /// The modules that the import statements of `ast` name, in source order.
-fn import_targets(ast: &ModModule, module_info: &ModuleInfo) -> Arc<[ImportTarget]> {
+fn import_targets(ast: &ModModule, module_info: &Module) -> Arc<[ImportTarget]> {
     struct ImportTargets<'a> {
-        module_info: &'a ModuleInfo,
+        module_info: &'a Module,
         targets: Vec<ImportTarget>,
     }
 

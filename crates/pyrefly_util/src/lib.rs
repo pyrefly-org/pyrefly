@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![warn(unreachable_pub)]
 #![warn(clippy::all)]
 #![allow(clippy::enum_variant_names)]
 #![allow(clippy::manual_flatten)]
@@ -24,11 +25,13 @@
 #![deny(clippy::trivially_copy_pass_by_ref)]
 
 //! Utility functions that are not specific to the things Pyre does.
+//!
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
 
 pub mod absolutize;
 pub mod arc_id;
 pub mod args;
-pub mod assert_size;
+pub(crate) mod assert_size;
 pub mod demand_tree;
 pub mod display;
 pub mod events;
@@ -48,7 +51,6 @@ pub mod panic;
 pub mod prelude;
 pub mod recurser;
 pub mod ruff_visitors;
-pub mod small_map1;
 pub mod small_set1;
 pub mod stdlib;
 pub mod suggest;
@@ -68,4 +70,4 @@ pub mod visit;
 pub mod watch_pattern;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
-pub mod with_hash;
+pub(crate) mod with_hash;

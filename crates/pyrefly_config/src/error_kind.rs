@@ -655,7 +655,7 @@ impl ErrorKind {
 
     /// Returns the parent error kind, if this is a sub-kind of another error.
     /// Suppressing the parent kind also suppresses this kind.
-    pub fn parent_kind(self) -> Option<ErrorKind> {
+    pub(crate) fn parent_kind(self) -> Option<ErrorKind> {
         match self {
             ErrorKind::AssertTypeUnspellableSubtype => Some(ErrorKind::AssertType),
             ErrorKind::DirectAbstractBaseInstantiation => Some(ErrorKind::BadInstantiation),
@@ -692,7 +692,7 @@ impl ErrorKind {
 
     /// Returns the deprecated alias for this error kind, if any.
     /// The deprecated name is still accepted in suppressions and config.
-    pub fn deprecated_alias(self) -> Option<ErrorKind> {
+    pub(crate) fn deprecated_alias(self) -> Option<ErrorKind> {
         match self {
             ErrorKind::BadOverrideParamName => Some(ErrorKind::BadParamNameOverride),
             ErrorKind::IncompatibleOverloadArgument => {
@@ -881,7 +881,8 @@ impl ErrorKind {
     }
 
     /// Coverage kinds are emitted only by `pyrefly coverage check`.
-    pub fn is_coverage(self) -> bool {
+    #[cfg(test)]
+    fn is_coverage(self) -> bool {
         matches!(
             self,
             ErrorKind::CoverageMissing | ErrorKind::CoveragePartial

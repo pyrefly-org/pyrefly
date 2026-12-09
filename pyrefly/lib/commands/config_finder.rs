@@ -15,11 +15,17 @@ use std::time::SystemTime;
 use dupe::Dupe;
 use pyrefly_config::args::ConfigOverrideArgs;
 use pyrefly_config::base::ConfigBase;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::ConfigSource;
 use pyrefly_config::config::DirectoryRelativeFallbackSearchPathCache;
 use pyrefly_config::config::FallbackSearchPath;
 use pyrefly_config::config::GENERATED_FILE_CONFIG_OVERRIDE;
+use pyrefly_config::config::ProjectLayout;
 use pyrefly_config::environment::script;
+use pyrefly_config::finder::ConfigError;
+use pyrefly_config::finder::ConfigFinder;
+use pyrefly_config::finder::LookupCallback;
+use pyrefly_config::finder::debug_log;
 use pyrefly_config::resolve_unconfigured::UnconfiguredOverride;
 use pyrefly_config::resolve_unconfigured::resolve_unconfigured_config;
 use pyrefly_python::module_path::ModulePath;
@@ -29,12 +35,6 @@ use pyrefly_util::lock::Mutex;
 use starlark_map::small_map::SmallMap;
 use tracing::warn;
 
-use crate::config::config::ConfigFile;
-use crate::config::config::ProjectLayout;
-use crate::config::finder::ConfigError;
-use crate::config::finder::ConfigFinder;
-use crate::config::finder::LookupCallback;
-use crate::config::finder::debug_log;
 use crate::module::bundled::BundledStub;
 use crate::module::third_party::BundledThirdParty;
 use crate::module::typeshed::BundledTypeshedStdlib;
@@ -82,7 +82,7 @@ pub trait ConfigConfigurer: Send + Sync + 'static {
 /// A basic [`ConfigConfigurer`] implementation that only calls [`ConfigFile::configure_at()`]
 /// and returns the configured config. Any errors are ignored, and an empty [`Vec<ConfigError>`]
 /// is always returned.
-pub struct DefaultConfigConfigurer {}
+struct DefaultConfigConfigurer {}
 
 impl ConfigConfigurer for DefaultConfigConfigurer {
     fn configure(
@@ -280,7 +280,7 @@ impl ScriptEnvironments {
 /// config that an upward search finds, except that a PEP 723 script gets its own environment when
 /// its config sets `script-command`. `args` and `wrapper` must be the ones that produced the
 /// configs that `lookup` returns.
-pub fn project_config_finder(
+pub(crate) fn project_config_finder(
     lookup: LookupCallback,
     args: ConfigOverrideArgs,
     wrapper: Option<ConfigConfigurerWrapper>,
@@ -353,7 +353,7 @@ pub fn default_config_finder_with_overrides(
 ///
 /// If `wrapper` is provided, it wraps the `configure` with additional behavior
 /// (e.g., applying internal-specific defaults) before delegation.
-pub fn standard_config_finder(
+pub(crate) fn standard_config_finder(
     configure: Arc<dyn ConfigConfigurer>,
     wrapper: Option<ConfigConfigurerWrapper>,
 ) -> ConfigFinder {
@@ -507,8 +507,11 @@ mod tests {
 
     use clap::Parser;
     use pretty_assertions::assert_eq;
+    use pyrefly_build::module_resolver::DirEntryCache;
     use pyrefly_config::args::ConfigOverrideArgs;
     use pyrefly_config::config::ConfigScope;
+    use pyrefly_config::config::ConfigSource;
+    use pyrefly_config::environment::environment::PythonEnvironment;
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_name::ModuleNameWithKind;
     use pyrefly_python::module_path::ModulePath;
@@ -520,9 +523,6 @@ mod tests {
 
     use super::*;
     use crate::commands::check::Handles;
-    use crate::config::config::ConfigSource;
-    use crate::config::environment::environment::PythonEnvironment;
-    use crate::module::finder::DirEntryCache;
     use crate::module::finder::FindImportOptions;
     use crate::module::finder::find_import;
     use crate::state::require::Require;

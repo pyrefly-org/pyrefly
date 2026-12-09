@@ -25,7 +25,7 @@ pub enum ConfigFileKind {
 }
 
 impl ConfigFileKind {
-    pub fn file_name(&self) -> Option<&str> {
+    pub(crate) fn file_name(&self) -> Option<&str> {
         match self {
             Self::MyPy => Some("mypy.ini"),
             Self::Pyright => Some("pyrightconfig.json"),
@@ -35,7 +35,7 @@ impl ConfigFileKind {
         }
     }
 
-    pub fn toml_identifier(self) -> String {
+    fn toml_identifier(self) -> String {
         match self {
             // This makes me question if pyproject should be a part of the enum at all
             Self::Pyproject => "".to_owned(),

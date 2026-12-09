@@ -31,39 +31,39 @@ use crate::report::pysa::types::preprocess_type;
 /// Represents information about a global variable, collected in a pre-analysis step.
 /// See `GlobalVariable` for the type exported to Pysa. This only store memory-efficient information.
 #[derive(Debug, Clone)]
-pub struct GlobalVariableBase {
-    pub type_: Option<Type>,
-    pub name: Name,
+pub(crate) struct GlobalVariableBase {
+    pub(crate) type_: Option<Type>,
+    pub(crate) name: Name,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct GlobalVariable {
+pub(crate) struct GlobalVariable {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub type_: Option<PysaType>,
-    pub location: PysaLocation,
+    pub(crate) type_: Option<PysaType>,
+    pub(crate) location: PysaLocation,
 }
 
 /// A reference to a global variable.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct GlobalVariableRef {
-    pub module_id: ModuleId,
-    pub module_name: ModuleName, // For debugging purposes only. Reader should use the module id.
-    pub name: Name,
+pub(crate) struct GlobalVariableRef {
+    pub(crate) module_id: ModuleId,
+    pub(crate) module_name: ModuleName, // For debugging purposes only. Reader should use the module id.
+    pub(crate) name: Name,
 }
 
 #[derive(Debug, Clone)]
-pub struct ModuleGlobalVariables(HashMap<ShortIdentifier, GlobalVariableBase>);
+pub(crate) struct ModuleGlobalVariables(HashMap<ShortIdentifier, GlobalVariableBase>);
 
 impl ModuleGlobalVariables {
     fn new() -> Self {
         Self(HashMap::new())
     }
 
-    pub fn get(&self, short_identifier: ShortIdentifier) -> Option<&GlobalVariableBase> {
+    pub(crate) fn get(&self, short_identifier: ShortIdentifier) -> Option<&GlobalVariableBase> {
         self.0.get(&short_identifier)
     }
 
-    pub fn contains(&self, name: &Name) -> bool {
+    pub(crate) fn contains(&self, name: &Name) -> bool {
         self.0.values().any(|global| global.name == *name)
     }
 }
@@ -196,7 +196,7 @@ fn visit_statements<'a>(
 }
 
 /// Collect global variables for a single module.
-pub fn collect_global_variables_for_module(
+pub(crate) fn collect_global_variables_for_module(
     context: &ModuleAnswersContext,
 ) -> ModuleGlobalVariables {
     let mut global_variables = ModuleGlobalVariables::new();
@@ -204,7 +204,7 @@ pub fn collect_global_variables_for_module(
     global_variables
 }
 
-pub fn export_global_variables(
+pub(crate) fn export_global_variables(
     module_global_variables: &ModuleGlobalVariables,
     context: &ModuleContext,
 ) -> HashMap<Name, GlobalVariable> {

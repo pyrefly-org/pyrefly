@@ -37,7 +37,7 @@ use ruff_text_size::TextRange;
 /// The value bound by a simple assignment or `with ... as` target. Every retained expression is a
 /// reference: a name or a chain of attribute accesses on a name.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Declaration {
+pub(crate) enum Declaration {
     /// A call of a reference. `application` is the single positional or `app=` argument when it is
     /// a reference and no other argument can change the client's effective URL scope.
     Call {
@@ -48,7 +48,7 @@ pub(super) enum Declaration {
 }
 
 impl Declaration {
-    pub(super) fn from_value(value: &Expr) -> Option<Self> {
+    pub(crate) fn from_value(value: &Expr) -> Option<Self> {
         match value {
             Expr::Call(call) if is_reference(&call.func) => Some(Self::Call {
                 callee: (*call.func).clone(),
@@ -61,21 +61,21 @@ impl Declaration {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct SourceBindings {
+pub(crate) struct SourceBindings {
     /// Declarations in every lexical scope, keyed by the range of the target identifier.
-    pub declarations: HashMap<TextRange, Declaration>,
+    pub(crate) declarations: HashMap<TextRange, Declaration>,
     /// Module-scope call and alias targets, mapped to the target of the module-scope call that
     /// created the object. A call target maps to itself.
-    pub application_origins: HashMap<TextRange, TextRange>,
+    pub(crate) application_origins: HashMap<TextRange, TextRange>,
     /// Module names whose final value has an unambiguous object origin.
-    pub exported_origins: HashMap<Name, TextRange>,
+    pub(crate) exported_origins: HashMap<Name, TextRange>,
     /// Decorator expressions of module-scope functions whose receiver is a name with a known origin,
     /// mapped to that origin.
-    pub route_owners: HashMap<TextRange, TextRange>,
+    pub(crate) route_owners: HashMap<TextRange, TextRange>,
 }
 
 impl SourceBindings {
-    pub(super) fn from_ast(ast: &ModModule) -> Self {
+    pub(crate) fn from_ast(ast: &ModModule) -> Self {
         let mut collector = Collector::default();
         collector.visit_body(&ast.body);
         let mut summary = Self {
@@ -295,8 +295,8 @@ mod tests {
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
 
-    use super::Declaration;
-    use super::SourceBindings;
+    use crate::state::lsp::fastapi_endpoint_support::association_summary::Declaration;
+    use crate::state::lsp::fastapi_endpoint_support::association_summary::SourceBindings;
 
     fn summary(source: &str) -> SourceBindings {
         SourceBindings::from_ast(&Ast::parse(source, PySourceType::Python).0)

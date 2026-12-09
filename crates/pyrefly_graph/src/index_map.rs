@@ -58,10 +58,6 @@ impl<K, V> IndexMap<K, V> {
         self.get(key).unwrap()
     }
 
-    pub fn insert_once(&mut self, key: Idx<K>, value: V) {
-        assert!(self.insert(key, value).is_none());
-    }
-
     pub fn insert(&mut self, key: Idx<K>, value: V) -> Option<V> {
         match self.items.get_mut(key.idx()) {
             Some(v) => v.replace(value),
@@ -84,10 +80,6 @@ impl<K, V> IndexMap<K, V> {
                 v.as_mut().unwrap()
             }
         }
-    }
-
-    pub fn reserve(&mut self, capacity: usize) {
-        self.items.resize_with(self.items.len() + capacity, || None);
     }
 
     #[expect(dead_code)] // Logically part of the API

@@ -18,10 +18,16 @@ use std::time::Duration;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_build::source_db::LiveSourceDatabase;
 use pyrefly_build::source_db::ModuleEnumerator;
 use pyrefly_build::source_db::SourceDatabase;
 use pyrefly_build::source_db::map_db::MapDatabase;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
@@ -29,6 +35,8 @@ use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::sys_info::PythonPlatform;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::class::Class;
+use pyrefly_types::types::Type;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::events::CategorizedEvents;
@@ -48,18 +56,12 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyExport;
 use crate::binding::binding::KeyTParams;
 use crate::commands::config_finder::default_config_finder;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::error_kind::ErrorKind;
-use crate::config::error_kind::Severity;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::Error;
 use crate::error::error::print_errors;
 use crate::lsp::non_wasm::module_helpers::handle_from_module_path;
 use crate::lsp::wasm::hover::get_hover;
 use crate::module::bundled::BundledStub;
 use crate::module::bundled::set_readonly;
-use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
 use crate::module::finder::find_import;
 use crate::module::typeshed::typeshed;
@@ -72,8 +74,6 @@ use crate::state::state::State;
 use crate::state::state::Transaction;
 use crate::test::util::TestEnv;
 use crate::tsp::type_conversion::resolve_export_location;
-use crate::types::class::Class;
-use crate::types::types::Type;
 
 #[test]
 fn test_private_module_wildcard_visibility_changes() {
@@ -498,6 +498,110 @@ fn test_fallback_search_path_relative_import_emits_dedicated_diagnostic() {
         errors[0]
             .msg()
             .contains("not found on the search path or the site package path")
+    );
+}
+
+/// Checks the files at `checked` in a project made of `files`, and returns its errors as
+/// `path:line: message`, sorted.
+fn project_errors(files: &[(&str, &str)], checked: &[&str]) -> Vec<String> {
+    let tdir = TempDir::new().unwrap();
+    let root = tdir.path();
+    for (path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let (mut config, _) = ConfigFile::from_file(&root.join(ConfigFile::PYPROJECT_FILE_NAME));
+    config.python_environment.set_empty_to_default();
+    config.interpreters.skip_interpreter_query = true;
+    config.configure();
+    let config = ArcId::new(config);
+    let handles =
+        checked.map(|path| config.handle_from_module_path(ModulePath::filesystem(root.join(path))));
+    let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+    let mut transaction = state.new_transaction(Require::Errors, None);
+
+    transaction.run(&handles, Require::Errors, None);
+    let mut errors = transaction
+        .get_errors(&handles)
+        .collect_display_errors()
+        .map(|e| {
+            format!(
+                "{}:{}: {}",
+                e.path_string_with_fragment(root).replace('\\', "/"),
+                e.display_range().start.line_within_file(),
+                e.msg_header()
+            )
+        });
+    errors.sort();
+    errors
+}
+
+/// A test package beside `src/` keeps its relative imports once the project has a config file.
+/// Absolute imports of it still fail, because its folder is not an import root.
+#[test]
+fn test_relative_import_resolves_outside_import_root() {
+    let errors = project_errors(
+        &[
+            ("pyproject.toml", "[tool.pyrefly]\n"),
+            ("src/mypkg/__init__.py", ""),
+            ("src/mypkg/core.py", "import tests.sub.helpers\n"),
+            ("tests/__init__.py", ""),
+            ("tests/test_b.py", "from .sub.helpers import X\n"),
+            ("tests/sub/__init__.py", ""),
+            ("tests/sub/helpers.py", "X = 1\n"),
+            (
+                "tests/sub/test_a.py",
+                "from .helpers import X\nimport helpers\nimport tests.sub.helpers\n",
+            ),
+        ],
+        &[
+            "src/mypkg/core.py",
+            "tests/test_b.py",
+            "tests/sub/test_a.py",
+        ],
+    );
+
+    assert_eq!(
+        errors,
+        [
+            "src/mypkg/core.py:1: Cannot find module `tests.sub.helpers`",
+            // bug: `from .helpers import X` should resolve to `tests/sub/helpers.py`.
+            // https://github.com/facebook/pyrefly/issues/5594
+            "tests/sub/test_a.py:1: Cannot find module `helpers`",
+            "tests/sub/test_a.py:2: Cannot find module `helpers`",
+            "tests/sub/test_a.py:3: Cannot find module `tests.sub.helpers`",
+            // bug: `from .sub.helpers import X` should resolve to `tests/sub/helpers.py`.
+            "tests/test_b.py:1: Cannot find module `sub.helpers`",
+        ]
+    );
+}
+
+/// The same holds with `enable-fallback-search-path`, which also searches the importing file's
+/// ancestor directories outside any package.
+#[test]
+fn test_relative_import_resolves_outside_import_root_with_fallback_search_path() {
+    let errors = project_errors(
+        &[
+            (
+                "pyproject.toml",
+                "[tool.pyrefly]\nenable-fallback-search-path = true\n",
+            ),
+            ("src/mypkg/__init__.py", ""),
+            ("tests/__init__.py", ""),
+            ("tests/factories.py", "X = 1\n"),
+            ("tests/test_a.py", "from .factories import X\n"),
+        ],
+        &["tests/test_a.py"],
+    );
+
+    assert_eq!(
+        errors,
+        [
+            // bug: `from .factories import X` should resolve to `tests/factories.py`.
+            // https://github.com/facebook/pyrefly/issues/5823
+            "tests/test_a.py:1: Cannot find module `factories`",
+        ]
     );
 }
 

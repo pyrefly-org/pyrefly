@@ -15,7 +15,7 @@ use crate::migration::mypy::util;
 use crate::migration::pyright::PyrightConfig;
 
 /// Configuration option for search path
-pub struct SearchPath;
+pub(crate) struct SearchPath;
 
 impl ConfigOptionMigrater for SearchPath {
     fn migrate_from_mypy(
@@ -51,16 +51,14 @@ impl ConfigOptionMigrater for SearchPath {
         pyrefly_cfg: &mut ConfigFile,
     ) -> anyhow::Result<()> {
         // In pyright, search path is specified in the "extraPaths" field
-        let search_path = match &pyright_cfg.search_path {
-            Some(path) => path,
-            None => return Err(anyhow::anyhow!("No search paths found in pyright config")),
-        };
-        if search_path.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Empty search paths found in pyright config"
-            ));
-        }
-
+        let search_path = pyright_cfg
+            .search_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No search paths found in pyright config"))?;
+        anyhow::ensure!(
+            !search_path.is_empty(),
+            "Empty search paths found in pyright config"
+        );
         pyrefly_cfg.search_path_from_file = search_path.clone();
         Ok(())
     }

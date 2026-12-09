@@ -186,7 +186,8 @@ impl Glob {
 
     /// Create a new `Glob`, with the pattern relative to `root`.
     /// `root` should be an absolute path.
-    pub fn new_with_root(root: &Path, pattern: String) -> anyhow::Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn new_with_root(root: &Path, pattern: String) -> anyhow::Result<Self> {
         Ok(Self::from_base_pattern(Self::pattern_relative_to_root(
             root,
             &Self::base_pattern(pattern)?,
@@ -948,7 +949,7 @@ impl Globs {
 /// 3. `.ignore`: if it exists, behaves similar to `.gitignore`
 /// 4. `.git/info/excludes`: if it exists, behaves similar to `.gitignore`
 #[derive(Debug)]
-pub struct GlobFilter {
+struct GlobFilter {
     excludes: Globs,
     ignores: Vec<Gitignore>,
     ignore_paths: Vec<PathBuf>,
@@ -1007,7 +1008,7 @@ impl GlobFilter {
     /// ignore files will originate from. Typically, this should be your project root.
     /// `hidden_dir_filter` controls whether paths with hidden directory components
     /// (starting with `.`) are excluded.
-    pub fn new(
+    pub(crate) fn new(
         excludes: Globs,
         ignorefile_search_start: Option<&Path>,
         hidden_dir_filter: HiddenDirFilter,
@@ -1027,7 +1028,7 @@ impl GlobFilter {
         }
     }
 
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             excludes: Globs::empty(),
             ignores: vec![],
@@ -1037,7 +1038,7 @@ impl GlobFilter {
         }
     }
 
-    pub fn ignore_files(root: &Path) -> (Vec<Gitignore>, Vec<anyhow::Error>, Vec<PathBuf>) {
+    fn ignore_files(root: &Path) -> (Vec<Gitignore>, Vec<anyhow::Error>, Vec<PathBuf>) {
         let mut errors = vec![];
         let mut ignores = vec![];
         let mut ignore_paths = vec![];
@@ -1096,7 +1097,7 @@ impl GlobFilter {
 
     // Does this path match (either positively or negatively), the `excludes` or ignore
     // files found.
-    pub fn is_excluded(&self, path: &Path) -> bool {
+    pub(crate) fn is_excluded(&self, path: &Path) -> bool {
         self.is_excluded_with_file_type(path, path.is_dir())
     }
 
@@ -1142,7 +1143,7 @@ impl GlobFilter {
     }
 
     /// Get the errors from this glob, replacing them with an empty list.
-    pub fn errors(&mut self) -> Vec<anyhow::Error> {
+    pub(crate) fn errors(&mut self) -> Vec<anyhow::Error> {
         std::mem::take(&mut self.errors)
     }
 }

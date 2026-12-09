@@ -52,7 +52,7 @@ impl fmt::Debug for ModuleNames {
 
 impl ModuleNames {
     /// Read a JSON object mapping file paths, relative to `cwd`, to module names.
-    pub fn load(path: &Path, cwd: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn load(path: &Path, cwd: &Path) -> anyhow::Result<Self> {
         let names: HashMap<String, String> =
             serde_json::from_str(&fs_anyhow::read_to_string(path)?)
                 .with_context(|| format!("Invalid module names file `{}`", path.display()))?;
@@ -86,7 +86,7 @@ impl ModuleNames {
 
     /// The module name of a file, given by its absolute path. A file outside the working
     /// directory is listed by its absolute path.
-    pub fn module_of_path(&self, path: &Path) -> Option<ModuleName> {
+    fn module_of_path(&self, path: &Path) -> Option<ModuleName> {
         let listed = path.strip_prefix(&self.cwd).unwrap_or(path).to_str()?;
         self.module_of_file(&listed.replace('\\', "/"))
     }

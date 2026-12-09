@@ -16,9 +16,13 @@ use enum_iterator::Sequence;
 use parse_display::Display;
 use paste::paste;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::base::ClassDecoratorBehavior;
+use pyrefly_config::base::InferReturnTypes;
+use pyrefly_config::base::RecursionLimitConfig;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::stdlib::Stdlib;
 use pyrefly_util::uniques::UniqueFactory;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::token::Tokens;
@@ -27,9 +31,6 @@ use crate::alt::answers::Answers;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers::Solutions;
 use crate::binding::bindings::Bindings;
-use crate::config::base::ClassDecoratorBehavior;
-use crate::config::base::InferReturnTypes;
-use crate::config::base::RecursionLimitConfig;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
@@ -45,51 +46,50 @@ use crate::state::require::Require;
 use crate::state::state::OldData;
 use crate::state::state::TransactionTimingCounters;
 use crate::state::step_slot::StepSlot;
-use crate::types::stdlib::Stdlib;
 
 /// Context for pysa data extraction during the Solutions step.
-pub struct PysaContext<'a> {
-    pub handle: &'a Handle,
-    pub module_ids: &'a crate::report::pysa::module::ModuleIds,
-    pub stdlib: Arc<Stdlib>,
+pub(crate) struct PysaContext<'a> {
+    pub(crate) handle: &'a Handle,
+    pub(crate) module_ids: &'a crate::report::pysa::module::ModuleIds,
+    pub(crate) stdlib: Arc<Stdlib>,
 }
 
-pub struct Context<'a, Lookup> {
-    pub require: Require,
-    pub module: ModuleName,
-    pub path: &'a ModulePath,
-    pub sys_info: &'a SysInfo,
-    pub memory: &'a MemoryFilesLookup<'a>,
-    pub uniques: &'a UniqueFactory,
-    pub stdlib: &'a Stdlib,
-    pub lookup: &'a Lookup,
-    pub check_unannotated_defs: bool,
-    pub infer_return_types: InferReturnTypes,
-    pub class_decorator_behavior: ClassDecoratorBehavior,
-    pub infer_with_first_use: bool,
-    pub tensor_shapes: bool,
-    pub use_shape_comments_and_stubs: bool,
-    pub strict_callable_subtyping: bool,
-    pub strict_partial_subtyping: bool,
-    pub legacy_overload_expansion: bool,
-    pub legacy_generator_send_type: bool,
-    pub treat_all_caps_as_final: bool,
-    pub infer_param_types_from_docstring: bool,
-    pub reveal_type_qualified_names: bool,
-    pub recursion_limit_config: Option<RecursionLimitConfig>,
+pub(crate) struct Context<'a, Lookup> {
+    pub(crate) require: Require,
+    pub(crate) module: ModuleName,
+    pub(crate) path: &'a ModulePath,
+    pub(crate) sys_info: &'a SysInfo,
+    pub(crate) memory: &'a MemoryFilesLookup<'a>,
+    pub(crate) uniques: &'a UniqueFactory,
+    pub(crate) stdlib: &'a Stdlib,
+    pub(crate) lookup: &'a Lookup,
+    pub(crate) check_unannotated_defs: bool,
+    pub(crate) infer_return_types: InferReturnTypes,
+    pub(crate) class_decorator_behavior: ClassDecoratorBehavior,
+    pub(crate) infer_with_first_use: bool,
+    pub(crate) tensor_shapes: bool,
+    pub(crate) use_shape_comments_and_stubs: bool,
+    pub(crate) strict_callable_subtyping: bool,
+    pub(crate) strict_partial_subtyping: bool,
+    pub(crate) legacy_overload_expansion: bool,
+    pub(crate) legacy_generator_send_type: bool,
+    pub(crate) treat_all_caps_as_final: bool,
+    pub(crate) infer_param_types_from_docstring: bool,
+    pub(crate) reveal_type_qualified_names: bool,
+    pub(crate) recursion_limit_config: Option<RecursionLimitConfig>,
     /// Pysa context for building PysaSolutions during the Solutions step.
-    pub pysa_context: Option<PysaContext<'a>>,
+    pub(crate) pysa_context: Option<PysaContext<'a>>,
     /// Build compact CinderX solutions during the Solutions step.
-    pub cinderx_enabled: bool,
+    pub(crate) cinderx_enabled: bool,
     /// Timing counters for filesystem stat/read latency tracking.
-    pub timing: Option<&'a TransactionTimingCounters>,
+    pub(crate) timing: Option<&'a TransactionTimingCounters>,
 }
 
 /// AST and lexer tokens produced by the same parser invocation.
 /// Tokens are retained at require level `Everything` (i.e. open files in the
 /// LSP) for features such as semantic token highlighting and signature help.
 #[derive(Debug, Dupe, Clone)]
-pub struct ParsedModule {
+pub(crate) struct ParsedModule {
     module: Arc<ModModule>,
     tokens: Option<Arc<Tokens>>,
     errors: ModuleDiagnostics,
@@ -98,7 +98,7 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
-    pub fn new(
+    pub(crate) fn new(
         module: ModModule,
         tokens: Option<Tokens>,
         errors: ModuleDiagnostics,
@@ -112,19 +112,19 @@ impl ParsedModule {
         }
     }
 
-    pub fn module(&self) -> Arc<ModModule> {
+    pub(crate) fn module(&self) -> Arc<ModModule> {
         self.module.dupe()
     }
 
-    pub fn tokens(&self) -> Option<Arc<Tokens>> {
+    pub(crate) fn tokens(&self) -> Option<Arc<Tokens>> {
         self.tokens.dupe()
     }
 
-    pub fn errors(&self) -> &ModuleDiagnostics {
+    pub(crate) fn errors(&self) -> &ModuleDiagnostics {
         &self.errors
     }
 
-    pub fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
+    pub(crate) fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
         self.module_ranges.as_ref()
     }
 }
@@ -138,19 +138,19 @@ impl Deref for ParsedModule {
 }
 
 #[derive(Debug, Default, Dupe, Clone)]
-pub struct Steps {
+pub(crate) struct Steps {
     /// The last step that was computed.
     /// None means no steps have been computed yet.
-    pub last_step: Option<Step>,
-    pub load: Option<Arc<Load>>,
-    pub ast: Option<Arc<ParsedModule>>,
-    pub exports: Option<Arc<Exports>>,
-    pub answers: Option<Arc<Answers>>,
-    pub solutions: Option<Arc<Solutions>>,
+    pub(crate) last_step: Option<Step>,
+    pub(crate) load: Option<Arc<Load>>,
+    pub(crate) ast: Option<Arc<ParsedModule>>,
+    pub(crate) exports: Option<Arc<Exports>>,
+    pub(crate) answers: Option<Arc<Answers>>,
+    pub(crate) solutions: Option<Arc<Solutions>>,
 }
 
 impl Steps {
-    pub fn line_count(&self) -> usize {
+    pub(crate) fn line_count(&self) -> usize {
         self.load
             .as_ref()
             .map_or(0, |load| load.module_info.line_count())
@@ -212,27 +212,27 @@ impl Step {
 /// Atomic storage for `Option<Step>`, using `AtomicU8` with a sentinel
 /// for `None`. Encapsulates the `Step` <-> `u8` encoding.
 #[derive(Debug)]
-pub struct AtomicStep(AtomicU8);
+struct AtomicStep(AtomicU8);
 
 impl AtomicStep {
-    pub fn new(step: Option<Step>) -> Self {
+    pub(crate) fn new(step: Option<Step>) -> Self {
         Self(AtomicU8::new(Self::encode(step)))
     }
 
     /// Acquire-load the current step.
-    pub fn load(&self) -> Option<Step> {
+    pub(crate) fn load(&self) -> Option<Step> {
         Self::decode(self.0.load(Ordering::Acquire))
     }
 
     /// Store a step with the given ordering.
-    pub fn store(&self, step: Option<Step>, order: Ordering) {
+    pub(crate) fn store(&self, step: Option<Step>, order: Ordering) {
         self.0.store(Self::encode(step), order);
     }
 
     /// Store a specific completed step with release ordering.
     /// This is the synchronization point: readers seeing this value
     /// are guaranteed to see the step data stored before this call.
-    pub fn store_completed(&self, step: Step) {
+    fn store_completed(&self, step: Step) {
         self.0.store(step.to_u8(), Ordering::Release);
     }
 
@@ -306,7 +306,7 @@ macro_rules! compute_step {
 /// no guard outlives a borrow of the slot. This invariant lets [`StepSlot::into_inner`] skip the debt
 /// handoff. Do not make these fields public.
 #[derive(Debug)]
-pub struct StepsMut {
+pub(crate) struct StepsMut {
     current_step: AtomicStep,
     load: StepSlot<Load>,
     ast: StepSlot<ParsedModule>,
@@ -317,7 +317,7 @@ pub struct StepsMut {
 
 impl StepsMut {
     /// Create from frozen `Steps`.
-    pub fn from_frozen(steps: &Steps) -> Self {
+    pub(crate) fn from_frozen(steps: &Steps) -> Self {
         Self {
             current_step: AtomicStep::new(steps.last_step),
             load: StepSlot::new(steps.load.dupe()),
@@ -329,7 +329,7 @@ impl StepsMut {
     }
 
     /// Create an empty `StepsMut` with no steps computed.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             current_step: AtomicStep::new(None),
             load: StepSlot::new(None),
@@ -343,7 +343,7 @@ impl StepsMut {
     /// Create a `StepsMut` with pre-computed load data, marking the Load
     /// step as completed. Used by `report_timings` to re-run subsequent
     /// steps without re-doing I/O.
-    pub fn new_loaded(load: Arc<Load>) -> Self {
+    pub(crate) fn new_loaded(load: Arc<Load>) -> Self {
         Self {
             current_step: AtomicStep::new(Some(Step::Load)),
             load: StepSlot::new(Some(load)),
@@ -355,14 +355,14 @@ impl StepsMut {
     }
 
     /// The next step to compute, if any.
-    pub fn next_step(&self) -> Option<Step> {
+    pub(crate) fn next_step(&self) -> Option<Step> {
         match self.current_step.load() {
             None => Some(Step::first()),
             Some(last) => last.next(),
         }
     }
 
-    pub fn line_count(&self) -> usize {
+    pub(crate) fn line_count(&self) -> usize {
         self.load
             .with(|load| load.map_or(0, |load| load.module_info.line_count()))
     }
@@ -377,7 +377,11 @@ impl StepsMut {
     ///
     /// Old data for diffing is stored in `old_*` fields by `reset_for_rebuild()`,
     /// not captured here.
-    pub fn compute<Lookup: LookupExport + LookupAnswer>(&self, step: Step, ctx: &Context<Lookup>) {
+    pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
+        &self,
+        step: Step,
+        ctx: &Context<Lookup>,
+    ) {
         match step {
             Step::Load => compute_step!(self, ctx, load =),
             Step::Ast => compute_step!(self, ctx, ast = load),
@@ -425,7 +429,7 @@ impl StepsMut {
     ///
     /// Every borrowed read is callback-scoped by [`StepSlot::with`], so all
     /// debt-bearing guards have been dropped before `self` can be consumed.
-    pub fn take_and_freeze(self) -> Steps {
+    pub(crate) fn take_and_freeze(self) -> Steps {
         Steps {
             last_step: self.current_step.load(),
             load: self.load.into_inner(),
@@ -437,47 +441,50 @@ impl StepsMut {
     }
 
     /// The last step that completed, if any.
-    pub fn last_step(&self) -> Option<Step> {
+    pub(crate) fn last_step(&self) -> Option<Step> {
         self.current_step.load()
     }
 
-    pub fn get_load(&self) -> Option<Arc<Load>> {
+    pub(crate) fn get_load(&self) -> Option<Arc<Load>> {
         self.load.clone_arc()
     }
 
-    pub fn get_ast(&self) -> Option<Arc<ParsedModule>> {
+    pub(crate) fn get_ast(&self) -> Option<Arc<ParsedModule>> {
         self.ast.clone_arc()
     }
 
-    pub fn get_exports(&self) -> Option<Arc<Exports>> {
+    pub(crate) fn get_exports(&self) -> Option<Arc<Exports>> {
         self.exports.clone_arc()
     }
 
-    pub fn get_answers(&self) -> Option<Arc<Answers>> {
+    pub(crate) fn get_answers(&self) -> Option<Arc<Answers>> {
         self.answers.clone_arc()
     }
 
-    pub fn get_solutions(&self) -> Option<Arc<Solutions>> {
+    pub(crate) fn get_solutions(&self) -> Option<Arc<Solutions>> {
         self.solutions.clone_arc()
     }
 
-    pub fn store_load(&self, load: Option<Arc<Load>>) {
+    pub(crate) fn store_load(&self, load: Option<Arc<Load>>) {
         self.load.store(load);
     }
 
-    pub fn clear_ast(&self) {
+    pub(crate) fn clear_ast(&self) {
         self.ast.store(None);
     }
 
-    pub fn clear_answers(&self) {
+    pub(crate) fn clear_answers(&self) {
         self.answers.store(None);
     }
 
-    pub fn with_answers<R>(&self, f: impl for<'a> FnOnce(Option<&'a Answers>) -> R) -> R {
+    pub(crate) fn with_answers<R>(&self, f: impl for<'a> FnOnce(Option<&'a Answers>) -> R) -> R {
         self.answers.with(f)
     }
 
-    pub fn with_solutions<R>(&self, f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R) -> R {
+    pub(crate) fn with_solutions<R>(
+        &self,
+        f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R,
+    ) -> R {
         self.solutions.with(f)
     }
 }
@@ -489,11 +496,11 @@ impl StepsMut {
 // The steps within this module are all marked `inline(never)` and given
 // globally unique names, so they are much easier to find in the profile.
 impl Step {
-    pub fn first() -> Self {
+    pub(crate) fn first() -> Self {
         Sequence::first().unwrap()
     }
 
-    pub fn last() -> Self {
+    pub(crate) fn last() -> Self {
         Sequence::last().unwrap()
     }
 
@@ -616,7 +623,6 @@ impl Step {
     ) -> Arc<Solutions> {
         let pysa_context = ctx.pysa_context.as_ref().map(|pysa_context| {
             crate::report::pysa::context::ModuleAnswersContext {
-                handle: pysa_context.handle.dupe(),
                 module_id: pysa_context.module_ids.get_from_handle(pysa_context.handle),
                 module_info: load.module_info.dupe(),
                 stdlib: pysa_context.stdlib.dupe(),

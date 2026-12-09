@@ -13,12 +13,23 @@
 
 use std::iter;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::unexpected_keyword;
+use pyrefly_types::class::Class;
 use pyrefly_types::display::TypeDisplayContext;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::shaped_array::IntTupleView;
 use pyrefly_types::shaped_array::is_tuple_carrier_shape_middle;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
@@ -41,21 +52,10 @@ use crate::alt::types::class_metadata::ProtocolMetadata;
 use crate::alt::types::decorated_function::Decorator;
 use crate::alt::types::decorated_function::SpecialDecorator;
 use crate::alt::unwrap::HintRef;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::SubsetError;
-use crate::types::callable::Param;
-use crate::types::callable::Params;
-use crate::types::callable::unexpected_keyword;
-use crate::types::class::Class;
-use crate::types::env::TypeEnv;
-use crate::types::function::FunctionKind;
-use crate::types::literal::Lit;
-use crate::types::tuple::Tuple;
-use crate::types::types::Forallable;
-use crate::types::types::Type;
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Interpret an arbitrary expression as a shape without trusting unvalidated type variables.
@@ -76,7 +76,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.shape_arg_to_int_tuple(ty)
     }
 
-    pub fn call_assert_type(
+    pub(crate) fn call_assert_type(
         &self,
         args: &[Expr],
         keywords: &[Keyword],
@@ -154,7 +154,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// returns keeps the static result faithful to runtime; anything else falls back
     /// to the ordinary `int` typing, which also emits the `Sized` error when the
     /// argument has no `__len__`.
-    pub fn call_len(
+    pub(crate) fn call_len(
         &self,
         args: &[CallArg],
         callee_ty: Type,
@@ -206,7 +206,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Refine a literal-name `getattr` call when attribute lookup succeeds without errors.
-    pub fn call_getattr(
+    pub(crate) fn call_getattr(
         &self,
         obj_arg: CallValue,
         attr_name: &Name,
@@ -259,7 +259,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn call_reveal_type(
+    pub(crate) fn call_reveal_type(
         &self,
         args: &[Expr],
         keywords: &[Keyword],
@@ -310,7 +310,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ret
     }
 
-    pub fn call_assert_shape(
+    pub(crate) fn call_assert_shape(
         &self,
         callee_ty: &Type,
         args: &[Expr],
@@ -435,7 +435,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Handle `TypeForm(expr)` — validates the argument is a valid type expression
     /// and returns `TypeForm[T]` where `T` is the resolved type.
-    pub fn call_typeform(
+    pub(crate) fn call_typeform(
         &self,
         args: &[Expr],
         keywords: &[Keyword],
@@ -475,7 +475,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// (ignoring corner cases like special forms and forward references).
     /// The actual definition has additional overloads to accommodate said corner
     /// cases, with imprecise return types, which is why we need to hard-code this.
-    pub fn call_typing_cast(
+    pub(crate) fn call_typing_cast(
         &self,
         args: &[Expr],
         keywords: &[Keyword],
@@ -728,7 +728,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn call_isinstance(
+    pub(crate) fn call_isinstance(
         &self,
         obj: &Expr,
         class_or_tuple: &Expr,
@@ -738,7 +738,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.heap.mk_class_type(self.stdlib.bool().clone())
     }
 
-    pub fn call_issubclass(
+    pub(crate) fn call_issubclass(
         &self,
         cls: &Expr,
         class_or_tuple: &Expr,
@@ -887,13 +887,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         }
                     }
                 }
-            } else if contains_subscript
-                && (matches!(&class_info_ty, Type::SpecializedClassDef(_))
-                    || matches!(&class_info_ty, Type::Type(f) if matches!(&**f, Type::ClassType(cls) if !cls.targs().is_empty())))
+            } else if matches!(&class_info_ty, Type::SpecializedClassDef(_))
+                || (contains_subscript
+                    && matches!(&class_info_ty, Type::Type(f) if matches!(&**f, Type::ClassType(cls) if !cls.targs().is_empty())))
             {
-                // If the raw expression contains something that structurally looks like `A[T]` and
-                // part of the expression resolves to a parameterized class type, then we likely have a
-                // literal parameterized type, which is a runtime exception.
+                // `SpecializedClassDef` is a runtime error here whether it is written inline or
+                // reached through an alias. A `type[C[T]]` value may be a plain class object at
+                // runtime, so we report it only when the raw expression looks like `A[T]`.
                 self.error(
                     errors,
                     range,
@@ -1052,7 +1052,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Returns the list of types passed as the second argument to `isinstance` or `issubclass`.
-    pub fn as_class_info(&self, ty: Type) -> Vec<Type> {
+    pub(crate) fn as_class_info(&self, ty: Type) -> Vec<Type> {
         fn f<Ans: LookupAnswer>(
             me: &AnswersSolver<'_, '_, Ans>,
             t: Type,
@@ -1115,7 +1115,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// If this call applies a decorator with known typing effects to a function, returns the
     /// decorated function. Reports a call that applies `final` to a class, since only `@final`
     /// used as a decorator marks a class as final.
-    pub fn maybe_apply_function_decorator(
+    pub(crate) fn maybe_apply_function_decorator(
         &self,
         callee: &Type,
         args: &[CallArg],

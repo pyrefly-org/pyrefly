@@ -16,10 +16,13 @@ use parse_display::Display;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::class::ClassDefId;
+use pyrefly_types::type_info::JoinStyle;
 use pyrefly_util::suggest::Candidate;
 use pyrefly_util::suggest::Search;
 use pyrefly_util::suggest::char_mask;
@@ -33,7 +36,6 @@ use ruff_python_ast::Identifier;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtReturn;
 use ruff_python_ast::name::Name;
-use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::Hashed;
@@ -91,14 +93,11 @@ use crate::export::definitions::Definitions;
 use crate::export::definitions::MutableCaptureKind;
 use crate::export::exports::LookupExport;
 use crate::export::special::SpecialExport;
-use crate::module::module_info::ModuleInfo;
-use crate::types::class::ClassDefId;
-use crate::types::type_info::JoinStyle;
 
 /// The result of looking up a name in the current scope stack for a read
 /// operation.
 #[derive(Debug)]
-pub enum NameReadInfo {
+pub(crate) enum NameReadInfo {
     /// A normal key bound in the current flow. The key is always already in the bindings table.
     ///
     /// I may be "possibly uninitialized", meaning there is some upstream branching control
@@ -168,22 +167,22 @@ pub(crate) fn builtin_module_for_name(
 
 /// The result of a successful lookup of a name for a write operation.
 #[derive(Debug)]
-pub struct NameWriteInfo {
+pub(crate) struct NameWriteInfo {
     /// The annotation associated with this name in the current scope stack, if
     /// any. Used both for contextual typing and because write operations must
     /// have values assignable to the annotated type.
-    pub annotation: Option<Idx<KeyAnnotation>>,
+    pub(crate) annotation: Option<Idx<KeyAnnotation>>,
     /// If this name has multiple assignments - in which case we need to create an
     /// `Anywhere` binding and record each assignment in it's Phi binding - this is
     /// the text range used for the `Anywhere`.
     ///
     /// If this name only has one assignment, we will skip the `Anywhere` as
     /// an optimization, and this field will be `None`.
-    pub anywhere_range: Option<TextRange>,
+    pub(crate) anywhere_range: Option<TextRange>,
 }
 
 #[derive(Clone, Debug)]
-pub enum MutableCaptureError {
+pub(crate) enum MutableCaptureError {
     /// We can't find the name at all
     NotFound,
     /// We expected the name to be in an enclosing, non-global scope, but it's not
@@ -195,7 +194,7 @@ pub enum MutableCaptureError {
 }
 
 impl MutableCaptureError {
-    pub fn message(&self, name: &Identifier) -> String {
+    pub(crate) fn message(&self, name: &Identifier) -> String {
         match self {
             Self::NotFound => format!("Could not find name `{name}`"),
             Self::NonlocalScope => {
@@ -216,18 +215,18 @@ impl MutableCaptureError {
 /// Value and narrow information for a captured variable from an outer scope.
 /// Returned by `Scopes::outer_capture_info`.
 #[derive(Default)]
-pub struct OuterCaptureInfo {
+pub(crate) struct OuterCaptureInfo {
     /// The flow value idx from the nearest enclosing local scope, if the
     /// variable is not reassigned after the function definition.
-    pub value_idx: Option<FlowIdx>,
+    pub(crate) value_idx: Option<FlowIdx>,
     /// The narrow idx, if the outer scope has an active type-guard narrow
     /// and the variable is not reassigned after the function definition.
-    pub narrow_idx: Option<FlowIdx>,
+    pub(crate) narrow_idx: Option<FlowIdx>,
 }
 
 /// A name defined in a module, which needs to be convertible to an export.
 #[derive(Debug)]
-pub enum Exportable {
+pub(crate) enum Exportable {
     /// The typical case: this name has key `Key` in the flow at the end of
     /// the module, and may or may not be annotated.
     Initialized(Idx<Key>, Option<Idx<KeyAnnotation>>),
@@ -536,7 +535,7 @@ impl Static {
     fn stmts(
         &mut self,
         x: &[Stmt],
-        module_info: &ModuleInfo,
+        module_info: &Module,
         top_level: bool,
         lookup: &dyn LookupExport,
         sys_info: SysInfo,
@@ -650,7 +649,7 @@ impl Static {
 /// by an enclosing `with`: `__exit__` also runs for `return`/`break`/`continue`, but
 /// its return value is ignored, so those always leave the `with`.
 #[derive(Copy, Clone, Debug)]
-pub enum TerminationKind {
+pub(crate) enum TerminationKind {
     /// A `raise`, or a call that raises (e.g. `sys.exit()`).
     Raise,
     /// A `return`, `break`, or `continue`.
@@ -669,7 +668,7 @@ impl TerminationKind {
 
 /// Flow-sensitive information about a name.
 #[derive(Default, Clone, Debug)]
-pub struct Flow {
+pub(crate) struct Flow {
     info: SmallMap<Name, FlowInfo>,
     /// Pairs for which the current flow excludes both values being `None`.
     excluded_none_pairs: ExcludedNonePairs,
@@ -748,22 +747,23 @@ impl Flow {
 
 /// Copy new or newly-initialized entries from `source` into `target`.
 /// Entries absent from `target` are inserted; entries present but uninitialized
-/// are overwritten when `source` has an initialized binding.
-fn propagate_new_flow_entries(
-    source: &SmallMap<Name, FlowInfo>,
-    target: &mut SmallMap<Name, FlowInfo>,
-) {
-    for (name, info) in source.iter() {
-        if let Some(existing) = target.get(name) {
+/// are overwritten when `source` has an initialized binding. The `None` exclusions
+/// of `target` keep only those that `source` also has.
+fn propagate_new_flow_entries(source: &Flow, target: &mut Flow) {
+    for (name, info) in source.info.iter() {
+        if let Some(existing) = target.info.get(name) {
             if existing.initialized() == InitializationStatus::Uninitialized
                 && info.initialized() != InitializationStatus::Uninitialized
             {
-                target.insert(name.clone(), info.clone());
+                target.info.insert(name.clone(), info.clone());
             }
         } else {
-            target.insert(name.clone(), info.clone());
+            target.info.insert(name.clone(), info.clone());
         }
     }
+    target.excluded_none_pairs = ExcludedNonePairs::intersection(
+        [&target.excluded_none_pairs, &source.excluded_none_pairs].into_iter(),
+    );
 }
 
 /// Bound names can accumulate facet narrows from long assignment chains (e.g. huge
@@ -796,7 +796,7 @@ struct FlowInfo {
 /// `name` is initialized whenever `test` holds for `guard`, as long as `guard` still has
 /// the value `guard_value`.
 #[derive(Debug, Clone)]
-pub struct GuardedInitialization {
+pub(crate) struct GuardedInitialization {
     guard: Name,
     test: AtomicNarrowOp,
     guard_value: FlowIdx,
@@ -842,7 +842,7 @@ struct FlowValue {
 
 /// A loop, whose head every name entering it shares (see `FlowIdx::LoopHead`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LoopHeadId(u32);
+pub(crate) struct LoopHeadId(u32);
 
 /// The head of a loop: its range, and the keys of the phis made there so far, by name.
 #[derive(Debug, Clone)]
@@ -857,7 +857,7 @@ struct LoopHead {
 /// only when something uses the value (`BindingsBuilder::flow_idx_key`), and bound when the loop
 /// ends, so a name the loop body neither uses nor changes costs no key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FlowIdx {
+pub(crate) enum FlowIdx {
     Key(Idx<Key>),
     LoopHead(LoopHeadId),
 }
@@ -865,7 +865,7 @@ pub enum FlowIdx {
 impl FlowIdx {
     /// The key of a value that cannot be a loop head: a flow has a loop-head value only while
     /// its loop is open, so the flows that outlive binding have none.
-    pub fn after_loops(self) -> Idx<Key> {
+    fn after_loops(self) -> Idx<Key> {
         match self {
             Self::Key(idx) => idx,
             Self::LoopHead(_) => unreachable!("a loop-head value outlived its loop"),
@@ -973,7 +973,7 @@ impl FlowInfo {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum FlowStyle {
+pub(crate) enum FlowStyle {
     /// Not one of the styles below.
     Other,
     /// I am a name defined by an Assign or AnnAssign in a class body.
@@ -1138,7 +1138,7 @@ impl FlowStyle {
 
     // Transform uninitialized flow styles to FlowStyle::Other
     // This lets us assume captured variables exist in nested scopes
-    pub fn assume_initialized(self) -> Self {
+    pub(crate) fn assume_initialized(self) -> Self {
         match self {
             FlowStyle::Import(..)
             | FlowStyle::ImportAs(_)
@@ -1160,7 +1160,7 @@ impl FlowStyle {
     ///
     /// This is the entry point for deciding whether a same-scope assignment
     /// should be bound as a receiver-constrained `NameAssign`.
-    pub fn canonical_class_receiver_idx(&self) -> Option<Idx<Key>> {
+    pub(crate) fn canonical_class_receiver_idx(&self) -> Option<Idx<Key>> {
         match self {
             FlowStyle::ClassDef { class_idx, .. } => Some(*class_idx),
             _ => None,
@@ -1178,20 +1178,20 @@ impl FlowStyle {
 /// This is used in bindings code, but the solver depends on the invariant that all these
 /// indexes, which get stored in various Binding nodes, must be valid.
 #[derive(Debug, Clone)]
-pub struct ClassIndices {
-    pub def_index: ClassDefId,
+pub(crate) struct ClassIndices {
+    pub(crate) def_index: ClassDefId,
     /// Which of the classes with the same path the class is, in source order.
-    pub path_index: u32,
-    pub class_idx: Idx<KeyClass>,
-    pub class_object_idx: Idx<Key>,
-    pub base_type_idx: Idx<KeyClassBaseType>,
-    pub metadata_idx: Idx<KeyClassMetadata>,
-    pub mro_idx: Idx<KeyClassMro>,
-    pub disjoint_base_idx: Idx<KeyClassDisjointBase>,
-    pub synthesized_fields_idx: Idx<KeyClassSynthesizedFields>,
-    pub variance_idx: Idx<KeyVariance>,
-    pub class_checks_idx: Idx<KeyClassChecks>,
-    pub abstract_class_check_idx: Idx<KeyAbstractClassCheck>,
+    pub(crate) path_index: u32,
+    pub(crate) class_idx: Idx<KeyClass>,
+    pub(crate) class_object_idx: Idx<Key>,
+    pub(crate) base_type_idx: Idx<KeyClassBaseType>,
+    pub(crate) metadata_idx: Idx<KeyClassMetadata>,
+    pub(crate) mro_idx: Idx<KeyClassMro>,
+    pub(crate) disjoint_base_idx: Idx<KeyClassDisjointBase>,
+    pub(crate) synthesized_fields_idx: Idx<KeyClassSynthesizedFields>,
+    pub(crate) variance_idx: Idx<KeyVariance>,
+    pub(crate) class_checks_idx: Idx<KeyClassChecks>,
+    pub(crate) abstract_class_check_idx: Idx<KeyAbstractClassCheck>,
 }
 
 #[derive(Clone, Debug)]
@@ -1209,7 +1209,7 @@ struct ScopeClass {
 }
 
 impl ScopeClass {
-    pub fn new(
+    pub(crate) fn new(
         name: Identifier,
         indices: ClassIndices,
         has_protocol_base: bool,
@@ -1228,7 +1228,7 @@ impl ScopeClass {
         }
     }
 
-    pub fn add_attributes_defined_by_method(
+    fn add_attributes_defined_by_method(
         &mut self,
         method_name: Name,
         attributes: SmallMap<Name, MethodAttribute>,
@@ -1258,7 +1258,7 @@ impl ScopeClass {
     /// established before unrecognized helper methods are processed. This ensures both
     /// that we don't produce unnecessary errors about attributes implicitly defined in
     /// unrecognized methods, and that constructors take precedence.
-    pub fn method_defined_attributes(
+    fn method_defined_attributes(
         self,
     ) -> impl Iterator<Item = (Hashed<Name>, MethodThatSetsAttr, MethodAttribute)> {
         Self::iter_attributes(self.attributes_from_recognized_methods, true).chain(
@@ -1312,41 +1312,41 @@ fn is_test_setup_method(method_name: &Name) -> bool {
 /// Things we collect from inside a function.
 /// The boolean flag is set when we know for sure the statement is definitely unreachable.
 #[derive(Default, Clone, Debug)]
-pub struct YieldsAndReturns {
+pub(crate) struct YieldsAndReturns {
     /// Each return's key, statement, reachability, and narrowed parameters.
-    pub returns: Vec<(Idx<Key>, StmtReturn, bool, Box<[Idx<Key>]>)>,
-    pub yields: Vec<(Idx<KeyYield>, ExprYield, bool)>,
-    pub yield_froms: Vec<(Idx<KeyYieldFrom>, ExprYieldFrom, bool)>,
+    pub(crate) returns: Vec<(Idx<Key>, StmtReturn, bool, Box<[Idx<Key>]>)>,
+    pub(crate) yields: Vec<(Idx<KeyYield>, ExprYield, bool)>,
+    pub(crate) yield_froms: Vec<(Idx<KeyYieldFrom>, ExprYieldFrom, bool)>,
     /// Whether this function syntactically contains `yield` or `yield from`.
     /// Python determines generator status at compile time regardless of
     /// reachability, so this is set even for yields inside dead code like
     /// `if False:`. The `yields`/`yield_froms` vectors may be empty when this
     /// is true, because dead-code branches are not traversed during binding.
-    pub is_generator: bool,
+    pub(crate) is_generator: bool,
 }
 
 #[derive(Clone, Debug)]
-pub struct InstanceAttribute {
-    pub values: Vec<ExprOrBinding>,
-    pub annotation: Option<Idx<KeyAnnotation>>,
-    pub range: TextRange,
-    pub receiver_kind: MethodSelfKind,
+pub(crate) struct InstanceAttribute {
+    pub(crate) values: Vec<ExprOrBinding>,
+    pub(crate) annotation: Option<Idx<KeyAnnotation>>,
+    pub(crate) range: TextRange,
+    pub(crate) receiver_kind: MethodSelfKind,
     /// Whether some write assigns a value, rather than only annotating the attribute.
-    pub has_value: bool,
+    pub(crate) has_value: bool,
     /// A definition in the method's own body, rather than in a nested function body.
-    pub defined_in_method_body: bool,
+    pub(crate) defined_in_method_body: bool,
 }
 
 /// An attribute assigned in a method, with its initialization at the end of the method.
 #[derive(Clone, Debug)]
-pub struct MethodAttribute {
-    pub attribute: InstanceAttribute,
-    pub initialized: InitializationStatus,
+pub(crate) struct MethodAttribute {
+    pub(crate) attribute: InstanceAttribute,
+    pub(crate) initialized: InitializationStatus,
 }
 
 /// Attribute initialization combined over the reachable `return`s of a method.
 #[derive(Clone, Debug)]
-pub struct ReturnAttributeInitialization {
+pub(crate) struct ReturnAttributeInitialization {
     attributes: SmallMap<Name, InitializationStatus>,
     /// The status of every attribute absent from `attributes`.
     unlisted: InitializationStatus,
@@ -1421,7 +1421,6 @@ struct ScopeMethod {
     return_attribute_initialization: ReturnAttributeInitialization,
     parameters: SmallMap<Name, ParameterUsage>,
     yields_and_returns: YieldsAndReturns,
-    is_async: bool,
     receiver_kind: MethodSelfKind,
 }
 
@@ -1430,7 +1429,6 @@ struct ScopeFunction {
     name: Identifier,
     parameters: SmallMap<Name, ParameterUsage>,
     yields_and_returns: YieldsAndReturns,
-    is_async: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1456,36 +1454,35 @@ struct VariableUsage {
 }
 
 #[derive(Clone, Debug)]
-pub struct UnusedParameter {
-    pub name: Name,
-    pub range: TextRange,
+pub(crate) struct UnusedParameter {
+    pub(crate) name: Name,
+    pub(crate) range: TextRange,
 }
 
 #[derive(Clone, Debug)]
-pub struct UnusedImport {
-    pub name: Name,
-    pub range: TextRange,
+pub(crate) struct UnusedImport {
+    pub(crate) name: Name,
+    pub(crate) range: TextRange,
 }
 
 #[derive(Clone, Debug)]
-pub struct UnusedVariable {
-    pub name: Name,
-    pub range: TextRange,
+pub(crate) struct UnusedVariable {
+    pub(crate) name: Name,
+    pub(crate) range: TextRange,
 }
 
 impl ScopeFunction {
-    fn new(name: Identifier, is_async: bool) -> Self {
+    fn new(name: Identifier) -> Self {
         Self {
             name,
             parameters: SmallMap::new(),
             yields_and_returns: Default::default(),
-            is_async,
         }
     }
 }
 
 impl ScopeMethod {
-    fn new(name: Identifier, is_async: bool) -> Self {
+    fn new(name: Identifier) -> Self {
         Self {
             name,
             self_name: None,
@@ -1495,7 +1492,6 @@ impl ScopeMethod {
             return_attribute_initialization: Default::default(),
             parameters: SmallMap::new(),
             yields_and_returns: Default::default(),
-            is_async,
             receiver_kind: MethodSelfKind::Instance,
         }
     }
@@ -1510,9 +1506,7 @@ enum ScopeKind {
         class_scope: bool,
     },
     Class(ScopeClass),
-    Comprehension {
-        is_generator: bool,
-    },
+    Comprehension,
     Function(ScopeFunction),
     Method(ScopeMethod),
     Module,
@@ -1520,7 +1514,7 @@ enum ScopeKind {
 }
 
 #[derive(Clone, Debug, Display, Copy)]
-pub enum LoopExit {
+pub(crate) enum LoopExit {
     #[display("break")]
     Break,
     #[display("continue")]
@@ -1550,7 +1544,7 @@ struct Loop {
 }
 
 impl Loop {
-    pub fn new(
+    pub(crate) fn new(
         base: Flow,
         head: LoopHeadId,
         finally_depth: usize,
@@ -1572,7 +1566,7 @@ impl Loop {
 /// Represents forks in control flow that contain branches. Used to
 /// control how the final flow from merging branches behaves.
 #[derive(Clone, Debug)]
-pub struct Fork {
+struct Fork {
     /// The Flow that was live at the top of the fork
     base: Flow,
     /// The flow resulting from branches of the fork
@@ -1611,7 +1605,7 @@ struct FinallyExits {
 
 /// The flows at the start of a `finally` body whose `try` statement has flows that left it
 /// early. See [`Scopes::finish_finally`].
-pub struct FinallyStart {
+pub(crate) struct FinallyStart {
     /// The flow that reached the end of the `try` statement.
     normal: Flow,
     /// The flow that the `finally` body starts from, which merges `normal` with the flows that
@@ -1623,12 +1617,12 @@ pub struct FinallyStart {
 
 /// What a `finally` body assigns, which decides what the code after its `try` statement takes
 /// from the end of that body.
-pub struct FinallyWrites {
+pub(crate) struct FinallyWrites {
     /// The names it assigns.
-    pub names: SmallSet<Name>,
+    pub(crate) names: SmallSet<Name>,
     /// The names whose attributes or items it assigns, with those attributes, or `None` if it
     /// assigns an item of the name.
-    pub facets: SmallMap<Name, Option<SmallSet<Name>>>,
+    pub(crate) facets: SmallMap<Name, Option<SmallSet<Name>>>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1699,7 +1693,7 @@ impl<'a, I: Iterator<Item = (usize, &'a Scope)>> Iterator for ScopeViews<I> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Scope {
+pub(crate) struct Scope {
     range: TextRange,
     /// Things that are defined in this scope, statically, e.g. `x = 1` or `def f():`.
     /// Populated at the beginning before entering the scope.
@@ -1822,7 +1816,7 @@ impl Scope {
         });
     }
 
-    pub fn annotation(range: TextRange, class_scope: bool) -> Self {
+    pub(crate) fn annotation(range: TextRange, class_scope: bool) -> Self {
         Self::new(
             range,
             FlowBarrier::AllowFlowChecked,
@@ -1830,11 +1824,11 @@ impl Scope {
         )
     }
 
-    pub fn type_alias(range: TextRange) -> Self {
+    pub(crate) fn type_alias(range: TextRange) -> Self {
         Self::new(range, FlowBarrier::AllowFlowChecked, ScopeKind::TypeAlias)
     }
 
-    pub fn class_body(
+    pub(crate) fn class_body(
         range: TextRange,
         indices: ClassIndices,
         name: Identifier,
@@ -1853,34 +1847,34 @@ impl Scope {
         )
     }
 
-    pub fn comprehension(range: TextRange, is_generator: bool) -> Self {
+    pub(crate) fn comprehension(range: TextRange) -> Self {
         Self::new(
             range,
             FlowBarrier::AllowFlowChecked,
-            ScopeKind::Comprehension { is_generator },
+            ScopeKind::Comprehension,
         )
     }
 
-    pub fn function(range: TextRange, name: Identifier, is_async: bool) -> Self {
+    pub(crate) fn function(range: TextRange, name: Identifier) -> Self {
         Self::new(
             range,
             FlowBarrier::BlockFlow,
-            ScopeKind::Function(ScopeFunction::new(name, is_async)),
+            ScopeKind::Function(ScopeFunction::new(name)),
         )
     }
-    pub fn lambda(range: TextRange, name: Identifier, is_async: bool) -> Self {
+    pub(crate) fn lambda(range: TextRange, name: Identifier) -> Self {
         Self::new(
             range,
             FlowBarrier::AllowFlowUnchecked,
-            ScopeKind::Function(ScopeFunction::new(name, is_async)),
+            ScopeKind::Function(ScopeFunction::new(name)),
         )
     }
 
-    pub fn method(range: TextRange, name: Identifier, is_async: bool) -> Self {
+    pub(crate) fn method(range: TextRange, name: Identifier) -> Self {
         Self::new(
             range,
             FlowBarrier::BlockFlow,
-            ScopeKind::Method(ScopeMethod::new(name, is_async)),
+            ScopeKind::Method(ScopeMethod::new(name)),
         )
     }
 
@@ -2004,14 +1998,14 @@ impl ScopeTreeNode {
 
 /// The receiver, source identifier and receiver policy of a method attribute assignment.
 pub(crate) struct SelfAttrAssignTarget<'a> {
-    pub receiver: &'a Expr,
-    pub name: &'a Identifier,
-    pub instance_only: bool,
+    pub(crate) receiver: &'a Expr,
+    pub(crate) name: &'a Identifier,
+    pub(crate) instance_only: bool,
 }
 
 /// Scopes keep track of the current stack of the scopes we are in.
 #[derive(Clone, Debug)]
-pub struct Scopes {
+pub(crate) struct Scopes {
     scopes: Vec1<ScopeTreeNode>,
     /// When `keep_scope_tree` flag is on, the stack will maintain a tree of all the scopes
     /// throughout the program, even if the scope has already been popped. This is useful
@@ -2027,7 +2021,7 @@ pub struct Scopes {
 }
 
 impl Scopes {
-    pub fn module(range: TextRange, keep_scope_tree: bool, is_interface: bool) -> Self {
+    pub(crate) fn module(range: TextRange, keep_scope_tree: bool, is_interface: bool) -> Self {
         let module_scope = Scope::module(range);
         Self {
             scopes: Vec1::new(ScopeTreeNode {
@@ -2054,14 +2048,14 @@ impl Scopes {
         LoopHeadId((self.loop_heads.len() - 1) as u32)
     }
 
-    pub fn clone_current_flow(&self) -> Flow {
+    pub(crate) fn clone_current_flow(&self) -> Flow {
         self.current().flow.clone()
     }
 
     /// Returns names that are implicit captures in the current scope:
     /// read in the body but not locally defined (not in static definitions).
     /// Parameters are excluded because they are in static definitions.
-    pub fn implicit_capture_names(&self) -> SmallSet<Name> {
+    pub(crate) fn implicit_capture_names(&self) -> SmallSet<Name> {
         let scope = self.current();
         scope
             .implicit_captures
@@ -2072,7 +2066,7 @@ impl Scopes {
     }
 
     /// True if the first non-class scope defining this name is the module scope.
-    pub fn is_defined_at_module_scope(&self, name: &Name) -> bool {
+    pub(crate) fn is_defined_at_module_scope(&self, name: &Name) -> bool {
         for node in self.scopes.iter().rev() {
             let scope = &node.scope;
             if matches!(scope.kind, ScopeKind::Class(_)) {
@@ -2086,7 +2080,7 @@ impl Scopes {
     }
 
     /// The range of the current (innermost) scope.
-    pub fn current_scope_range(&self) -> TextRange {
+    pub(crate) fn current_scope_range(&self) -> TextRange {
         self.current().range
     }
 
@@ -2117,7 +2111,7 @@ impl Scopes {
     ///   type-guard narrow (isinstance, is not None, etc.). Propagated from
     ///   any scope, including module scope, so that module-level guards like
     ///   `if x is None: raise` are visible inside nested functions.
-    pub fn outer_capture_info(
+    pub(crate) fn outer_capture_info(
         &self,
         name: Hashed<&Name>,
         inner_fn_range: TextRange,
@@ -2149,7 +2143,7 @@ impl Scopes {
         OuterCaptureInfo::default()
     }
 
-    pub fn in_class_body(&self) -> bool {
+    pub(crate) fn in_class_body(&self) -> bool {
         match self.current().kind {
             ScopeKind::Class(_) => true,
             _ => false,
@@ -2157,7 +2151,7 @@ impl Scopes {
     }
 
     /// Receiver inference must not mutate a definition shared with another control-flow path.
-    pub fn in_unconditional_class_body(&self) -> bool {
+    pub(crate) fn in_unconditional_class_body(&self) -> bool {
         self.in_class_body()
             && self.current().forks.is_empty()
             && self.current().loops.is_empty()
@@ -2167,7 +2161,7 @@ impl Scopes {
 
     /// Annotation-like scopes preserve eager class receiver bookkeeping. Function
     /// and comprehension bodies are barriers, just as they are for class-name lookup.
-    pub(super) fn classmethod_receivers(&self) -> Option<&ClassmethodReceiverState> {
+    pub(crate) fn classmethod_receivers(&self) -> Option<&ClassmethodReceiverState> {
         for scope in self.iter_rev() {
             match &scope.kind {
                 ScopeKind::Class(class) => return class.classmethod_receivers.as_deref(),
@@ -2178,7 +2172,7 @@ impl Scopes {
         None
     }
 
-    pub(super) fn classmethod_receivers_mut(
+    pub(crate) fn classmethod_receivers_mut(
         &mut self,
     ) -> Option<&mut Option<Box<ClassmethodReceiverState>>> {
         for scope in self.iter_rev_mut() {
@@ -2191,7 +2185,11 @@ impl Scopes {
         None
     }
 
-    pub fn mark_method_as_classmethod(&mut self, method_name: &Name, method_range: TextRange) {
+    pub(crate) fn mark_method_as_classmethod(
+        &mut self,
+        method_name: &Name,
+        method_range: TextRange,
+    ) {
         let ScopeKind::Class(class_scope) = &mut self.current_mut().kind else {
             unreachable!("a reassigned classmethod is only marked in a class body")
         };
@@ -2210,7 +2208,7 @@ impl Scopes {
     }
 
     /// The `ClassDefId` of the current class body, if the innermost scope is one.
-    pub fn current_class_def_index(&self) -> Option<ClassDefId> {
+    pub(crate) fn current_class_def_index(&self) -> Option<ClassDefId> {
         match &self.current().kind {
             ScopeKind::Class(c) => Some(c.indices.def_index),
             _ => None,
@@ -2219,17 +2217,17 @@ impl Scopes {
 
     /// The `ClassDefId` that owns a bare name written in the current class body.
     /// Global and nonlocal captures belong to another scope, not to this class.
-    pub fn current_class_field_owner(&self, name: &Name) -> Option<ClassDefId> {
+    pub(crate) fn current_class_field_owner(&self, name: &Name) -> Option<ClassDefId> {
         let class_index = self.current_class_def_index()?;
         (!self.is_mutable_capture(name)).then_some(class_index)
     }
 
     /// The flow keys of the current function's parameters that are currently narrowed.
-    pub fn narrowed_parameters(&self) -> Box<[Idx<Key>]> {
+    pub(crate) fn narrowed_parameters(&self) -> Box<[Idx<Key>]> {
         self.current().narrowed_parameters()
     }
 
-    pub fn in_function_scope(&self) -> bool {
+    pub(crate) fn in_function_scope(&self) -> bool {
         self.iter_rev()
             .any(|scope| matches!(scope.kind, ScopeKind::Function(_) | ScopeKind::Method(_)))
     }
@@ -2269,7 +2267,7 @@ impl Scopes {
         ctx
     }
 
-    pub fn current_static_contains(&self, name: &Name) -> bool {
+    pub(crate) fn current_static_contains(&self, name: &Name) -> bool {
         self.current().stat.0.contains_key(name)
     }
 
@@ -2297,12 +2295,12 @@ impl Scopes {
     }
 
     /// Enter a with block.
-    pub fn enter_with(&mut self) {
+    pub(crate) fn enter_with(&mut self) {
         self.current_mut().with_may_raise.push(false);
     }
 
     /// Exit a with block and return whether an operation in its body may have raised.
-    pub fn exit_with(&mut self) -> bool {
+    pub(crate) fn exit_with(&mut self) -> bool {
         self.current_mut()
             .with_may_raise
             .pop()
@@ -2311,7 +2309,7 @@ impl Scopes {
 
     /// Record a live statement that may raise in every active `with` body. An exception
     /// propagates through nested context managers until one of them suppresses it.
-    pub fn record_may_raise_in_with(&mut self) {
+    pub(crate) fn record_may_raise_in_with(&mut self) {
         if self.current().flow.has_terminated {
             return;
         }
@@ -2319,27 +2317,27 @@ impl Scopes {
     }
 
     /// Enter a finally block (PEP 765).
-    pub fn enter_finally(&mut self) {
+    pub(crate) fn enter_finally(&mut self) {
         self.current_mut().finally_depth += 1;
     }
 
     /// Exit a finally block (PEP 765).
-    pub fn exit_finally(&mut self) {
+    pub(crate) fn exit_finally(&mut self) {
         self.current_mut().finally_depth -= 1;
     }
 
     /// Enter a `try` statement, including its `except`, `else`, and `finally` clauses.
-    pub fn enter_try(&mut self) {
+    pub(crate) fn enter_try(&mut self) {
         self.current_mut().try_depth += 1;
     }
 
     /// Exit a `try` statement.
-    pub fn exit_try(&mut self) {
+    pub(crate) fn exit_try(&mut self) {
         self.current_mut().try_depth -= 1;
     }
 
     /// Enter the body of a `try` statement with a `finally` body.
-    pub fn enter_try_with_finally(&mut self) {
+    pub(crate) fn enter_try_with_finally(&mut self) {
         let scope = self.current_mut();
         let catching_depth = scope.try_fallbacks.len();
         let with_depth = scope.with_may_raise.len();
@@ -2352,25 +2350,20 @@ impl Scopes {
 
     /// Record that the current flow leaves every `try` statement it is in, through a `return`
     /// or, if `is_raise`, an exception.
-    pub fn record_try_exit(&mut self, is_raise: bool) {
+    pub(crate) fn record_try_exit(&mut self, is_raise: bool) {
         let scope = self.current_mut();
         let flow = mem::take(&mut scope.flow);
         scope.record_finally_exit(0, is_raise, &flow);
         scope.flow = flow;
     }
 
-    /// Check if we're in a `try` statement at the current scope level.
-    pub fn in_try(&self) -> bool {
-        self.current().try_depth > 0
-    }
-
     /// Enter the body of a `try` statement whose `except` clauses bind `fallbacks`.
-    pub fn enter_try_body(&mut self, fallbacks: SmallSet<Name>) {
+    pub(crate) fn enter_try_body(&mut self, fallbacks: SmallSet<Name>) {
         self.current_mut().try_fallbacks.push(fallbacks);
     }
 
     /// Exit the body of a `try` statement.
-    pub fn exit_try_body(&mut self) {
+    pub(crate) fn exit_try_body(&mut self) {
         self.current_mut()
             .try_fallbacks
             .pop()
@@ -2381,7 +2374,7 @@ impl Scopes {
     /// whose body we're in bind `name`, so that an import of `name` there is an optional import.
     /// Only the innermost one counts, because its clauses are the ones that handle the failed
     /// import.
-    pub fn has_try_fallback(&self, name: &Name) -> bool {
+    pub(crate) fn has_try_fallback(&self, name: &Name) -> bool {
         self.current()
             .try_fallbacks
             .last()
@@ -2390,16 +2383,16 @@ impl Scopes {
 
     /// Check if we're in a finally block at the current scope level.
     /// This resets when entering a new function scope, so nested functions are OK.
-    pub fn in_finally(&self) -> bool {
+    pub(crate) fn in_finally(&self) -> bool {
         self.current().finally_depth > 0
     }
 
-    pub fn finally_depth(&self) -> usize {
+    fn finally_depth(&self) -> usize {
         self.current().finally_depth
     }
 
     /// Check if we're inside a loop that was started inside the inner-most finally block
-    pub fn loop_protects_from_finally_exit(&self) -> bool {
+    pub(crate) fn loop_protects_from_finally_exit(&self) -> bool {
         self.current()
             .loops
             .last()
@@ -2407,7 +2400,7 @@ impl Scopes {
     }
 
     /// The range of the name of the innermost class, function or lambda whose body we are in.
-    pub fn enclosing_definition(&self) -> Option<TextRange> {
+    pub(crate) fn enclosing_definition(&self) -> Option<TextRange> {
         self.iter_rev().find_map(|scope| match &scope.kind {
             ScopeKind::Class(c) => Some(c.name.range),
             ScopeKind::Function(f) => Some(f.name.range),
@@ -2417,23 +2410,23 @@ impl Scopes {
     }
 
     /// Are we currently in a class body. If so, return the key for the class.
-    pub fn current_class_key(&self) -> Option<Idx<KeyClass>> {
+    pub(crate) fn current_class_key(&self) -> Option<Idx<KeyClass>> {
         self.current().class_key()
     }
 
     /// Return enclosing classes from innermost to outermost.
-    pub fn enclosing_class_keys(&self) -> Vec<Idx<KeyClass>> {
+    pub(crate) fn enclosing_class_keys(&self) -> Vec<Idx<KeyClass>> {
         self.iter_rev().filter_map(Scope::class_key).collect()
     }
 
     /// The range of the docstring of the class whose body we are directly in, if it has one.
-    pub fn current_class_docstring_range(&self) -> Option<TextRange> {
+    pub(crate) fn current_class_docstring_range(&self) -> Option<TextRange> {
         self.current().class_docstring_range()
     }
 
     /// Are we anywhere inside a class? If so, return the class object idx.
     /// This function looks at enclosing scopes.
-    pub fn enclosing_class_object_idx(&self) -> Option<Idx<Key>> {
+    pub(crate) fn enclosing_class_object_idx(&self) -> Option<Idx<Key>> {
         for scope in self.iter_rev() {
             if let Some(class_object_idx) = scope.class_object_idx() {
                 return Some(class_object_idx);
@@ -2443,7 +2436,7 @@ impl Scopes {
     }
 
     /// Check if we're directly in the body of a class with `Protocol` in its base class list
-    pub fn is_in_protocol_class(&self) -> bool {
+    pub(crate) fn is_in_protocol_class(&self) -> bool {
         for scope in self.iter_rev() {
             match &scope.kind {
                 ScopeKind::Class(class_scope) => return class_scope.has_protocol_base,
@@ -2454,24 +2447,8 @@ impl Scopes {
         false
     }
 
-    /// Are we inside an async function or method?
-    pub fn is_in_async_def(&self) -> bool {
-        for scope in self.iter_rev() {
-            match &scope.kind {
-                ScopeKind::Function(function_scope) => {
-                    return function_scope.is_async;
-                }
-                ScopeKind::Method(method_scope) => {
-                    return method_scope.is_async;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
     /// Check if a name is defined as a type parameter in any enclosing Annotation scope.
-    pub fn name_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
+    pub(crate) fn name_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
         // Skip the current scope, which we know isn't relevant to the check.
         for scope in self.iter_rev().skip(1) {
             if matches!(scope.kind, ScopeKind::Annotation { .. })
@@ -2485,7 +2462,7 @@ impl Scopes {
 
     /// Check if a name, assumed to be a legacy type parameter, is defined as a type parameter in
     /// any enclosing Annotation scope.
-    pub fn legacy_tparam_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
+    pub(crate) fn legacy_tparam_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
         match self.current().kind {
             // A reference to a legacy tparam in a class annotation scope always re-scopes it, so
             // any definition from an enclosing annotation scope is shadowed.
@@ -2510,15 +2487,7 @@ impl Scopes {
         }
     }
 
-    pub fn function_predecessor_indices(
-        &self,
-        name: &Name,
-    ) -> Option<(FlowIdx, Idx<KeyDecoratedFunction>)> {
-        self.function_predecessor_info(name)
-            .map(|(key, func, _)| (key, func))
-    }
-
-    pub fn function_predecessor_info(
+    pub(crate) fn function_predecessor_info(
         &self,
         name: &Name,
     ) -> Option<(FlowIdx, Idx<KeyDecoratedFunction>, bool)> {
@@ -2534,11 +2503,11 @@ impl Scopes {
         None
     }
 
-    pub fn last_func_def(&self) -> Option<&(Name, bool)> {
+    pub(crate) fn last_func_def(&self) -> Option<&(Name, bool)> {
         self.current().flow.last_func_def.as_ref()
     }
 
-    pub fn set_last_func_def(&mut self, val: Option<(Name, bool)>) {
+    pub(crate) fn set_last_func_def(&mut self, val: Option<(Name, bool)>) {
         self.current_mut().flow.last_func_def = val;
     }
 
@@ -2551,13 +2520,13 @@ impl Scopes {
     }
 
     /// There is only one scope remaining, return it.
-    pub fn finish(self) -> (ScopeTrace, UnsetNodes) {
+    pub(crate) fn finish(self) -> (ScopeTrace, UnsetNodes) {
         let (a, b) = self.scopes.split_off_last();
         assert_eq!(a.len(), 0);
         (ScopeTrace(b), self.unset_nodes)
     }
 
-    pub fn has_import_name(&self, name: &Name) -> bool {
+    pub(crate) fn has_import_name(&self, name: &Name) -> bool {
         let module_scope = self.scopes.first();
 
         match module_scope.scope.kind {
@@ -2566,7 +2535,7 @@ impl Scopes {
         }
     }
 
-    pub fn collect_module_unused_imports(&self) -> Vec<UnusedImport> {
+    pub(crate) fn collect_module_unused_imports(&self) -> Vec<UnusedImport> {
         let module_scope = self.scopes.first();
         if !matches!(module_scope.scope.kind, ScopeKind::Module) {
             return Vec::new();
@@ -2574,10 +2543,10 @@ impl Scopes {
         Self::collect_unused_imports(module_scope.scope.imports.clone())
     }
 
-    pub fn init_current_static(
+    pub(crate) fn init_current_static(
         &mut self,
         x: &[Stmt],
-        module_info: &ModuleInfo,
+        module_info: &Module,
         top_level: bool,
         lookup: &dyn LookupExport,
         sys_info: SysInfo,
@@ -2627,19 +2596,19 @@ impl Scopes {
     }
 
     /// Check if a name is declared as `Final` at module scope.
-    pub fn is_final_at_module_scope(&self, name: &Name) -> bool {
+    pub(crate) fn is_final_at_module_scope(&self, name: &Name) -> bool {
         self.scopes.first().scope.final_names.contains(name)
     }
 
     /// Check if a name is declared as `Final` in the current (innermost) scope.
-    pub fn is_final_in_current_scope(&self, name: &Name) -> bool {
+    pub(crate) fn is_final_in_current_scope(&self, name: &Name) -> bool {
         self.current().final_names.contains(name)
     }
 
     /// Look up a Final variable's string literal value in the current scope stack.
     /// Searches from the innermost scope outward, stopping at the first scope
     /// that binds the name, even if it's not Final.
-    pub fn lookup_final_string_value(&self, name: &Name) -> Option<&str> {
+    pub(crate) fn lookup_final_string_value(&self, name: &Name) -> Option<&str> {
         for node in self.scopes.iter().rev() {
             if let Some(value) = node.scope.final_string_values.get(name) {
                 return Some(value.as_str());
@@ -2651,14 +2620,14 @@ impl Scopes {
         None
     }
 
-    pub fn push(&mut self, scope: Scope) {
+    pub(crate) fn push(&mut self, scope: Scope) {
         self.scopes.push(ScopeTreeNode {
             scope,
             children: Vec::new(),
         });
     }
 
-    pub fn pop(&mut self) -> Scope {
+    pub(crate) fn pop(&mut self) -> Scope {
         let ScopeTreeNode { scope, children } = self.scopes.pop().unwrap();
         if self.keep_scope_tree {
             self.current_mut_node().children.push(ScopeTreeNode {
@@ -2669,17 +2638,16 @@ impl Scopes {
         scope
     }
 
-    pub fn push_function_scope(
+    pub(crate) fn push_function_scope(
         &mut self,
         range: TextRange,
         name: &Identifier,
         in_class: bool,
-        is_async: bool,
     ) {
         if in_class {
-            self.push(Scope::method(range, name.clone(), is_async));
+            self.push(Scope::method(range, name.clone()));
         } else {
-            self.push(Scope::function(range, name.clone(), is_async));
+            self.push(Scope::function(range, name.clone()));
         }
     }
 
@@ -2733,7 +2701,7 @@ impl Scopes {
             .collect()
     }
 
-    pub fn pop_function_scope(
+    pub(crate) fn pop_function_scope(
         &mut self,
     ) -> (
         YieldsAndReturns,
@@ -2821,7 +2789,7 @@ impl Scopes {
             // refers to the enclosing binding instead of shadowing it.
             let binds_receiver = matches!(
                 &scope.kind,
-                ScopeKind::Method(_) | ScopeKind::Function(_) | ScopeKind::Comprehension { .. }
+                ScopeKind::Method(_) | ScopeKind::Function(_) | ScopeKind::Comprehension
             ) && scope.stat.0.get(receiver).is_some_and(|info| {
                 !matches!(
                     info.style,
@@ -2857,10 +2825,10 @@ impl Scopes {
                         .is_some_and(|name| &name.id == receiver)
                         .then_some((i, crossed_method));
                 }
-                ScopeKind::Function(_) | ScopeKind::Comprehension { .. } if binds_receiver => {
+                ScopeKind::Function(_) | ScopeKind::Comprehension if binds_receiver => {
                     return None;
                 }
-                ScopeKind::Function(_) | ScopeKind::Comprehension { .. } => {
+                ScopeKind::Function(_) | ScopeKind::Comprehension => {
                     // A plain closure is not a method boundary: it keeps the enclosing
                     // method's permissions (e.g. assigning `Final` fields from a helper
                     // defined inside `__init__`, which mypy also allows).
@@ -2882,7 +2850,7 @@ impl Scopes {
     /// Repeated assignments accumulate values and retain the first annotation.
     /// Every method participates; field merging prioritizes recognized initializer
     /// methods and downstream checks diagnose unsupported implicit definitions.
-    pub fn record_self_attr_assign(
+    pub(crate) fn record_self_attr_assign(
         &mut self,
         x: &ExprAttribute,
         value: ExprOrBinding,
@@ -2970,7 +2938,7 @@ impl Scopes {
     /// Record a local bound to the result of a `__new__` call inside `__new__`, such as
     /// `result = super().__new__(cls)`, so that attributes assigned on it count as
     /// initializing the new instance.
-    pub fn record_new_instance_name(&mut self, name: &Name, value: &Expr) {
+    pub(crate) fn record_new_instance_name(&mut self, name: &Name, value: &Expr) {
         if let ScopeKind::Method(method_scope) = &mut self.current_mut().kind
             && method_scope.name.id == dunder::NEW
             && let Expr::Call(call) = value
@@ -2983,7 +2951,7 @@ impl Scopes {
 
     /// Record an attribute assignment on a local recorded by `record_new_instance_name`
     /// on the enclosing class.
-    pub fn record_new_instance_attr_assign(&mut self, x: &ExprAttribute) {
+    pub(crate) fn record_new_instance_attr_assign(&mut self, x: &ExprAttribute) {
         let Expr::Name(receiver) = &*x.value else {
             return;
         };
@@ -3008,7 +2976,7 @@ impl Scopes {
     }
 
     /// A deletion in the method body removes its initialization guarantee.
-    pub fn record_self_attr_delete(&mut self, x: &ExprAttribute) {
+    pub(crate) fn record_self_attr_delete(&mut self, x: &ExprAttribute) {
         for scope in self.iter_rev_mut() {
             match &scope.kind {
                 ScopeKind::Function(_) => return,
@@ -3030,7 +2998,7 @@ impl Scopes {
 
     /// Record the value of `self.register_buffer(...)` or `self.register_parameter(...)`.
     /// The enclosing class is checked for `torch.nn.Module` ancestry during solving.
-    pub fn record_nn_module_registration(
+    pub(crate) fn record_nn_module_registration(
         &mut self,
         receiver: &Expr,
         name: Name,
@@ -3060,7 +3028,7 @@ impl Scopes {
     /// Whether an assignment to `x` in an attribute-defining instance method may initialize a
     /// `Final` attribute, which it may until every path has initialized it. Assignments in a nested
     /// function or class are not checked against the method's flow.
-    pub fn may_initialize_final_attr(&self, x: &ExprAttribute) -> bool {
+    pub(crate) fn may_initialize_final_attr(&self, x: &ExprAttribute) -> bool {
         let Expr::Name(receiver) = &*x.value else {
             return false;
         };
@@ -3098,29 +3066,15 @@ impl Scopes {
                 })
     }
 
-    pub fn loop_depth(&self) -> usize {
+    pub(crate) fn loop_depth(&self) -> usize {
         self.current().loops.len()
-    }
-
-    /// Check if a name is declared as global in the current scope.
-    /// Returns the range of the global statement if found.
-    pub fn get_global_declaration(&self, name: &str) -> Option<TextRange> {
-        if let Some(static_info) = self.current().stat.0.get(&Name::new(name))
-            && let StaticStyle::MutableCapture(MutableCapture {
-                kind: MutableCaptureKind::Global,
-                ..
-            }) = &static_info.style
-        {
-            return Some(static_info.range);
-        }
-        None
     }
 
     /// Does a `global` declaration of `name` in the current function/method scope
     /// come with a value definition in that same scope (e.g. `global x; x = 1`)?
     /// Such a declaration legally creates the module-level name at runtime, so it
     /// must not be reported as referencing a missing outer definition.
-    pub fn global_capture_self_defined(&self, name: Hashed<&Name>) -> bool {
+    pub(crate) fn global_capture_self_defined(&self, name: Hashed<&Name>) -> bool {
         let current = self.current();
         matches!(current.kind, ScopeKind::Function(_) | ScopeKind::Method(_))
             && matches!(
@@ -3136,81 +3090,16 @@ impl Scopes {
             )
     }
 
-    /// Check if a name has a nonlocal binding in an enclosing scope.
-    pub fn has_nonlocal_binding(&self, name: &str) -> bool {
-        let name_obj = Name::new(name);
-        // Skip the current scope and check enclosing scopes
-        for scope in self.iter_rev().skip(1) {
-            // Check if this name is defined in this scope (not as a mutable capture)
-            if let Some(static_info) = scope.stat.0.get(&name_obj) {
-                match &static_info.style {
-                    // Don't count mutable captures as nonlocal bindings
-                    StaticStyle::MutableCapture(..) => continue,
-                    // Any other definition counts as a binding
-                    _ => return true,
-                }
-            }
-        }
-        false
-    }
-
     /// Check if we're currently in a comprehension scope (not a generator expression).
-    pub fn in_comprehension(&self) -> bool {
-        matches!(self.current().kind, ScopeKind::Comprehension { .. })
-    }
-
-    /// Check if we're in a synchronous comprehension.
-    /// A comprehension is synchronous unless we're in an async function.
-    pub fn in_sync_comprehension(&self) -> bool {
-        if !self.in_comprehension() {
-            return false;
-        }
-        // Check if any enclosing scope is an async function
-        for scope in self.iter_rev().skip(1) {
-            if let ScopeKind::Function(func_scope) = &scope.kind {
-                return !func_scope.is_async;
-            } else if let ScopeKind::Method(method_scope) = &scope.kind {
-                return !method_scope.is_async;
-            }
-        }
-        // If we didn't find a function, it's synchronous
-        true
-    }
-
-    /// Check if we're in a generator expression scope.
-    /// Generator expressions are created for `Expr::Generator` comprehensions.
-    pub fn in_generator_expression(&self) -> bool {
-        matches!(
-            self.current().kind,
-            ScopeKind::Comprehension { is_generator: true }
-        )
-    }
-
-    /// Check if a name is a bound parameter in the current function scope.
-    pub fn is_bound_parameter(&self, name: &str) -> bool {
-        let name_obj = Name::new(name);
-        // Check the current scope and enclosing scopes for a function with this parameter
-        for scope in self.iter_rev() {
-            match &scope.kind {
-                ScopeKind::Function(func_scope) => {
-                    return func_scope.parameters.contains_key(&name_obj);
-                }
-                ScopeKind::Method(method_scope) => {
-                    return method_scope.parameters.contains_key(&name_obj);
-                }
-                // Don't look past module or class boundaries
-                ScopeKind::Module | ScopeKind::Class(_) => return false,
-                _ => {}
-            }
-        }
-        false
+    pub(crate) fn in_comprehension(&self) -> bool {
+        matches!(self.current().kind, ScopeKind::Comprehension)
     }
 
     /// Track a narrow for a name in the current flow. This should result from options
     /// that only narrow an existing value, not operations that assign a new value at runtime.
     ///
     /// A caller of this function promises to create a binding for `idx`.
-    pub fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
+    pub(crate) fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
         let in_loop = self.loop_depth() != 0;
         match self.current_mut().flow.info.entry_hashed(name.cloned()) {
             Entry::Vacant(e) => {
@@ -3223,7 +3112,7 @@ impl Scopes {
     }
 
     /// Build additional operations from relationships valid at their creation sites.
-    pub fn implied_none_narrows(&self, narrow_ops: &NarrowOps) -> NarrowOps {
+    pub(crate) fn implied_none_narrows(&self, narrow_ops: &NarrowOps) -> NarrowOps {
         self.current()
             .flow
             .excluded_none_pairs
@@ -3231,14 +3120,18 @@ impl Scopes {
     }
 
     /// Discard sequential relationships across paths with unknown intervening writes.
-    pub fn clear_relational_facts(&mut self) {
+    pub(crate) fn clear_relational_facts(&mut self) {
         let flow = &mut self.current_mut().flow;
         flow.excluded_none_pairs = ExcludedNonePairs::default();
         flow.guarded_initializations.clear();
     }
 
     /// Record a false test's relationship for subsequent clauses and implicit fall-through.
-    pub fn exclude_none_pair_in_fork_base(&mut self, pair: ExcludedNonePair, start: TextSize) {
+    pub(crate) fn exclude_none_pair_in_fork_base(
+        &mut self,
+        pair: ExcludedNonePair,
+        start: TextSize,
+    ) {
         // Prevent materialized narrows from entering cleanup or eager nested scopes.
         // Blocking the enclosing statement also covers loop backedges.
         if start < self.current().relations_start {
@@ -3263,7 +3156,7 @@ impl Scopes {
     ///
     /// Returns a `NameWriteInfo` with information that bindings code may need,
     /// e.g. to validate against annotations and/or keep track of `Anywhere` bindings.
-    pub fn define_in_current_flow(
+    pub(crate) fn define_in_current_flow(
         &mut self,
         name: Hashed<&Name>,
         idx: Idx<Key>,
@@ -3282,7 +3175,7 @@ impl Scopes {
     /// The binding is represented as an import so post-binding consumers that
     /// only inspect bindings can resolve it, but the implicit style lets export
     /// collection distinguish fallback builtins from real module definitions.
-    pub fn add_implicit_builtin_to_module_static(
+    pub(crate) fn add_implicit_builtin_to_module_static(
         &mut self,
         name: Hashed<&Name>,
         module: ModuleName,
@@ -3301,7 +3194,7 @@ impl Scopes {
         Key::Import(Box::new((name.into_key().clone(), range)))
     }
 
-    pub fn module_shadowed_implicit_builtins(&self) -> Vec<(Name, ModuleName)> {
+    pub(crate) fn module_shadowed_implicit_builtins(&self) -> Vec<(Name, ModuleName)> {
         let module_scope = self.scopes.first();
         assert!(matches!(module_scope.scope.kind, ScopeKind::Module));
         module_scope
@@ -3312,14 +3205,14 @@ impl Scopes {
             .collect()
     }
 
-    pub fn get_current_flow_idx(&self, name: &Name) -> Option<FlowIdx> {
+    pub(crate) fn get_current_flow_idx(&self, name: &Name) -> Option<FlowIdx> {
         self.current().flow.get_value(name).map(|v| v.idx)
     }
 
     /// PEP 572: walrus operators inside comprehensions bind to the enclosing
     /// non-comprehension scope. This method updates the flow of the nearest
     /// enclosing non-comprehension scope with the given name and binding idx.
-    pub fn define_in_enclosing_non_comprehension_scope(
+    pub(crate) fn define_in_enclosing_non_comprehension_scope(
         &mut self,
         name: Hashed<&Name>,
         idx: Idx<Key>,
@@ -3327,7 +3220,7 @@ impl Scopes {
     ) -> Option<NameWriteInfo> {
         let len = self.scopes.len();
         for i in (0..len - 1).rev() {
-            if !matches!(self.scopes[i].scope.kind, ScopeKind::Comprehension { .. }) {
+            if !matches!(self.scopes[i].scope.kind, ScopeKind::Comprehension) {
                 let in_loop = !self.scopes[i].scope.loops.is_empty();
                 self.scopes[i]
                     .scope
@@ -3347,7 +3240,7 @@ impl Scopes {
     ///
     /// Don't change the type if one is present - downstream we'll emit
     /// uninitialized local errors but keep using our best guess for the type.
-    pub fn mark_as_deleted(&mut self, name: &Name) {
+    pub(crate) fn mark_as_deleted(&mut self, name: &Name) {
         let scope = self.current_mut();
         scope.flow.excluded_none_pairs.invalidate(name);
         scope
@@ -3374,7 +3267,7 @@ impl Scopes {
     ///
     /// Returns `None` if there is no current flow (which may mean the
     /// name is uninitialized in the current scope, or is not in scope at all).
-    pub fn current_flow_style(&self, name: &Name) -> Option<FlowStyle> {
+    pub(crate) fn current_flow_style(&self, name: &Name) -> Option<FlowStyle> {
         Some(self.current().flow.get_info(name)?.value()?.style.clone())
     }
 
@@ -3382,7 +3275,7 @@ impl Scopes {
     ///
     /// Returns `None` if there is no current flow (which may mean the
     /// name is uninitialized in the current scope, or is not in scope at all).
-    pub fn current_flow_idx(&self, name: &Name) -> Option<FlowIdx> {
+    pub(crate) fn current_flow_idx(&self, name: &Name) -> Option<FlowIdx> {
         Some(self.current().flow.get_info(name)?.value()?.idx)
     }
 
@@ -3394,13 +3287,13 @@ impl Scopes {
     /// the enclosing context in which the if/elif statement appears.
     ///
     /// Returns `None` if there is no active fork or the name is not in the base flow.
-    pub fn current_fork_base_idx(&self, name: &Name) -> Option<FlowIdx> {
+    pub(crate) fn current_fork_base_idx(&self, name: &Name) -> Option<FlowIdx> {
         Some(self.current().forks.last()?.base.get_info(name)?.idx())
     }
 
     /// Record the names that the current branch initializes, given the narrows that decide
     /// whether the branch runs.
-    pub fn guarded_initializations_for_current_branch(
+    pub(crate) fn guarded_initializations_for_current_branch(
         &self,
         narrow_ops: &NarrowOps,
     ) -> Vec<GuardedInitialization> {
@@ -3449,7 +3342,7 @@ impl Scopes {
     }
 
     /// Add initialization facts after merging the branches that established them.
-    pub fn add_guarded_initializations(&mut self, facts: Vec<GuardedInitialization>) {
+    pub(crate) fn add_guarded_initializations(&mut self, facts: Vec<GuardedInitialization>) {
         let flow = &mut self.current_mut().flow;
         for fact in facts {
             // A sibling branch can change the guard before control reaches the merge.
@@ -3465,7 +3358,7 @@ impl Scopes {
 
     /// Activate the facts whose tests `narrow_ops` guarantee, without changing the values or
     /// flow styles of their names.
-    pub fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) {
+    pub(crate) fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) {
         for fact in &mut self.current_mut().flow.guarded_initializations {
             if let Some((op, _)) = narrow_ops.0.get(&fact.guard)
                 && op.implies(&fact.test)
@@ -3483,20 +3376,13 @@ impl Scopes {
     /// Also updates base entries that are uninitialized (e.g. `x: int` with no
     /// assignment) when the branch has an initialized binding, so that the
     /// merge does not falsely report "may be uninitialized".
-    pub fn propagate_new_flow_entries_to_fork_base(&mut self) {
+    pub(crate) fn propagate_new_flow_entries_to_fork_base(&mut self) {
         let scope = self.current_mut();
         let fork = scope
             .forks
             .last_mut()
             .expect("propagate_new_flow_entries_to_fork_base called outside of a fork");
-        propagate_new_flow_entries(&scope.flow.info, &mut fork.base.info);
-        fork.base.excluded_none_pairs = ExcludedNonePairs::intersection(
-            [
-                &fork.base.excluded_none_pairs,
-                &scope.flow.excluded_none_pairs,
-            ]
-            .into_iter(),
-        );
+        propagate_new_flow_entries(&scope.flow, &mut fork.base);
     }
 
     /// Copy walrus-defined names from the current flow into the innermost
@@ -3504,33 +3390,26 @@ impl Scopes {
     /// once, so any walrus target there is guaranteed to be assigned after the
     /// loop. Without this propagation, `teardown_loop` sees the name only in
     /// the loop flow and marks it `PossiblyUninitialized`.
-    pub fn propagate_new_flow_entries_to_loop_base(&mut self) {
+    pub(crate) fn propagate_new_flow_entries_to_loop_base(&mut self) {
         let scope = self.current_mut();
         let loop_ = scope
             .loops
             .last_mut()
             .expect("propagate_new_flow_entries_to_loop_base called outside of a loop");
-        propagate_new_flow_entries(&scope.flow.info, &mut loop_.base.info);
         // Header writes also affect the path that skips the body entirely.
-        loop_.base.excluded_none_pairs = ExcludedNonePairs::intersection(
-            [
-                &loop_.base.excluded_none_pairs,
-                &scope.flow.excluded_none_pairs,
-            ]
-            .into_iter(),
-        );
+        propagate_new_flow_entries(&scope.flow, &mut loop_.base);
     }
 
     /// Return the current binding index and flow style for `name`, if it exists
     /// in any enclosing scope.
-    pub fn binding_idx_for_name(&self, name: &Name) -> Option<(FlowIdx, FlowStyle)> {
+    pub(crate) fn binding_idx_for_name(&self, name: &Name) -> Option<(FlowIdx, FlowStyle)> {
         let info = self.get_flow_info(name)?;
         let value = info.value()?;
         Some((value.idx, value.style.clone()))
     }
 
     /// True when the currently visible binding is the module scope's binding.
-    pub fn current_binding_is_module_binding(&self, name: &Name) -> bool {
+    pub(crate) fn current_binding_is_module_binding(&self, name: &Name) -> bool {
         let Some((current_idx, _)) = self.binding_idx_for_name(name) else {
             return false;
         };
@@ -3545,7 +3424,7 @@ impl Scopes {
     }
 
     /// Look up the FlowStyle for `name`, skipping class body scopes
-    pub fn flow_style_for_name(&self, name: &Name) -> Option<FlowStyle> {
+    pub(crate) fn flow_style_for_name(&self, name: &Name) -> Option<FlowStyle> {
         let hashed = Hashed::new(name);
         self.visit_scopes(|view| {
             let value = view.scope.flow.get_info_hashed(hashed)?.value()?;
@@ -3555,7 +3434,7 @@ impl Scopes {
 
     /// Look up either `name` or `base_name.name` in the current scope, assuming we are
     /// in the module with name `module_name`. If it is a `SpecialExport`, return it (otherwise None)
-    pub fn as_special_export(
+    pub(crate) fn as_special_export(
         &self,
         name: &Name,
         base_name: Option<&Name>,
@@ -3633,7 +3512,7 @@ impl Scopes {
     ///
     /// Callers must always define the name via a `Key::Definition` immediately
     /// afterward or downstream lookups may panic.
-    pub fn add_parameter_to_current_static(
+    pub(crate) fn add_parameter_to_current_static(
         &mut self,
         name: &Identifier,
         ann: Option<Idx<KeyAnnotation>>,
@@ -3645,7 +3524,7 @@ impl Scopes {
     ///
     /// Callers must always define the name via a `Key::Definition` immediately
     /// afterward or downstream lookups may panic.
-    pub fn add_scoped_type_parameter_to_current_static(&mut self, name: &Identifier) {
+    pub(crate) fn add_scoped_type_parameter_to_current_static(&mut self, name: &Identifier) {
         self.add_to_current_static(name, StaticStyle::ScopedTypeParam)
     }
 
@@ -3653,7 +3532,7 @@ impl Scopes {
     /// of the scope, but only for static type lookups, and might potentially
     /// intercept the raw runtime value of a pre-PEP-695 legacy type variable
     /// to turn it into a quantified type parameter.
-    pub fn add_possible_legacy_tparam_to_current_static(&mut self, name: &Identifier) {
+    pub(crate) fn add_possible_legacy_tparam_to_current_static(&mut self, name: &Identifier) {
         // The function or class body cannot see an enclosing class scope, so it must not see
         // a class-bound name through this entry.
         if self.iter_rev().nth(1).is_some_and(|parent| {
@@ -3668,7 +3547,7 @@ impl Scopes {
     ///
     /// Callers must always define the name via a `Key::Definition` immediately
     /// afterward or downstream lookups may panic.
-    pub fn add_name_to_current_static(&mut self, name: &Identifier) {
+    pub(crate) fn add_name_to_current_static(&mut self, name: &Identifier) {
         self.add_to_current_static(name, StaticStyle::SingleDef(None))
     }
 
@@ -3681,11 +3560,11 @@ impl Scopes {
     /// Used to bind names in comprehension and lambda scopes, where we
     /// don't have `Definitions` to work from so we discover the names during
     /// the main AST traversal in bindings.
-    pub fn add_lvalue_to_current_static(&mut self, x: &Expr) {
+    pub(crate) fn add_lvalue_to_current_static(&mut self, x: &Expr) {
         self.current_mut().stat.expr_lvalue(x);
     }
 
-    pub fn register_parameter(&mut self, name: &Identifier, allow_unused: bool) {
+    pub(crate) fn register_parameter(&mut self, name: &Identifier, allow_unused: bool) {
         if let Some(parameters) = self.current_mut().parameters_mut() {
             parameters.insert(
                 name.id.clone(),
@@ -3698,7 +3577,7 @@ impl Scopes {
         }
     }
 
-    pub fn mark_parameter_used(&mut self, name: &Name) {
+    pub(crate) fn mark_parameter_used(&mut self, name: &Name) {
         for scope in self.iter_rev_mut() {
             if let Some(parameters) = scope.parameters_mut()
                 && let Some(info) = parameters.get_mut(name)
@@ -3720,7 +3599,7 @@ impl Scopes {
     }
 
     /// Check if a name is a parameter of the current scope.
-    pub fn is_current_scope_parameter(&self, name: &Name) -> bool {
+    pub(crate) fn is_current_scope_parameter(&self, name: &Name) -> bool {
         match &self.current().kind {
             ScopeKind::Function(scope) => scope.parameters.contains_key(name),
             ScopeKind::Method(scope) => scope.parameters.contains_key(name),
@@ -3729,7 +3608,7 @@ impl Scopes {
     }
 
     /// Check if a name is declared as `global` or `nonlocal` in the current scope.
-    pub fn is_mutable_capture(&self, name: &Name) -> bool {
+    pub(crate) fn is_mutable_capture(&self, name: &Name) -> bool {
         self.current()
             .stat
             .0
@@ -3737,19 +3616,19 @@ impl Scopes {
             .is_some_and(|info| matches!(info.style, StaticStyle::MutableCapture(_)))
     }
 
-    pub fn register_import(&mut self, name: &Identifier) {
+    pub(crate) fn register_import(&mut self, name: &Identifier) {
         self.register_import_internal(name, false);
     }
 
-    pub fn register_import_with_star(&mut self, name: &Identifier) {
+    pub(crate) fn register_import_with_star(&mut self, name: &Identifier) {
         self.register_import_internal(name, true);
     }
 
-    pub fn register_future_import(&mut self, name: &Identifier) {
+    pub(crate) fn register_future_import(&mut self, name: &Identifier) {
         self.register_import_internal(name, true);
     }
 
-    pub fn set_has_future_annotations(&mut self) {
+    pub(crate) fn set_has_future_annotations(&mut self) {
         // Only set on module scope, similar to register_import_internal
         if matches!(self.current().kind, ScopeKind::Module) {
             self.current_mut().has_future_annotations = true;
@@ -3758,7 +3637,7 @@ impl Scopes {
 
     /// Does the module have `from __future__ import annotations`?
     /// Most callers should use `BindingsBuilder::annotation_evaluation`.
-    pub fn has_future_annotations(&self) -> bool {
+    fn has_future_annotations(&self) -> bool {
         // Look up through scopes to find the module scope's flag
         for scope in self.iter_rev() {
             if matches!(scope.kind, ScopeKind::Module) {
@@ -3772,7 +3651,7 @@ impl Scopes {
     /// or `from math import tau as tau`). Per the Python typing spec, this is an
     /// explicit re-export and should not be flagged as unused.
     /// See: https://typing.python.org/en/latest/spec/distributing.html#import-conventions
-    pub fn register_reexport_import(&mut self, name: &Identifier) {
+    pub(crate) fn register_reexport_import(&mut self, name: &Identifier) {
         self.register_import_internal(name, true);
     }
 
@@ -3789,7 +3668,7 @@ impl Scopes {
         }
     }
 
-    pub fn mark_import_used(&mut self, name: &Name) {
+    pub(crate) fn mark_import_used(&mut self, name: &Name) {
         for scope in self.iter_rev_mut() {
             if let Some(info) = scope.imports.get_mut(name) {
                 info.used = true;
@@ -3798,7 +3677,7 @@ impl Scopes {
         }
     }
 
-    pub fn register_variable(&mut self, name: &Identifier) {
+    pub(crate) fn register_variable(&mut self, name: &Identifier) {
         // Track variables in Module, Function, and Method scopes.
         // Module-level variables won't be reported as unused since they can be imported
         // by other modules, but function/method-level variables will be reported.
@@ -3836,7 +3715,7 @@ impl Scopes {
     }
 
     /// `value_idx` is the value the read resolved to in the current flow, if any.
-    pub fn mark_variable_used(&mut self, name: &Name, value_idx: Option<FlowIdx>) {
+    pub(crate) fn mark_variable_used(&mut self, name: &Name, value_idx: Option<FlowIdx>) {
         for scope in self.iter_rev_mut() {
             if let Some(info) = scope.variables.get_mut(name) {
                 info.used = true;
@@ -3855,7 +3734,7 @@ impl Scopes {
     /// Add a loop exit point to the current innermost loop with the current flow.
     ///
     /// Return a bool indicating whether we were in a loop (if we weren't, we do nothing).
-    pub fn add_loop_exit(&mut self, exit: LoopExit) -> bool {
+    fn add_loop_exit(&mut self, exit: LoopExit) -> bool {
         let scope = self.current_mut();
         let Some(innermost) = scope.loops.last_mut() else {
             return false;
@@ -3876,10 +3755,10 @@ impl Scopes {
         self.current_mut().loops.pop().unwrap()
     }
 
-    pub fn swap_current_flow_with(&mut self, flow: &mut Flow) {
+    pub(crate) fn swap_current_flow_with(&mut self, flow: &mut Flow) {
         mem::swap(&mut self.current_mut().flow, flow);
     }
-    pub fn mark_flow_termination(&mut self, kind: TerminationKind) {
+    pub(crate) fn mark_flow_termination(&mut self, kind: TerminationKind) {
         let flow = &mut self.current_mut().flow;
         flow.has_terminated = true;
         flow.terminated_by_raise = kind.raises();
@@ -3888,7 +3767,7 @@ impl Scopes {
         }
     }
 
-    pub fn set_definitely_unreachable(&mut self, is_definitely_unreachable: bool) {
+    pub(crate) fn set_definitely_unreachable(&mut self, is_definitely_unreachable: bool) {
         self.current_mut().flow.is_definitely_unreachable = is_definitely_unreachable;
     }
 
@@ -3898,13 +3777,13 @@ impl Scopes {
     /// Both flags must move together: `is_unreachable_from_static_test` is defined as
     /// terminated-but-not-definitely-unreachable, so restoring only one of them puts the
     /// flow in a state that suppresses diagnostics meant for version-gated code.
-    pub fn save_termination(&self) -> (bool, bool) {
+    pub(crate) fn save_termination(&self) -> (bool, bool) {
         let flow = &self.current().flow;
         (flow.has_terminated, flow.is_definitely_unreachable)
     }
 
     /// [`Self::save_termination`], then mark the flow as not terminated.
-    pub fn take_termination(&mut self) -> (bool, bool) {
+    pub(crate) fn take_termination(&mut self) -> (bool, bool) {
         let saved = self.save_termination();
         let flow = &mut self.current_mut().flow;
         flow.has_terminated = false;
@@ -3912,7 +3791,7 @@ impl Scopes {
         saved
     }
 
-    pub fn restore_termination(
+    pub(crate) fn restore_termination(
         &mut self,
         (has_terminated, is_definitely_unreachable): (bool, bool),
     ) {
@@ -3922,7 +3801,7 @@ impl Scopes {
     }
 
     /// Check if the current flow has definitely terminated (e.g., after a return, raise, break, or continue)
-    pub fn is_definitely_unreachable(&self) -> bool {
+    pub(crate) fn is_definitely_unreachable(&self) -> bool {
         self.current().flow.is_definitely_unreachable
     }
 
@@ -3930,7 +3809,7 @@ impl Scopes {
     /// (e.g., `if sys.platform != "darwin": return 0` on linux). In this state,
     /// `has_terminated` is true but `is_definitely_unreachable` is false because the
     /// code may be reachable in other environments.
-    pub fn is_unreachable_from_static_test(&self) -> bool {
+    pub(crate) fn is_unreachable_from_static_test(&self) -> bool {
         self.current().flow.has_terminated && !self.current().flow.is_definitely_unreachable
     }
 
@@ -3941,21 +3820,21 @@ impl Scopes {
     ///
     /// Should be set to Some(key) for StmtExpr and for the `BranchEnd` of an `if` suite, and None
     /// for other statements.
-    pub fn set_last_stmt_expr(&mut self, key: Option<Idx<Key>>) {
+    pub(crate) fn set_last_stmt_expr(&mut self, key: Option<Idx<Key>>) {
         self.current_mut().flow.last_stmt_expr = key;
     }
 
-    pub fn last_stmt_expr(&self) -> Option<Idx<Key>> {
+    pub(crate) fn last_stmt_expr(&self) -> Option<Idx<Key>> {
         self.current().flow.last_stmt_expr
     }
 
-    pub fn has_terminated(&self) -> bool {
+    pub(crate) fn has_terminated(&self) -> bool {
         self.current().flow.has_terminated
     }
 
     /// Whether the current flow terminated by raising, as opposed to `return`/`break`/
     /// `continue`. Only a raise can be swallowed by an enclosing `with`.
-    pub fn terminated_by_raise(&self) -> bool {
+    pub(crate) fn terminated_by_raise(&self) -> bool {
         self.current().flow.terminated_by_raise
     }
 
@@ -3963,7 +3842,7 @@ impl Scopes {
     /// manager suppresses the exception, which we only know once we know the type of
     /// `__exit__`. Make the flow live again, deferring termination calculation to
     /// the solving stage.
-    pub fn resume_after_with(&mut self, last_statement_key: Idx<Key>) {
+    pub(crate) fn resume_after_with(&mut self, last_statement_key: Idx<Key>) {
         let flow = &mut self.current_mut().flow;
         flow.has_terminated = false;
         flow.terminated_by_raise = false;
@@ -3974,7 +3853,7 @@ impl Scopes {
     /// Whenever we enter the scope of a method *and* we see a matching
     /// parameter, we record the name of it so that we can detect `self` assignments
     /// that might define class fields.
-    pub fn set_self_name_if_applicable(
+    pub(crate) fn set_self_name_if_applicable(
         &mut self,
         self_name: Option<Identifier>,
         receiver_kind: MethodSelfKind,
@@ -3992,7 +3871,7 @@ impl Scopes {
     /// Whenever we exit a function definition scope that was a method where we accumulated
     /// assignments to `self`, we need to record those assignments on the parent class scope;
     /// they may later be used to define class fields.
-    pub fn record_self_assignments_if_applicable(
+    pub(crate) fn record_self_assignments_if_applicable(
         &mut self,
         self_assignments: Option<SelfAssignments>,
     ) {
@@ -4021,7 +3900,7 @@ impl Scopes {
     /// The attributes of the current method's receiver that a `finally` body assigns directly,
     /// outside any nested block, with their status over the method's `return`s so far. `None` if
     /// it assigns none.
-    pub fn finally_return_statuses(
+    pub(crate) fn finally_return_statuses(
         &self,
         finally: &[Stmt],
     ) -> Option<SmallMap<Name, InitializationStatus>> {
@@ -4060,7 +3939,7 @@ impl Scopes {
 
     /// Take the combined `return` state of the current method, so that the `return`s of a
     /// `finally` body that assigns attributes directly can be collected separately.
-    pub fn take_method_returns(&mut self) -> ReturnAttributeInitialization {
+    pub(crate) fn take_method_returns(&mut self) -> ReturnAttributeInitialization {
         let ScopeKind::Method(method) = &mut self.current_mut().kind else {
             unreachable!("only a method's `finally` body assigns attributes directly");
         };
@@ -4072,7 +3951,7 @@ impl Scopes {
     /// combines those with the `return`s before the `finally` body, which runs after them. An
     /// attribute that is still initialized after the `finally` body is initialized on the
     /// `return` paths inside the statement, so its status is the one from before the statement.
-    pub fn finish_try_returns(
+    pub(crate) fn finish_try_returns(
         &mut self,
         before_try: SmallMap<Name, InitializationStatus>,
         mut returns: ReturnAttributeInitialization,
@@ -4103,7 +3982,7 @@ impl Scopes {
     /// termination key of the statement before the `return`.
     ///
     /// Return `None` if this succeeded and Some(rejected_return) if we are at the top-level
-    pub fn record_or_reject_return(
+    pub(crate) fn record_or_reject_return(
         &mut self,
         ret: CurrentIdx,
         x: StmtReturn,
@@ -4183,7 +4062,7 @@ impl Scopes {
     /// Record a yield in the enclosing function body there is one.
     ///
     /// Return `None` if this succeeded and Some(rejected_yield) if we are at the top-level
-    pub fn record_or_reject_yield(
+    pub(crate) fn record_or_reject_yield(
         &mut self,
         idx: Idx<KeyYield>,
         x: ExprYield,
@@ -4202,7 +4081,7 @@ impl Scopes {
     /// Record a yield in the enclosing function body there is one.
     ///
     /// Return `None` if this succeeded and Some(rejected_yield) if we are at the top-level
-    pub fn record_or_reject_yield_from(
+    pub(crate) fn record_or_reject_yield_from(
         &mut self,
         idx: Idx<KeyYieldFrom>,
         x: ExprYieldFrom,
@@ -4222,7 +4101,7 @@ impl Scopes {
 
     /// Mark that the enclosing function contains `yield` or `yield from` in a
     /// statically-dead branch that was not traversed during binding.
-    pub fn mark_has_yield_in_dead_code(&mut self) {
+    pub(crate) fn mark_has_yield_in_dead_code(&mut self) {
         if let Some(yields_and_returns) = self.current_yields_and_returns_mut() {
             yields_and_returns.is_generator = true;
         }
@@ -4236,7 +4115,7 @@ impl Scopes {
     ///   coming from self-assignment in methods. If both occur, only the class body
     ///   definition is tracked.
     /// - Panics if the current scope is not a class body.
-    pub fn finish_class_and_get_field_definitions(
+    pub(crate) fn finish_class_and_get_field_definitions(
         &mut self,
     ) -> (
         SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
@@ -4507,7 +4386,7 @@ impl Scopes {
     /// (if we are in nested classes, we'll get the innermost).
     ///
     /// Used to resolve `super()` behaviors.
-    pub fn current_method_and_class(&self) -> Option<(Identifier, Idx<KeyClass>)> {
+    pub(crate) fn current_method_and_class(&self) -> Option<(Identifier, Idx<KeyClass>)> {
         let mut method_name = None;
         let mut class_key = None;
         for scope in self.iter_rev() {
@@ -4528,7 +4407,7 @@ impl Scopes {
         }
     }
 
-    pub fn current_method_context(&self) -> Option<Idx<KeyClass>> {
+    pub(crate) fn current_method_context(&self) -> Option<Idx<KeyClass>> {
         let mut in_method_scope = false;
         for scope in self.iter_rev() {
             match &scope.kind {
@@ -4545,7 +4424,7 @@ impl Scopes {
     }
 
     /// Get the name of the (innermost) enclosing class, if any.
-    pub fn enclosing_class_name(&self) -> Option<&Identifier> {
+    pub(crate) fn enclosing_class_name(&self) -> Option<&Identifier> {
         for scope in self.iter_rev() {
             if let ScopeKind::Class(ScopeClass { name, .. }) = &scope.kind {
                 return Some(name);
@@ -4554,7 +4433,7 @@ impl Scopes {
         None
     }
 
-    pub fn in_module_or_class_top_level(&self) -> bool {
+    pub(crate) fn in_module_or_class_top_level(&self) -> bool {
         matches!(self.current().kind, ScopeKind::Module | ScopeKind::Class(_))
     }
 
@@ -4563,7 +4442,7 @@ impl Scopes {
     /// Used when binding imports, because the semantics of multiple imports from
     /// the same root (like `import foo.bar; import foo.baz`) are that the sub-modules
     /// will be added as attributes of `foo`.
-    pub fn existing_module_import_at(&self, module_name: &Name) -> Option<FlowIdx> {
+    pub(crate) fn existing_module_import_at(&self, module_name: &Name) -> Option<FlowIdx> {
         match self.current().flow.get_value(module_name) {
             Some(value) if matches!(value.style, FlowStyle::MergeableImport(..)) => Some(value.idx),
             _ => None,
@@ -4575,7 +4454,7 @@ impl Scopes {
     ///
     /// Used when binding `import foo.bar`, which also makes `bar` available as an
     /// attribute of every alias of `foo`.
-    pub fn module_aliases_at(&self, module: ModuleName) -> Vec<(Name, FlowIdx)> {
+    pub(crate) fn module_aliases_at(&self, module: ModuleName) -> Vec<(Name, FlowIdx)> {
         let scope = self.current();
         scope
             .flow
@@ -4622,7 +4501,7 @@ impl Scopes {
     /// bound it holds has been narrowed by everything already matched and
     /// dismisses nearly every candidate for the cost of a comparison. A probe
     /// of the flow map is only worth making for what survives that.
-    pub fn fold_suggestion_candidates<'b>(
+    pub(crate) fn fold_suggestion_candidates<'b>(
         &self,
         search: &mut Search,
         trailing: impl Iterator<Item = Candidate<'b>>,
@@ -4670,7 +4549,7 @@ impl Scopes {
     /// decides what to do with it). This is the single name-read entry point: callers match on
     /// the returned `NameReadInfo` and must consider the `ImplicitBuiltin` case explicitly, so a
     /// new read site cannot silently forget builtins.
-    pub fn look_up_name_for_read(
+    pub(crate) fn look_up_name_for_read(
         &self,
         name: Hashed<&Name>,
         usage: &Usage,
@@ -4761,8 +4640,7 @@ impl Scopes {
                     // that write, skip this scope so visit_scopes continues to the
                     // enclosing scope — which correctly handles class-scope-skipping
                     // and flow barriers.
-                    if matches!(scope.kind, ScopeKind::Comprehension { .. }) && flow_info.is_none()
-                    {
+                    if matches!(scope.kind, ScopeKind::Comprehension) && flow_info.is_none() {
                         return None;
                     }
 
@@ -4870,7 +4748,7 @@ impl Scopes {
         found.unwrap_or(Result::Err(MutableCaptureError::NotFound))
     }
 
-    pub fn validate_mutable_capture_and_get_key(
+    pub(crate) fn validate_mutable_capture_and_get_key(
         &self,
         name: Hashed<&Name>,
         kind: MutableCaptureKind,
@@ -4898,7 +4776,7 @@ impl Scopes {
         }
     }
 
-    pub fn last_value_or_narrow_for(&self, name: &Name) -> Option<FlowIdx> {
+    pub(crate) fn last_value_or_narrow_for(&self, name: &Name) -> Option<FlowIdx> {
         let flow = self.get_flow_info(name)?;
         if flow.narrow.is_some() {
             flow.narrow.as_ref().map(|narrow| narrow.idx)
@@ -4909,19 +4787,19 @@ impl Scopes {
 }
 
 #[derive(Clone, Debug)]
-pub struct ScopeTrace(ScopeTreeNode);
+pub(crate) struct ScopeTrace(ScopeTreeNode);
 
 impl ScopeTrace {
-    pub fn toplevel_scope(&self) -> &Scope {
+    fn toplevel_scope(&self) -> &Scope {
         &self.0.scope
     }
 
     /// Names `del`eted at module scope.
-    pub fn module_deletes(&self) -> &SmallSet<Name> {
+    pub(crate) fn module_deletes(&self) -> &SmallSet<Name> {
         &self.0.scope.deleted_names
     }
 
-    pub fn exportables(&self) -> SmallMap<Name, Exportable> {
+    pub(crate) fn exportables(&self) -> SmallMap<Name, Exportable> {
         let mut exportables = SmallMap::new();
         let scope = self.toplevel_scope();
         for (name, static_info) in scope.stat.0.iter_hashed() {
@@ -4949,7 +4827,7 @@ impl ScopeTrace {
         exportables
     }
 
-    pub fn available_definitions(
+    pub(crate) fn available_definitions(
         &self,
         table: &BindingTable,
         position: TextSize,
@@ -4960,29 +4838,12 @@ impl ScopeTrace {
         collector
     }
 
-    pub fn first_definition_range(&self, name: &Name, position: TextSize) -> Option<TextRange> {
-        self.0.first_definition_range(name, position)
-    }
-
-    pub fn definition_at_position<'a>(
+    pub(crate) fn first_definition_range(
         &self,
-        table: &'a BindingTable,
+        name: &Name,
         position: TextSize,
-    ) -> Option<&'a Key> {
-        let mut definition = None;
-        self.0
-            .visit_available_definitions(table, position, &mut |idx| {
-                let key = table.types.0.idx_to_key(idx);
-                match key {
-                    Key::Definition(short_identifier)
-                        if short_identifier.range().contains_inclusive(position) =>
-                    {
-                        definition = Some(key);
-                    }
-                    _ => {}
-                }
-            });
-        definition
+    ) -> Option<TextRange> {
+        self.0.first_definition_range(name, position)
     }
 }
 
@@ -5115,7 +4976,7 @@ impl PhiKey {
 
 impl<'a> BindingsBuilder<'a> {
     /// Whether a name's value in a flow is the binding `idx`.
-    pub fn flow_idx_is(&self, name: &Name, flow_idx: FlowIdx, idx: Idx<Key>) -> bool {
+    pub(crate) fn flow_idx_is(&self, name: &Name, flow_idx: FlowIdx, idx: Idx<Key>) -> bool {
         match flow_idx {
             FlowIdx::Key(flow_idx) => flow_idx == idx,
             FlowIdx::LoopHead(head) => {
@@ -5126,7 +4987,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// The key of a name's value in a flow, making the key of a loop-head phi the first time it
     /// is needed.
-    pub fn flow_idx_key(&mut self, name: &Name, idx: FlowIdx) -> Idx<Key> {
+    pub(crate) fn flow_idx_key(&mut self, name: &Name, idx: FlowIdx) -> Idx<Key> {
         match idx {
             FlowIdx::Key(idx) => idx,
             FlowIdx::LoopHead(head) => self.loop_head_phi(name, head),
@@ -5164,7 +5025,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Join only new plain narrows of unchanged local values with the suppression baseline.
     /// Assignments, facets, initialization, and continuation state are left untouched.
-    pub fn merge_with_narrows(
+    pub(crate) fn merge_with_narrows(
         &mut self,
         entry: Flow,
         excluded: &SmallSet<Name>,
@@ -5914,7 +5775,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Names in `loop_header_targets` will not get phi keys - this is used for loop
     /// variables that are unconditionally reassigned in `for` loop headers
-    pub fn setup_loop(
+    pub(crate) fn setup_loop(
         &mut self,
         range: TextRange,
         loop_header_targets: &SmallSet<Name>,
@@ -5938,7 +5799,7 @@ impl<'a> BindingsBuilder<'a> {
         ));
     }
 
-    pub fn teardown_loop(
+    pub(crate) fn teardown_loop(
         &mut self,
         range: TextRange,
         narrow_ops: &NarrowOps,
@@ -6017,7 +5878,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn add_loop_exitpoint(&mut self, exit: LoopExit) {
+    pub(crate) fn add_loop_exitpoint(&mut self, exit: LoopExit) {
         self.scopes.add_loop_exit(exit);
     }
 
@@ -6026,7 +5887,7 @@ impl<'a> BindingsBuilder<'a> {
     /// The end state of this is involves an empty flow not initialized for
     /// analyzing a branch, callers must call `start_branch` before proceeding
     /// with analysis.
-    pub fn start_fork(&mut self, range: TextRange) {
+    pub(crate) fn start_fork(&mut self, range: TextRange) {
         let scope = self.scopes.current_mut();
         let mut base = Flow::default();
         mem::swap(&mut base, &mut scope.flow);
@@ -6040,7 +5901,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Set the current flow to a copy of the current Fork's base so we can analyze a branch.
     /// Panics if no flow is active.
-    pub fn start_branch(&mut self) {
+    pub(crate) fn start_branch(&mut self) {
         let scope = self.scopes.current_mut();
         let fork = scope.forks.last_mut().unwrap();
         fork.branch_started = true;
@@ -6053,7 +5914,7 @@ impl<'a> BindingsBuilder<'a> {
     /// where we need to analyze a test, but we then determine statically that the branch
     /// is unreachable in a way that should not be analyzed (e.g. python version and platform
     /// gates).
-    pub fn abandon_branch(&mut self) {
+    pub(crate) fn abandon_branch(&mut self) {
         let scope = self.scopes.current_mut();
         let fork = scope.forks.last_mut().unwrap();
         // Not needed but a ram optimization: frees the current flow which isn't needed.
@@ -6070,7 +5931,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Panics if `start_branch` was not used to initialize the flow since
     /// `start_fork` / `finish_branch`.
-    pub fn finish_branch(&mut self) {
+    pub(crate) fn finish_branch(&mut self) {
         let scope = self.scopes.current_mut();
         let fork = scope.forks.last_mut().unwrap();
         assert!(
@@ -6125,14 +5986,14 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Panics if called when no fork is active, or if a branch is started (which
     /// means the caller forgot to call `finish_branch` and is always a bug).
-    pub fn finish_exhaustive_fork(&mut self) {
+    pub(crate) fn finish_exhaustive_fork(&mut self) {
         self.finish_fork_impl(None, false, None)
     }
 
     /// Finish the exhaustive fork of a `try` statement with a `finally` body, then merge the
     /// flows that left the statement early into the result, because the `finally` body runs on
     /// them too. Return `None` if no flow left early.
-    pub fn finish_try_fork_with_finally(&mut self) -> Option<FinallyStart> {
+    pub(crate) fn finish_try_fork_with_finally(&mut self) -> Option<FinallyStart> {
         let exits = self
             .scopes
             .current_mut()
@@ -6178,7 +6039,7 @@ impl<'a> BindingsBuilder<'a> {
     /// reached the end of the statement, with the values that the `finally` body changed for
     /// the names it assigns. For a name whose attributes or items it assigns, that code keeps
     /// the name's narrow but forgets the narrows of those attributes or items.
-    pub fn finish_finally(
+    pub(crate) fn finish_finally(
         &mut self,
         FinallyStart {
             normal,
@@ -6271,7 +6132,7 @@ impl<'a> BindingsBuilder<'a> {
     ///
     /// Panics if called when no fork is active, or if a branch is started (which
     /// means the caller forgot to call `finish_branch` and is always a bug).
-    pub fn finish_non_exhaustive_fork(
+    pub(crate) fn finish_non_exhaustive_fork(
         &mut self,
         negated_prev_ops: &NarrowOps,
         base_termination_key: Option<Idx<Key>>,
@@ -6281,31 +6142,31 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Finish the fork for a boolean operation. This requires lax handling of
     /// possibly-uninitialized locals, see the inline comment in `FlowStyle::merge`.
-    pub fn finish_bool_op_fork(&mut self) {
+    pub(crate) fn finish_bool_op_fork(&mut self) {
         self.finish_fork_impl(None, true, None)
     }
 
     /// Finish a `MatchOr`, which behaves like an exhaustive fork except that we know
     /// only some of the base flow cases will get here, which means we should preserve
     /// all narrows.
-    pub fn finish_match_or_fork(&mut self) {
+    pub(crate) fn finish_match_or_fork(&mut self) {
         // TODO(stroxler): At the moment these are the same, but once we start eliminating
         // narrows aggressively we will need to handle this case differently
         self.finish_exhaustive_fork();
     }
 
-    pub fn start_fork_and_branch(&mut self, range: TextRange) {
+    pub(crate) fn start_fork_and_branch(&mut self, range: TextRange) {
         self.start_fork(range);
         self.start_branch();
     }
 
-    pub fn next_branch(&mut self) {
+    pub(crate) fn next_branch(&mut self) {
         self.finish_branch();
         self.start_branch();
     }
 
     /// When annotations in this module are evaluated.
-    pub fn annotation_evaluation(&self) -> Evaluation {
+    pub(crate) fn annotation_evaluation(&self) -> Evaluation {
         if self.scopes.has_future_annotations()
             || self.sys_info.version().at_least(3, 14)
             || self.module_info.path().is_interface()

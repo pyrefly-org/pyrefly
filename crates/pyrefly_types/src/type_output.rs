@@ -107,20 +107,20 @@ pub enum AnnotationPart {
 }
 
 /// Type output that preserves references for alias and import resolution.
-pub struct AnnotationOutput<'a> {
+pub(crate) struct AnnotationOutput<'a> {
     parts: Vec<AnnotationPart>,
     context: &'a TypeDisplayContext<'a>,
 }
 
 impl<'a> AnnotationOutput<'a> {
-    pub fn new(context: &'a TypeDisplayContext<'a>) -> Self {
+    pub(crate) fn new(context: &'a TypeDisplayContext<'a>) -> Self {
         Self {
             parts: Vec::new(),
             context,
         }
     }
 
-    pub fn into_parts(self) -> Vec<AnnotationPart> {
+    pub(crate) fn into_parts(self) -> Vec<AnnotationPart> {
         self.parts
     }
 
@@ -205,20 +205,20 @@ impl TypeOutput for AnnotationOutput<'_> {
 /// each of these will be concatenated to create the final type.
 /// The second element of the vector is an optional location. For any part that do have
 /// a location this will be included. For separators like '|', '[', etc. this will be None.
-pub struct OutputWithLocations<'a> {
+pub(crate) struct OutputWithLocations<'a> {
     parts: Vec<(String, Option<TextRangeWithModule>)>,
     context: &'a TypeDisplayContext<'a>,
 }
 
 impl<'a> OutputWithLocations<'a> {
-    pub fn new(context: &'a TypeDisplayContext<'a>) -> Self {
+    pub(crate) fn new(context: &'a TypeDisplayContext<'a>) -> Self {
         Self {
             parts: Vec::new(),
             context,
         }
     }
 
-    pub fn parts(&self) -> &[(String, Option<TextRangeWithModule>)] {
+    pub(crate) fn parts(&self) -> &[(String, Option<TextRangeWithModule>)] {
         &self.parts
     }
 

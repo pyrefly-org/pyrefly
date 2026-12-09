@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
+
+#![warn(unreachable_pub)]
 #![warn(clippy::all)]
 #![allow(clippy::enum_variant_names)]
 #![allow(clippy::manual_flatten)]
@@ -51,7 +54,7 @@ use crate::query::SourceDbQuerier;
 use crate::query::buck::BxlArgs;
 use crate::query::buck::BxlQuerier;
 use crate::query::custom::CustomQuerier;
-pub use crate::query::custom::CustomQueryArgs;
+use crate::query::custom::CustomQueryArgs;
 use crate::source_db::Target;
 use crate::source_db::query_source_db::QuerySourceDatabase;
 
@@ -110,7 +113,7 @@ pub struct BuildSystem {
     #[serde(flatten)]
     pub args: BuildSystemArgs,
     #[serde(default)]
-    pub ignore_if_build_system_missing: bool,
+    ignore_if_build_system_missing: bool,
     // TODO(connernilsen): remove once internal stubs are deprecated
     /// Are there any sources we should use before looking at the build system (like stubs)?
     #[serde(default)]
@@ -120,10 +123,10 @@ pub struct BuildSystem {
     /// Are there any targets that should be included as a catch-all if the standard
     /// search strategy fails?
     #[serde(default)]
-    pub catch_all_targets: Vec<Target>,
+    catch_all_targets: Vec<Target>,
     /// Should we only use the catch_all_targets?
     #[serde(default)]
-    pub catch_all_targets_only: bool,
+    catch_all_targets_only: bool,
 }
 
 impl BuildSystem {

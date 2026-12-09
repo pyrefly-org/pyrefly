@@ -65,14 +65,14 @@ impl From<Notification> for Message {
 }
 
 impl Response {
-    pub fn new_ok<R: Serialize>(id: RequestId, result: R) -> Response {
+    pub(crate) fn new_ok<R: Serialize>(id: RequestId, result: R) -> Response {
         Response {
             id,
             result: Some(serde_json::to_value(result).unwrap()),
             error: None,
         }
     }
-    pub fn new_err(id: RequestId, code: i32, message: String) -> Response {
+    pub(crate) fn new_err(id: RequestId, code: i32, message: String) -> Response {
         let error = ResponseError {
             code,
             message,
@@ -198,7 +198,7 @@ impl<'a> JsonRpcMessage<'a> {
 /// the input reaches EOF in the middle of a message, or if the input data is not a valid LSP message.
 ///
 /// [1]: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#baseProtocol
-pub fn read_lsp_message(mut r: impl io::BufRead) -> io::Result<Option<Message>> {
+pub(crate) fn read_lsp_message(mut r: impl io::BufRead) -> io::Result<Option<Message>> {
     let mut buf: Vec<u8> = Vec::new();
     let mut size = None;
 
@@ -258,7 +258,7 @@ pub fn read_lsp_message(mut r: impl io::BufRead) -> io::Result<Option<Message>> 
     Ok(Some(msg))
 }
 
-pub fn write_lsp_message(mut w: impl io::Write, msg: Message) -> io::Result<()> {
+pub(crate) fn write_lsp_message(mut w: impl io::Write, msg: Message) -> io::Result<()> {
     let str = serde_json::to_string(&JsonRpcMessage::from_message(msg))?;
     write!(w, "Content-Length: {}\r\n\r\n", str.len())?;
     w.write_all(str.as_bytes())?;

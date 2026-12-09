@@ -5,6 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
+
+#![warn(unreachable_pub)]
+
 pub mod args;
 pub mod base;
 pub mod config;
@@ -15,7 +19,7 @@ pub mod file_kind;
 pub mod finder;
 pub mod migration;
 pub mod module_names;
-pub(crate) mod module_wildcard;
+mod module_wildcard;
 pub mod pyproject;
 pub mod resolve_unconfigured;
-pub(crate) mod util;
+mod util;

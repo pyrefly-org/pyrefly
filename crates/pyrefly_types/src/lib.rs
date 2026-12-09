@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
+
+#![warn(unreachable_pub)]
 #![warn(clippy::all)]
 #![allow(clippy::match_like_matches_macro)]
 #![allow(clippy::needless_lifetimes)]
@@ -21,7 +24,7 @@
 
 pub mod alias;
 pub mod annotation;
-pub mod boundary;
+pub(crate) mod boundary;
 pub mod callable;
 pub mod class;
 pub mod data_frame;
@@ -62,7 +65,7 @@ pub mod tuple;
 pub mod type_alias;
 pub mod type_info;
 pub mod type_level_dsl;
-pub mod type_ord;
+pub(crate) mod type_ord;
 pub mod type_output;
 pub mod type_var;
 pub mod type_var_tuple;

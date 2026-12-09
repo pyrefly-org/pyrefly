@@ -618,7 +618,7 @@ impl ResolvedTypeShapeDslFunction {
     }
 }
 
-pub const MAX_HELPER_CALL_DEPTH: usize = 32;
+const MAX_HELPER_CALL_DEPTH: usize = 32;
 pub const MAX_HELPER_GRAPH_NODES: usize = 4096;
 pub const MAX_HELPER_GRAPH_EDGES: usize = 16384;
 
@@ -892,11 +892,11 @@ mod source_range_table_tests {
     use std::hash::Hash;
     use std::hash::Hasher;
 
+    use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
 
-    use super::SourceRangeTable;
-    use super::TextRange;
-    use super::TypeShapeDslAssignment;
+    use crate::type_level_dsl::SourceRangeTable;
+    use crate::type_level_dsl::TypeShapeDslAssignment;
 
     fn range(start: u32, end: u32) -> TextRange {
         TextRange::new(TextSize::new(start), TextSize::new(end))
@@ -1123,7 +1123,7 @@ pub enum TypeShapeDslParameterNarrowing {
 
 impl TypeShapeDslParameterNarrowing {
     /// Whether this use excludes `None`.
-    pub fn proves_not_none(self) -> bool {
+    fn proves_not_none(self) -> bool {
         matches!(self, Self::NonNone | Self::Integer)
     }
 
@@ -6095,7 +6095,7 @@ impl ParsedTypeShapeDslFunction {
         &self.definition.parameters.args[index].parameter.name.id
     }
 
-    pub fn name(&self) -> &Name {
+    pub(crate) fn name(&self) -> &Name {
         &self.definition.name.id
     }
 
@@ -6152,11 +6152,11 @@ impl StructurallyValidatedTypeShapeDslFunction {
         )
     }
 
-    pub fn name(&self) -> &Name {
+    pub(crate) fn name(&self) -> &Name {
         self.parsed.name()
     }
 
-    pub fn parameter_name(&self, index: usize) -> &Name {
+    pub(crate) fn parameter_name(&self, index: usize) -> &Name {
         self.parsed.parameter_name(index)
     }
 
@@ -6187,7 +6187,7 @@ pub struct TypeLevelDslCall {
 
 /// The identity of a type-level DSL operation.
 #[derive(Debug, Clone, PartialEq, Eq, TypeEq, TypeOrd, PartialOrd, Ord, Hash)]
-pub enum TypeLevelDslFunction {
+pub(crate) enum TypeLevelDslFunction {
     IndexShape,
     UserDefined(Arc<ResolvedTypeShapeDslFunction>),
     /// A deferred `shape_extensions.MapIntTuples[<lambda>, <source>]` application.
@@ -6521,7 +6521,7 @@ impl TypeLevelDslCall {
         }
     }
 
-    pub fn function_name(&self) -> &str {
+    pub(crate) fn function_name(&self) -> &str {
         match &self.function {
             TypeLevelDslFunction::IndexShape => "index_shape",
             TypeLevelDslFunction::UserDefined(function) => function.name().as_str(),
@@ -6554,7 +6554,7 @@ impl TypeLevelDslCall {
     }
 
     /// Recurses through the call while respecting the binder introduced by a map's lambda.
-    pub fn subst_parts_mut(
+    pub(crate) fn subst_parts_mut(
         &mut self,
         shadowed: &mut Vec<Quantified>,
         f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
@@ -6568,7 +6568,7 @@ impl TypeLevelDslCall {
     }
 
     /// Recurses through the call while respecting the binder introduced by a map's lambda.
-    pub fn visit_parts<'a>(
+    pub(crate) fn visit_parts<'a>(
         &'a self,
         shadowed: &mut Vec<&'a Quantified>,
         f: &mut dyn FnMut(&'a Type, &mut Vec<&'a Quantified>),

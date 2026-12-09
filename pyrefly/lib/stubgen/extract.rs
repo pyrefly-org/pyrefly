@@ -23,6 +23,7 @@ use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::Params;
 use pyrefly_types::callable::Required;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::types::Type;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
@@ -49,19 +50,18 @@ use crate::export::definitions::Definitions;
 use crate::export::definitions::DunderAllEntry;
 use crate::export::definitions::DunderAllKind;
 use crate::state::state::Transaction;
-use crate::types::env::TypeEnv;
 
 /// A single module's stub content, in source order.
-pub struct ModuleStub {
-    pub items: Vec<StubItem>,
+pub(crate) struct ModuleStub {
+    pub(crate) items: Vec<StubItem>,
     /// Whether any item uses `Incomplete` (so we know whether to
     /// emit `from _typeshed import Incomplete`).
-    pub uses_incomplete: bool,
+    pub(crate) uses_incomplete: bool,
     /// Names used by generated annotations that must be imported from `typing`.
-    pub typing_imports: BTreeSet<&'static str>,
+    pub(crate) typing_imports: BTreeSet<&'static str>,
 }
 
-pub enum StubItem {
+pub(crate) enum StubItem {
     Import(StubImport),
     Function(StubFunction),
     Class(StubClass),
@@ -69,56 +69,56 @@ pub enum StubItem {
     TypeAlias(StubTypeAlias),
 }
 
-pub struct StubImport {
-    pub text: String,
-    pub is_future: bool,
+pub(crate) struct StubImport {
+    pub(crate) text: String,
+    pub(crate) is_future: bool,
 }
 
-pub struct StubFunction {
-    pub name: String,
-    pub is_async: bool,
-    pub type_params: Option<String>,
-    pub decorators: Vec<String>,
-    pub params: Vec<StubParam>,
-    pub return_type: Option<String>,
-    pub docstring: Option<String>,
+pub(crate) struct StubFunction {
+    pub(crate) name: String,
+    pub(crate) is_async: bool,
+    pub(crate) type_params: Option<String>,
+    pub(crate) decorators: Vec<String>,
+    pub(crate) params: Vec<StubParam>,
+    pub(crate) return_type: Option<String>,
+    pub(crate) docstring: Option<String>,
 }
 
-pub struct StubParam {
-    pub prefix: &'static str,
-    pub name: String,
-    pub annotation: Option<String>,
-    pub default: Option<String>,
+pub(crate) struct StubParam {
+    pub(crate) prefix: &'static str,
+    pub(crate) name: String,
+    pub(crate) annotation: Option<String>,
+    pub(crate) default: Option<String>,
 }
 
-pub struct StubClass {
-    pub name: String,
-    pub type_params: Option<String>,
-    pub bases: String,
-    pub decorators: Vec<String>,
-    pub body: Vec<StubItem>,
-    pub docstring: Option<String>,
+pub(crate) struct StubClass {
+    pub(crate) name: String,
+    pub(crate) type_params: Option<String>,
+    pub(crate) bases: String,
+    pub(crate) decorators: Vec<String>,
+    pub(crate) body: Vec<StubItem>,
+    pub(crate) docstring: Option<String>,
 }
 
-pub struct StubVariable {
-    pub name: String,
-    pub annotation: Option<String>,
-    pub value: Option<String>,
+pub(crate) struct StubVariable {
+    pub(crate) name: String,
+    pub(crate) annotation: Option<String>,
+    pub(crate) value: Option<String>,
 }
 
-pub struct StubTypeAlias {
+pub(crate) struct StubTypeAlias {
     /// e.g. `type Vector = list[float]`.
-    pub text: String,
+    pub(crate) text: String,
 }
 
 /// Configuration for stub extraction.
-pub struct ExtractConfig {
-    pub include_private: bool,
-    pub include_docstrings: bool,
+pub(crate) struct ExtractConfig {
+    pub(crate) include_private: bool,
+    pub(crate) include_docstrings: bool,
 }
 
 /// Extract a `ModuleStub` from a type-checked module.
-pub fn extract_module_stub(
+pub(crate) fn extract_module_stub(
     transaction: &Transaction,
     handle: &Handle,
     config: &ExtractConfig,

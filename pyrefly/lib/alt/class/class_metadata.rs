@@ -8,17 +8,30 @@
 use dupe::Dupe;
 use dupe::IterDupedExt;
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_types::annotation::Annotation;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassKind;
+use pyrefly_types::class::ClassType;
+use pyrefly_types::display::ClassDisplayContext;
+use pyrefly_types::function::FunctionKind;
+use pyrefly_types::keywords::DataclassFieldKeywords;
+use pyrefly_types::keywords::DataclassKeywords;
+use pyrefly_types::keywords::DataclassTransformMetadata;
+use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::ExtraItem;
 use pyrefly_types::typed_dict::ExtraItems;
+use pyrefly_types::types::CalleeKind;
 use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::prelude::VecExt;
@@ -73,21 +86,8 @@ use crate::binding::django::DjangoFieldInfo;
 use crate::binding::pydantic::EXTRA;
 use crate::binding::pydantic::PydanticConfigDict;
 use crate::binding::pydantic::VALIDATION_ALIAS;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
-use crate::types::class::Class;
-use crate::types::class::ClassKind;
-use crate::types::class::ClassType;
-use crate::types::display::ClassDisplayContext;
-use crate::types::function::FunctionKind;
-use crate::types::keywords::DataclassFieldKeywords;
-use crate::types::keywords::DataclassKeywords;
-use crate::types::keywords::DataclassTransformMetadata;
-use crate::types::keywords::TypeMap;
-use crate::types::literal::Lit;
-use crate::types::types::CalleeKind;
-use crate::types::types::Type;
 
 /// Whether CPython's `typing._get_protocol_attrs` skips `name` when it collects the members a
 /// runtime protocol check inspects. This mirrors `typing.EXCLUDED_ATTRIBUTES` in
@@ -224,7 +224,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn class_metadata_of(
+    pub(crate) fn class_metadata_of(
         &self,
         cls: &Class,
         bases: &[BaseClass],
@@ -1416,7 +1416,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// messages. `Protocol` is a soft reject (diagnostic only; it still becomes a
     /// dataclass at runtime); `Enum`/`TypedDict`/`NamedTuple` are hard rejects.
     /// Returns `true` on a hard reject so the decorator path can abort metadata.
-    pub fn report_forbidden_dataclass_target(
+    pub(crate) fn report_forbidden_dataclass_target(
         &self,
         name: &Name,
         is_protocol: bool,
@@ -2165,7 +2165,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn calculate_class_mro(&self, cls: &Class, errors: &ErrorCollector) -> ClassMro {
+    pub(crate) fn calculate_class_mro(&self, cls: &Class, errors: &ErrorCollector) -> ClassMro {
         let bases = self.get_base_types_for_class(cls);
         let bases_with_mros: Vec<_> = bases
             .iter()
@@ -2189,7 +2189,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///
     /// This is the first point where both metadata and MRO are available, so
     /// generated dataclass slots are handled here rather than in `ClassMetadata`.
-    pub fn calculate_class_disjoint_base(
+    pub(crate) fn calculate_class_disjoint_base(
         &self,
         cls: &Class,
         errors: &ErrorCollector,
@@ -2329,7 +2329,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         true
     }
 
-    pub fn calculate_abstract_members(&self, cls: &Class) -> AbstractClassMembers {
+    pub(crate) fn calculate_abstract_members(&self, cls: &Class) -> AbstractClassMembers {
         if cls.is(KnownClass::TypeshedTypedDictFallback) {
             // TypedDictFallback is a fake base for TypedDict classes. Typeshed models it as
             // inheriting from Mapping for convenience, but it should not get Mapping's
@@ -2382,7 +2382,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         AbstractClassMembers::new(abstract_members)
     }
 
-    pub fn is_subclassable(&self, class: &Class) -> bool {
+    pub(crate) fn is_subclassable(&self, class: &Class) -> bool {
         !self.get_metadata_for_class(class).is_final()
             && (self.get_enum_from_class(class).is_none()
                 || self.get_enum_members(class).is_empty())

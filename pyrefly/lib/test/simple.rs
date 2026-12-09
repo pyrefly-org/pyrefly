@@ -1352,6 +1352,193 @@ def f(x: A):
 );
 
 testcase!(
+    test_none_iter_blocks_getitem_fallback,
+    r#"
+from builtins import iter as builtin_iter
+from typing import Any, Iterator, Self, assert_type
+
+class Indexable:
+    def __getitem__(self, index: int) -> int:
+        return index
+
+class NotIterable(Indexable):
+    __iter__ = None
+
+class Inherited(NotIterable):
+    pass
+
+class AnnotatedNone(Indexable):
+    __iter__: None = None
+
+class OtherDisabled(Indexable):
+    __iter__ = None
+
+class ShadowedDisabled(NotIterable):
+    def __init__(self) -> None:
+        self.__iter__ = lambda: iter([1, 2, 3])  # E: is not assignable to attribute `__iter__` with type `None`
+
+class CallableIndexable(NotIterable):
+    def __call__(self) -> int:
+        return 1
+
+class ValidIterator:
+    def __iter__(self) -> Self:
+        return self
+    def __next__(self) -> int:
+        return 1
+
+class Meta(type):
+    __iter__ = None
+    def __getitem__(cls, index: int) -> int:
+        return index
+
+class ClassObject(metaclass=Meta):
+    pass
+
+class OtherClassObject(metaclass=Meta):
+    pass
+
+def test(
+    good: Indexable,
+    bad: NotIterable,
+    inherited: Inherited,
+    annotated: AnnotatedNone,
+    shadowed: ShadowedDisabled,
+    union: Indexable | NotIterable,
+    callable_value: CallableIndexable,
+    unknown: Any,
+    valid_iterator: ValidIterator,
+) -> None:
+    for value in good:
+        assert_type(value, int)
+    assert_type(iter(good), Iterator[int])
+    assert_type(iter(valid_iterator), ValidIterator)
+    iter(unknown)
+    assert_type(iter(callable_value, 0), Iterator[int])
+
+    for value in bad:  # E: Type `NotIterable` is not iterable
+        pass
+    for value in inherited:  # E: Type `Inherited` is not iterable
+        pass
+    for value in annotated:  # E: Type `AnnotatedNone` is not iterable
+        pass
+    for value in union:  # E: Type `NotIterable` is not iterable
+        pass
+    for value in ClassObject:  # E: Type `type[ClassObject]` is not iterable
+        pass
+    iter(bad)  # E: Type `NotIterable` is not iterable
+    iter(inherited)  # E: Type `Inherited` is not iterable
+    iter(annotated)  # E: Type `AnnotatedNone` is not iterable
+    for value in shadowed:  # E: Type `ShadowedDisabled` is not iterable
+        pass
+    iter(shadowed)  # E: Type `ShadowedDisabled` is not iterable
+    iter(union)  # E: Type `NotIterable` is not iterable
+    iter(ClassObject)  # E: Type `type[ClassObject]` is not iterable
+    iter(callable_value)  # E: Type `CallableIndexable` is not iterable
+    builtin_iter(bad)  # E: Type `NotIterable` is not iterable
+    local_iter = iter
+    local_iter(bad)  # E: Type `NotIterable` is not iterable
+    iter(*(bad,))  # E: Type `NotIterable` is not iterable
+    iter(bad, *())  # E: Type `NotIterable` is not iterable
+    iter(*(bad,), *())  # E: Type `NotIterable` is not iterable
+    [value for value in bad]  # E: Type `NotIterable` is not iterable
+    first, *rest = bad  # E: Type `NotIterable` is not iterable
+    def consume(*args: int) -> None: ...
+    consume(*bad)  # E: Type `NotIterable` is not iterable
+
+def bound[T: NotIterable](value: T) -> T:
+    for item in value:  # E: Type `NotIterable` is not iterable
+        pass
+    iter(value)  # E: is not iterable
+    return value
+
+def bound_union[T: NotIterable | OtherDisabled](value: T) -> T:
+    iter(value)  # E: Type `T` is not iterable
+    return value
+
+def class_bound_union[T: ClassObject | OtherClassObject](value: type[T]) -> type[T]:
+    iter(value)  # E: Type `type[T]` is not iterable
+    return value
+"#,
+);
+
+testcase!(
+    test_instance_iter_does_not_disable_sequence_fallback,
+    r#"
+from typing import Iterator, assert_type
+
+class Indexable:
+    def __getitem__(self, index: int) -> int:
+        return index
+
+class InstanceOnly(Indexable):
+    def __init__(self) -> None:
+        self.__iter__ = None
+
+class AnnotatedInstance(Indexable):
+    __iter__: None
+    def __init__(self) -> None:
+        self.__iter__ = None
+
+class LocalAnnotatedInstance(Indexable):
+    def __init__(self) -> None:
+        self.__iter__: None = None
+
+class AnnotationOnly(Indexable):
+    __iter__: None
+
+class ClassSlot(Indexable):
+    def __init__(self) -> None:
+        self.__iter__ = None  # E: `None` is not assignable to attribute `__iter__`
+    def __iter__(self) -> Iterator[int]:
+        return iter([1, 2, 3])
+
+class InheritedShadow(ClassSlot):
+    def __init__(self) -> None:
+        self.__iter__ = None  # E: `None` is not assignable to attribute `__iter__`
+
+class Meta(type):
+    def __init__(cls, name, bases, namespace) -> None:
+        cls.__iter__ = None
+    def __getitem__(cls, index: int) -> int:
+        return index
+
+class ClassObject(metaclass=Meta):
+    pass
+
+def test(
+    instance: InstanceOnly,
+    annotated: AnnotatedInstance,
+    local: LocalAnnotatedInstance,
+    annotation_only: AnnotationOnly,
+    class_slot: ClassSlot,
+    inherited: InheritedShadow,
+) -> None:
+    for value in instance:
+        assert_type(value, int)
+    assert_type(iter(instance), Iterator[int])
+    for value in annotated:
+        assert_type(value, int)
+    assert_type(iter(annotated), Iterator[int])
+    for value in local:
+        assert_type(value, int)
+    assert_type(iter(local), Iterator[int])
+    for value in annotation_only:
+        assert_type(value, int)
+    assert_type(iter(annotation_only), Iterator[int])
+    for value in class_slot:
+        assert_type(value, int)
+    assert_type(iter(class_slot), Iterator[int])
+    for value in inherited:
+        assert_type(value, int)
+    assert_type(iter(inherited), Iterator[int])
+    for value in ClassObject:
+        assert_type(value, int)
+    assert_type(iter(ClassObject), Iterator[int])
+"#,
+);
+
+testcase!(
     test_getitem_iteration_bad,
     r#"
 class A:

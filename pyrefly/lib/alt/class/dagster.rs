@@ -11,6 +11,7 @@ use std::iter;
 
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::types::Type;
 use ruff_python_ast::Expr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
@@ -18,14 +19,13 @@ use ruff_text_size::TextRange;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::types::class_metadata::ClassMetadata;
-use crate::types::types::Type;
 
 const RESOURCE_FACTORY: Name = Name::new_static("ConfigurableResourceFactory");
 const PARTIAL_RESOURCE: Name = Name::new_static("PartialResource");
 const RESOURCE_DEFINITION: Name = Name::new_static("ResourceDefinition");
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
-    pub fn has_dagster_resource_metaclass(&self, metadata: &ClassMetadata) -> bool {
+    pub(crate) fn has_dagster_resource_metaclass(&self, metadata: &ClassMetadata) -> bool {
         let Some(metaclass) = metadata.custom_metaclass() else {
             return false;
         };
@@ -37,7 +37,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .any(|base| base.class_object().is(KnownClass::DagsterBaseResourceMeta))
     }
 
-    pub fn dagster_rewrites_annotation(&self, annotation: &Expr) -> bool {
+    pub(crate) fn dagster_rewrites_annotation(&self, annotation: &Expr) -> bool {
         let errors = self.error_swallower();
         match annotation {
             Expr::Subscript(subscript) => matches!(
@@ -63,7 +63,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn get_dagster_init_field_type(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn get_dagster_init_field_type(&self, ty: &Type) -> Option<Type> {
         let Type::ClassType(field) = ty else {
             return None;
         };

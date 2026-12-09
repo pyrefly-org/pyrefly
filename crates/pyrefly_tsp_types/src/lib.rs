@@ -10,6 +10,10 @@
 //! This crate provides the core type definitions for the Type Server Protocol,
 //! including generated protocol types and common utility functions for handling
 //! TSP requests and responses.
+//!
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
+
+#![warn(unreachable_pub)]
 
 pub mod common;
 pub mod protocol;

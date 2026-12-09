@@ -13,6 +13,7 @@ use std::time::Instant;
 use anyhow::anyhow;
 use dupe::Dupe;
 use dupe::OptionDupedExt;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
@@ -21,7 +22,6 @@ use pyrefly_util::fs_anyhow;
 use ruff_notebook::Notebook;
 use ruff_text_size::TextRange;
 
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
@@ -48,7 +48,7 @@ impl FileContents {
 /// This is the representation of files in the language server
 /// It can be converted to `FileContents`
 #[derive(Clone, Dupe, Debug, Eq, PartialEq)]
-pub enum LspFile {
+pub(crate) enum LspFile {
     Source {
         contents: Arc<String>,
         language_id: Arc<str>,
@@ -57,21 +57,22 @@ pub enum LspFile {
 }
 
 impl LspFile {
-    pub fn get_string(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn get_string(&self) -> &str {
         match self {
             Self::Source { contents, .. } => contents.as_str(),
             Self::Notebook(notebook) => notebook.ruff_notebook().source_code(),
         }
     }
 
-    pub fn from_source(source: String, language_id: String) -> Self {
+    pub(crate) fn from_source(source: String, language_id: String) -> Self {
         Self::Source {
             contents: Arc::new(source),
             language_id: language_id.into(),
         }
     }
 
-    pub fn to_file_contents(&self) -> FileContents {
+    pub(crate) fn to_file_contents(&self) -> FileContents {
         match self {
             Self::Source { contents, .. } => FileContents::Source(Arc::clone(contents)),
             Self::Notebook(notebook) => {
@@ -84,14 +85,14 @@ impl LspFile {
 /// The result of loading a module, including its module data and immutable load diagnostics.
 #[derive(Debug)]
 pub struct Load {
-    pub load_errors: ModuleDiagnostics,
-    pub error_style: ErrorStyle,
-    pub module_info: Module,
+    pub(crate) load_errors: ModuleDiagnostics,
+    pub(crate) error_style: ErrorStyle,
+    pub(crate) module_info: Module,
 }
 
 impl Load {
     /// Return the code for this module, optional notebook cell mapping, and whether there was an error while loading (a self-error).
-    pub fn load_from_path(
+    pub(crate) fn load_from_path(
         path: &ModulePath,
         memory_lookup: &MemoryFilesLookup,
         timing: Option<&TransactionTimingCounters>,
@@ -160,7 +161,7 @@ impl Load {
         }
     }
 
-    pub fn load_from_data(
+    pub(crate) fn load_from_data(
         name: ModuleName,
         path: ModulePath,
         error_style: ErrorStyle,

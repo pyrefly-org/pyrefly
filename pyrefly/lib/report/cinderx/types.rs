@@ -30,7 +30,7 @@ use xxhash_rust::xxh64::Xxh64;
 /// Each variant maps to a category of Python type that CinderX cares about.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind")]
-pub enum StructuredType {
+pub(crate) enum StructuredType {
     /// Real Python class with qualified name and type arguments.
     /// Covers ClassType, TypedDict, and other types backed by actual Python classes.
     #[serde(rename = "class")]
@@ -96,10 +96,10 @@ pub enum StructuredType {
 
 /// A single entry in the type table: structured type + structural hash.
 #[derive(Debug, Clone, Serialize)]
-pub struct TypeTableEntry {
+pub(crate) struct TypeTableEntry {
     #[serde(flatten)]
-    pub ty: StructuredType,
-    pub hash: u64,
+    pub(crate) ty: StructuredType,
+    pub(crate) hash: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -113,23 +113,23 @@ pub struct TypeTableEntry {
 /// without the narrow and `is_narrowed_mismatch` indicates whether the narrowed
 /// and unnarrowed types differ structurally.
 #[derive(Debug, Clone, Serialize)]
-pub struct LocatedType {
+pub(crate) struct LocatedType {
     #[serde(rename = "loc")]
-    pub location: PythonASTRange,
+    pub(crate) location: PythonASTRange,
     #[serde(rename = "type")]
-    pub type_index: usize,
+    pub(crate) type_index: usize,
     /// Index into the type table for the unnarrowed type, if a facet narrow
     /// was detected on this expression.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unnarrowed_type: Option<usize>,
+    pub(crate) unnarrowed_type: Option<usize>,
     /// True when the narrowed and unnarrowed types have different structural hashes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub is_narrowed_mismatch: bool,
+    pub(crate) is_narrowed_mismatch: bool,
     /// Index into the type table for the contextual type, when the expression
     /// flows into a slot with a different type than the inferred type (e.g. a
     /// literal assigned to a `__static__` primitive variable).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub contextual_type: Option<usize>,
+    pub(crate) contextual_type: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -211,22 +211,29 @@ const HASH_KIND_LITERAL: u8 = 3;
 const HASH_KIND_OTHER_FORM: u8 = 4;
 const HASH_KIND_BOUND_METHOD: u8 = 5;
 
+/// Hashes the parts that `write` writes after the discriminant `kind`.
+fn hash_of_kind(kind: u8, write: impl FnOnce(&mut Xxh64)) -> u64 {
+    let mut h = Xxh64::new(0);
+    h.write_u8(kind);
+    write(&mut h);
+    h.finish()
+}
+
 /// Compute structural hash for a class-kind type.
 ///
 /// Traits are included in the hash because they are part of the structural
 /// identity (e.g. a `TypedDict` and `PartialTypedDict` with the same qname
 /// must not collide).
 pub(crate) fn hash_class(qname: &str, arg_hashes: &[u64], traits: &[&str]) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_CLASS);
-    h.write(qname.as_bytes());
-    for &ah in arg_hashes {
-        h.write_u64(ah);
-    }
-    for t in traits {
-        h.write(t.as_bytes());
-    }
-    h.finish()
+    hash_of_kind(HASH_KIND_CLASS, |h| {
+        h.write(qname.as_bytes());
+        for &ah in arg_hashes {
+            h.write_u64(ah);
+        }
+        for t in traits {
+            h.write(t.as_bytes());
+        }
+    })
 }
 
 /// Compute structural hash for a callable-kind type.
@@ -239,27 +246,25 @@ pub(crate) fn hash_callable(
     return_hash: u64,
     defining_func: Option<&str>,
 ) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_CALLABLE);
-    for &ph in param_hashes {
-        h.write_u64(ph);
-    }
-    h.write_u64(return_hash);
-    if let Some(df) = defining_func {
-        h.write(df.as_bytes());
-    }
-    h.finish()
+    hash_of_kind(HASH_KIND_CALLABLE, |h| {
+        for &ph in param_hashes {
+            h.write_u64(ph);
+        }
+        h.write_u64(return_hash);
+        if let Some(df) = defining_func {
+            h.write(df.as_bytes());
+        }
+    })
 }
 
 /// Compute structural hash for a variable-kind type.
 pub(crate) fn hash_variable(name: &str, bound_hashes: &[u64]) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_VARIABLE);
-    h.write(name.as_bytes());
-    for &bh in bound_hashes {
-        h.write_u64(bh);
-    }
-    h.finish()
+    hash_of_kind(HASH_KIND_VARIABLE, |h| {
+        h.write(name.as_bytes());
+        for &bh in bound_hashes {
+            h.write_u64(bh);
+        }
+    })
 }
 
 /// Compute structural hash for a literal-kind type.
@@ -268,22 +273,20 @@ pub(crate) fn hash_variable(name: &str, bound_hashes: &[u64]) -> u64 {
 /// string representation but different promoted types (which shouldn't happen
 /// in practice, but could in theory) get distinct hashes.
 pub(crate) fn hash_literal(value: &str, promoted_hash: u64) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_LITERAL);
-    h.write(value.as_bytes());
-    h.write_u64(promoted_hash);
-    h.finish()
+    hash_of_kind(HASH_KIND_LITERAL, |h| {
+        h.write(value.as_bytes());
+        h.write_u64(promoted_hash);
+    })
 }
 
 /// Compute structural hash for an other-form-kind type.
 pub(crate) fn hash_other_form(qname: &str, arg_hashes: &[u64]) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_OTHER_FORM);
-    h.write(qname.as_bytes());
-    for &ah in arg_hashes {
-        h.write_u64(ah);
-    }
-    h.finish()
+    hash_of_kind(HASH_KIND_OTHER_FORM, |h| {
+        h.write(qname.as_bytes());
+        for &ah in arg_hashes {
+            h.write_u64(ah);
+        }
+    })
 }
 
 /// Compute structural hash for a bound-method-kind type.
@@ -292,12 +295,11 @@ pub(crate) fn hash_bound_method(
     func_hash: u64,
     defining_class: Option<&str>,
 ) -> u64 {
-    let mut h = Xxh64::new(0);
-    h.write_u8(HASH_KIND_BOUND_METHOD);
-    h.write_u64(self_hash);
-    h.write_u64(func_hash);
-    if let Some(dc) = defining_class {
-        h.write(dc.as_bytes());
-    }
-    h.finish()
+    hash_of_kind(HASH_KIND_BOUND_METHOD, |h| {
+        h.write_u64(self_hash);
+        h.write_u64(func_hash);
+        if let Some(dc) = defining_class {
+            h.write(dc.as_bytes());
+        }
+    })
 }

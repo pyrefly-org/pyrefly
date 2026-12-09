@@ -27,6 +27,9 @@ use lsp_types::Diagnostic;
 use lsp_types::DiagnosticSeverity;
 use lsp_types::DiagnosticTag;
 use lsp_types::Uri;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
+use pyrefly_config::error_kind::ShownSeverity;
 use pyrefly_python::ignore::SuppressionEdit;
 use pyrefly_python::ignore::SuppressionEffect;
 use pyrefly_python::ignore::Tool;
@@ -48,21 +51,18 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use yansi::Paint;
 
-use crate::config::error_kind::ErrorKind;
-use crate::config::error_kind::Severity;
-use crate::config::error_kind::ShownSeverity;
 use crate::error::legacy::LegacyError;
 
 /// A secondary annotation that labels a span in the same file as the primary error.
 /// Used to show additional context, e.g. the types of both operands in a binary operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SecondaryAnnotation {
-    pub range: TextRange,
-    pub label: Box<str>,
+pub(crate) struct SecondaryAnnotation {
+    pub(crate) range: TextRange,
+    pub(crate) label: Box<str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ErrorQuickFix {
+pub(crate) enum ErrorQuickFix {
     ReplaceWithEnumMember { replacement: String },
     AssertNotNone,
     RemoveUnusedSuppression(SuppressionEdit),
@@ -71,14 +71,16 @@ pub enum ErrorQuickFix {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ContextManagerKind {
+pub(crate) enum ContextManagerKind {
     Sync,
     Async,
 }
 
 impl ContextManagerKind {
     /// The iterator, generator, and explicit defaults for a return annotation.
-    pub fn return_annotation_replacement(self) -> (&'static str, &'static str, &'static str) {
+    pub(crate) fn return_annotation_replacement(
+        self,
+    ) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Sync => ("Iterator", "Generator", ", None, None"),
             Self::Async => ("AsyncIterator", "AsyncGenerator", ", None"),
@@ -94,7 +96,7 @@ impl From<SuppressionEdit> for ErrorQuickFix {
 
 /// Whether an error was compared with the configured baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BaselineStatus {
+pub(crate) enum BaselineStatus {
     /// No baseline was configured for this check.
     NotConfigured,
     /// A baseline was configured but was not loaded for comparison.
@@ -108,7 +110,7 @@ pub enum BaselineStatus {
 /// A diagnostic as it is reported: an error, with the severity and baseline status it is
 /// reported with. These can differ from the error's own, so reporting can borrow an error
 /// rather than copy it to change them. Reports are built in parallel, hence `Sync`.
-pub trait ReportedError: Sync {
+pub(crate) trait ReportedError: Sync {
     fn error(&self) -> &Error;
     fn severity(&self) -> Severity;
     fn baseline_status(&self) -> BaselineStatus;
@@ -131,7 +133,7 @@ impl ReportedError for Error {
 impl BaselineStatus {
     /// Value for the legacy JSON `baselined` field.
     /// `None` omits the field (no baseline configured), `Some(true/false)` emits it.
-    pub fn legacy_baselined_flag(self) -> Option<bool> {
+    pub(crate) fn legacy_baselined_flag(self) -> Option<bool> {
         match self {
             Self::NotConfigured => None,
             Self::Matched => Some(true),
@@ -140,7 +142,7 @@ impl BaselineStatus {
     }
 
     /// Suffix appended in text renderers, e.g. `" [baselined]"`.
-    pub fn display_suffix(self) -> &'static str {
+    pub(crate) fn display_suffix(self) -> &'static str {
         match self {
             Self::Matched => " [baselined]",
             _ => "",
@@ -250,7 +252,7 @@ impl Display for Origin<'_> {
 }
 
 #[derive(Debug)]
-pub struct ErrorRenderer<W> {
+pub(crate) struct ErrorRenderer<W> {
     writer: W,
     mode: ErrorRenderMode,
     snippets: Renderer,
@@ -263,7 +265,7 @@ enum ErrorRenderMode {
 }
 
 impl<W: Write> ErrorRenderer<W> {
-    pub fn new(writer: W, color_choice: anstream::ColorChoice) -> Self {
+    pub(crate) fn new(writer: W, color_choice: anstream::ColorChoice) -> Self {
         match color_choice {
             anstream::ColorChoice::Never => Self::plain(writer),
             anstream::ColorChoice::Always
@@ -272,7 +274,7 @@ impl<W: Write> ErrorRenderer<W> {
         }
     }
 
-    pub fn plain(writer: W) -> Self {
+    pub(crate) fn plain(writer: W) -> Self {
         Self {
             writer,
             mode: ErrorRenderMode::Plain,
@@ -280,7 +282,7 @@ impl<W: Write> ErrorRenderer<W> {
         }
     }
 
-    pub fn styled(writer: W) -> Self {
+    fn styled(writer: W) -> Self {
         Self {
             writer,
             mode: ErrorRenderMode::Color,
@@ -295,7 +297,7 @@ impl<W: Write> ErrorRenderer<W> {
         }
     }
 
-    pub fn write(
+    pub(crate) fn write(
         &mut self,
         reported: &impl ReportedError,
         project_root: &Path,
@@ -328,7 +330,7 @@ impl<W: Write> ErrorRenderer<W> {
     /// Write every error in `errors`, in order. On a thread pool, many errors are rendered in
     /// parallel, each chunk into its own buffer, and the buffers are written in order. The work
     /// is done in waves, so only a wave's buffers are held at once.
-    pub fn write_all(
+    pub(crate) fn write_all(
         &mut self,
         errors: &[impl ReportedError],
         project_root: &Path,
@@ -362,7 +364,7 @@ impl<W: Write> ErrorRenderer<W> {
         Ok(())
     }
 
-    pub fn write_serializable(
+    pub(crate) fn write_serializable(
         &mut self,
         error: &SerializableError,
         verbose: bool,
@@ -390,7 +392,7 @@ impl<W: Write> ErrorRenderer<W> {
         Ok(())
     }
 
-    pub fn flush(&mut self) -> io::Result<()> {
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
 
@@ -516,7 +518,7 @@ impl<W: Write> ErrorRenderer<W> {
 
 impl Error {
     /// Return the path with a cell fragment if the error is in a notebook cell.
-    pub fn path_string_with_fragment(&self, project_root: &Path) -> String {
+    pub(crate) fn path_string_with_fragment(&self, project_root: &Path) -> String {
         self.origin(project_root).to_string()
     }
 
@@ -701,7 +703,7 @@ impl Error {
         }
     }
 
-    pub fn with_severity(&self, severity: Severity) -> Self {
+    pub(crate) fn with_severity(&self, severity: Severity) -> Self {
         let mut res = self.clone();
         res.severity = severity;
         res
@@ -711,18 +713,18 @@ impl Error {
         self.severity
     }
 
-    pub fn with_baseline_status(mut self, baseline_status: BaselineStatus) -> Self {
+    pub(crate) fn with_baseline_status(mut self, baseline_status: BaselineStatus) -> Self {
         self.baseline_status = baseline_status;
         self
     }
 
-    pub fn baseline_status(&self) -> BaselineStatus {
+    pub(crate) fn baseline_status(&self) -> BaselineStatus {
         self.baseline_status
     }
 
     /// The tag editors use to draw this diagnostic in their own way: struck
     /// through for a deprecated name, greyed out for inactive, unreachable, or unused code.
-    pub fn editor_tag(&self) -> Option<DiagnosticTag> {
+    pub(crate) fn editor_tag(&self) -> Option<DiagnosticTag> {
         if self.deprecated_tag {
             Some(DiagnosticTag::Deprecated)
         } else if matches!(
@@ -740,7 +742,8 @@ impl Error {
     }
 
     /// Create a diagnostic suitable for use in LSP, or `None` for an ignored error.
-    pub fn to_diagnostic(&self) -> Option<Diagnostic> {
+    #[cfg(test)]
+    pub(crate) fn to_diagnostic(&self) -> Option<Diagnostic> {
         self.to_diagnostic_with_severity(self.severity)
     }
 
@@ -773,17 +776,17 @@ impl Error {
         })
     }
 
-    pub fn get_notebook_cell(&self) -> Option<usize> {
+    pub(crate) fn get_notebook_cell(&self) -> Option<usize> {
         self.module.to_cell_for_lsp(self.range().start())
     }
 
-    pub fn module(&self) -> &Module {
+    pub(crate) fn module(&self) -> &Module {
         &self.module
     }
 }
 
 #[cfg(test)]
-pub fn print_errors(project_root: &Path, errors: &[Error]) {
+pub(crate) fn print_errors(project_root: &Path, errors: &[Error]) {
     let mut buf = Vec::new();
     {
         let mut renderer = ErrorRenderer::new(&mut buf, anstream::stdout().current_choice());
@@ -811,7 +814,7 @@ fn count_error_kinds(errors: &[impl ReportedError]) -> Vec<(ErrorKind, usize)> {
     res
 }
 
-pub fn print_error_counts(errors: &[impl ReportedError], limit: usize) {
+pub(crate) fn print_error_counts(errors: &[impl ReportedError], limit: usize) {
     let items = count_error_kinds(errors);
     let limit = if limit > 0 { limit } else { items.len() };
     for (error, count) in items.iter().rev().take(limit) {
@@ -824,7 +827,7 @@ pub fn print_error_counts(errors: &[impl ReportedError], limit: usize) {
 }
 
 impl Error {
-    pub fn new(
+    pub(crate) fn new(
         module: Module,
         range: TextRange,
         header: String,
@@ -872,14 +875,14 @@ impl Error {
 
     /// Stop marking this error's range as deprecated in editors. Used when the range spans
     /// more than the deprecated symbol, so striking it through would obscure unrelated code.
-    pub fn without_deprecated_tag(mut self) -> Self {
+    pub(crate) fn without_deprecated_tag(mut self) -> Self {
         self.deprecated_tag = false;
         self
     }
 
     /// Add a secondary labeled annotation to this error. These appear as additional
     /// underlined spans with labels in the source snippet.
-    pub fn with_annotation(mut self, range: TextRange, label: String) -> Self {
+    pub(crate) fn with_annotation(mut self, range: TextRange, label: String) -> Self {
         self.secondary_annotations.push(SecondaryAnnotation {
             range,
             label: label.into_boxed_str(),
@@ -887,7 +890,7 @@ impl Error {
         self
     }
 
-    pub fn with_quick_fix(mut self, quick_fix: ErrorQuickFix) -> Self {
+    pub(crate) fn with_quick_fix(mut self, quick_fix: ErrorQuickFix) -> Self {
         self.quick_fixes.push(quick_fix);
         self
     }
@@ -915,11 +918,11 @@ impl Error {
         true
     }
 
-    pub fn display_range(&self) -> &DisplayRange {
+    pub(crate) fn display_range(&self) -> &DisplayRange {
         &self.display_range
     }
 
-    pub fn lined_buffer(&self) -> &LinedBuffer {
+    pub(crate) fn lined_buffer(&self) -> &LinedBuffer {
         self.module.lined_buffer()
     }
 
@@ -927,15 +930,15 @@ impl Error {
         self.module.path()
     }
 
-    pub fn msg_header(&self) -> &str {
+    pub(crate) fn msg_header(&self) -> &str {
         &self.msg_header
     }
 
-    pub fn msg_details(&self) -> Option<&str> {
+    pub(crate) fn msg_details(&self) -> Option<&str> {
         self.msg_details.as_deref()
     }
 
-    pub fn msg(&self) -> String {
+    pub(crate) fn msg(&self) -> String {
         if let Some(details) = &self.msg_details {
             format!("{}\n{}", self.msg_header, details)
         } else {
@@ -943,7 +946,7 @@ impl Error {
         }
     }
 
-    pub fn suppression_effect(
+    pub(crate) fn suppression_effect(
         &self,
         enabled_ignores: &SmallSet<Tool>,
         type_ignore_unknown_tag_behavior: TypeIgnoreUnknownTagBehavior,
@@ -973,11 +976,11 @@ impl Error {
     }
 
     /// Return the secondary annotations attached to this error.
-    pub fn secondary_annotations(&self) -> &[SecondaryAnnotation] {
+    pub(crate) fn secondary_annotations(&self) -> &[SecondaryAnnotation] {
         &self.secondary_annotations
     }
 
-    pub fn quick_fixes(&self) -> &[ErrorQuickFix] {
+    pub(crate) fn quick_fixes(&self) -> &[ErrorQuickFix] {
         &self.quick_fixes
     }
 }
@@ -994,7 +997,7 @@ impl SerializableError {
         }
     }
 
-    pub fn legacy_error(&self) -> &LegacyError {
+    pub(crate) fn legacy_error(&self) -> &LegacyError {
         &self.legacy_error
     }
 
