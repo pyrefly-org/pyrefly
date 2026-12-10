@@ -2651,6 +2651,23 @@ takes_items("hello")  # Passing `str` treats it as an iterable of characters
 
 </Since>
 
+<Since version="1.6.0">
+
+## type-alias-too-complex
+
+Pyrefly reached its work limit while expanding, specializing, or comparing a type alias. This does not mean the alias is invalid Python. Reducing repeated generic nesting can make the alias easier to check.
+
+```python
+type Eight = tuple[int, int, int, int, int, int, int, int]
+type SixtyFour = tuple[Eight, Eight, Eight, Eight, Eight, Eight, Eight, Eight]
+type Wide = tuple[SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour]
+type Repeat[T] = tuple[T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T]
+
+x: Repeat[Wide]  # Type alias `Repeat` exceeds the checker's specialization complexity limit
+```
+
+</Since>
+
 ## unannotated-attribute
 
 Default severity: `ignore`
