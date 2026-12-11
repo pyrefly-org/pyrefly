@@ -7563,6 +7563,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         for (parent, position) in bases.iter_with_positions() {
             if parent.is(KnownClass::Object)
+                || parent.is(KnownClass::Abc)
                 || self
                     .get_metadata_for_class(parent.class_object())
                     .has_base_any()
