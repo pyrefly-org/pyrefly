@@ -417,10 +417,10 @@ fn find_one_part_in_root(
     observer: Option<&dyn ModuleResolutionObserver>,
 ) -> Option<FindResult> {
     let candidate_dir = root.join(name);
-    let candidate_init_suffixes = if style_filter.is_some_and(|s| s == ModuleStyle::Executable) {
-        ["__init__.py", "__init__.pyi"]
+    let candidate_init_suffixes: &[&str] = if style_filter == Some(ModuleStyle::Executable) {
+        &["__init__.py"]
     } else {
-        ["__init__.pyi", "__init__.py"]
+        &["__init__.pyi", "__init__.py"]
     };
     let dir_exists = timed_stat(observer, || dir_cache.dir_exists(&candidate_dir));
 
@@ -743,8 +743,6 @@ where
 {
     let module = module.as_str();
     let (first, rest) = module.split_once('.').unwrap_or((module, ""));
-    let shape_stub_first = format!("{first}-shape-stubs");
-    let stub_first = format!("{first}-stubs");
     let mut find = |first: &str| {
         find_module_components(
             first,
@@ -756,6 +754,14 @@ where
             observer,
         )
     };
+    if style_filter == Some(ModuleStyle::Executable) {
+        return ModuleSearchResult {
+            stub_result: None,
+            normal_result: find(first),
+        };
+    }
+    let shape_stub_first = format!("{first}-shape-stubs");
+    let stub_first = format!("{first}-stubs");
     let shape_stub_result = if include_shape_stubs {
         find(&shape_stub_first)
     } else {

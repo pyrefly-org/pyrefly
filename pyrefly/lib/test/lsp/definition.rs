@@ -6,6 +6,7 @@
  */
 
 use std::fs;
+use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
@@ -5549,5 +5550,165 @@ Definition Result: None
 "#
         .trim(),
         report.trim(),
+    );
+}
+
+// The stub and runtime source intentionally use different return types (`int` vs `str`) so hover
+// can confirm that type checking still reads the stub even when Go to Definition opens the source.
+const STUB_LOAD: &str = "def load() -> int: ...\n";
+const SOURCE_LOAD: &str = "def load() -> str: return 'source'\n";
+
+fn state_with_roots(
+    search_files: &[(&str, &str)],
+    site_files: &[(&str, &str)],
+    code: &str,
+) -> (TempDir, State, Handle) {
+    let root = TempDir::new().unwrap();
+    let search_dir = root.path().join("search");
+    let site_dir = root.path().join("site");
+    for (base, files) in [(&search_dir, search_files), (&site_dir, site_files)] {
+        for (rel, contents) in files {
+            let path = base.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+    }
+    let main_path = root.path().join("main.py");
+    fs::write(&main_path, code).unwrap();
+
+    let mut config = ConfigFile::default();
+    config.search_path_from_file = vec![search_dir];
+    config.interpreters.skip_interpreter_query = true;
+    config.python_environment.site_package_path = Some(vec![site_dir]);
+    config.configure();
+
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::filesystem(main_path),
+        config.get_sys_info(),
+    );
+    let state = State::new(
+        ConfigFinder::new_constant(ArcId::new(config)),
+        TEST_THREAD_COUNT,
+    );
+    let mut transaction = state.new_committable_transaction(Require::Everything, None);
+    transaction
+        .as_mut()
+        .run(slice::from_ref(&handle), Require::Everything, None);
+    state.commit_transaction(transaction, None);
+    (root, state, handle)
+}
+
+fn assert_definition_and_declaration(
+    state: &State,
+    handle: &Handle,
+    position: TextSize,
+    expected_def: &Path,
+    expected_decl: &Path,
+) {
+    let tx = state.transaction();
+    let defs = tx.goto_definition(handle, position).unwrap();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].module.path().as_path(), expected_def);
+    assert_eq!(defs[0].module.code_at(defs[0].range), "load");
+
+    let decls = tx.goto_declaration(handle, position).unwrap();
+    assert_eq!(decls.len(), 1);
+    assert_eq!(decls[0].module.path().as_path(), expected_decl);
+    assert_eq!(decls[0].module.code_at(decls[0].range), "load");
+
+    let hover = get_hover(&tx, handle, position, false).unwrap();
+    let Contents::MarkupContent(contents) = hover.contents else {
+        panic!("hover must contain markup");
+    };
+    assert!(contents.value.contains("-> int"), "{}", contents.value);
+}
+
+/// Verify Go to Definition skips a separate `demo-stubs` package (for both `__init__` and
+/// submodules) and opens runtime source, whether both live in one root or separate roots:
+/// - Same root: `site/demo-stubs/{__init__,sub}.pyi` alongside `site/demo/{__init__,sub}.py`
+///   (e.g., `pyyaml` + `types-pyyaml` in `site-packages`).
+/// - Separate roots: `search/demo-stubs/{__init__,sub}.pyi` on `search-path` and
+///   `site/demo/{__init__,sub}.py` on `site-package-path`.
+#[test]
+fn goto_definition_skips_separate_stub_package() {
+    let code = "import demo\nimport demo.sub\ndemo.load()\n#    ^\ndemo.sub.load()\n#        ^\n";
+    let positions = extract_cursors_for_test(code);
+
+    for (search_files, site_files, stub_root) in [
+        (
+            vec![],
+            vec![
+                ("demo-stubs/__init__.pyi", STUB_LOAD),
+                ("demo-stubs/sub.pyi", STUB_LOAD),
+                ("demo/__init__.py", SOURCE_LOAD),
+                ("demo/sub.py", SOURCE_LOAD),
+            ],
+            "site",
+        ),
+        (
+            vec![
+                ("demo-stubs/__init__.pyi", STUB_LOAD),
+                ("demo-stubs/sub.pyi", STUB_LOAD),
+            ],
+            vec![
+                ("demo/__init__.py", SOURCE_LOAD),
+                ("demo/sub.py", SOURCE_LOAD),
+            ],
+            "search",
+        ),
+    ] {
+        let (root, state, handle) = state_with_roots(&search_files, &site_files, code);
+        assert_definition_and_declaration(
+            &state,
+            &handle,
+            positions[0],
+            &root.path().join("site/demo/__init__.py"),
+            &root.path().join(stub_root).join("demo-stubs/__init__.pyi"),
+        );
+        assert_definition_and_declaration(
+            &state,
+            &handle,
+            positions[1],
+            &root.path().join("site/demo/sub.py"),
+            &root.path().join(stub_root).join("demo-stubs/sub.pyi"),
+        );
+    }
+}
+
+/// Verify Go to Definition skips a stub-only package in an earlier root instead of stopping early:
+/// `search/demo/__init__.pyi` on `search-path` must not shadow `site/demo/__init__.py` on
+/// `site-package-path`.
+#[test]
+fn goto_definition_skips_stub_init_in_earlier_root() {
+    let code = "import demo\ndemo.load()\n#    ^\n";
+    let (root, state, handle) = state_with_roots(
+        &[("demo/__init__.pyi", STUB_LOAD)],
+        &[("demo/__init__.py", SOURCE_LOAD)],
+        code,
+    );
+    assert_definition_and_declaration(
+        &state,
+        &handle,
+        extract_cursors_for_test(code)[0],
+        &root.path().join("site/demo/__init__.py"),
+        &root.path().join("search/demo/__init__.pyi"),
+    );
+}
+
+/// Verify Go to Definition still falls back to `search/demo-stubs/__init__.pyi` when no runtime
+/// `demo` package exists on `search-path` or `site-package-path`.
+#[test]
+fn goto_definition_falls_back_to_stub_without_source() {
+    let code = "import demo\ndemo.load()\n#    ^\n";
+    let (root, state, handle) =
+        state_with_roots(&[("demo-stubs/__init__.pyi", STUB_LOAD)], &[], code);
+    let stub = root.path().join("search/demo-stubs/__init__.pyi");
+    assert_definition_and_declaration(
+        &state,
+        &handle,
+        extract_cursors_for_test(code)[0],
+        &stub,
+        &stub,
     );
 }

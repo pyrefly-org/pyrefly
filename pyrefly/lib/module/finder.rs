@@ -702,9 +702,8 @@ fn find_directory_relative_fallback_import(
 ///
 /// [`ImportLookupMode`] may specify a [`ModuleStyle`], i.e. whether we prefer a `.py`
 /// or `.pyi` file. When provided,
-/// - if the result is an init file, we will treat the style as a preference, meaning
-///   if we find a match, we'll see if the preferred value exists, but return whatever we
-///   find immediately.
+/// - executable lookup skips `-stubs` packages and `.pyi` init files. Interface
+///   lookup prefers `.pyi` init files but accepts `.py` init files.
 /// - if our best result is a namespace, we return nothing. Anything else is always
 ///   preferable to a namespace.
 /// - otherwise, we return the first value if it matches the style. If nothing
