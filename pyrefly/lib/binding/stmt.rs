@@ -2854,7 +2854,7 @@ impl<'a> BindingsBuilder<'a> {
         is_optional_import: bool,
         is_relative_import: bool,
     ) -> Option<ModuleDiagnostic> {
-        if is_directory_import(module_name) || self.scopes.is_unreachable_from_static_test() {
+        if is_directory_import(module_name) {
             None
         } else {
             Some(ModuleDiagnostic {
@@ -2879,7 +2879,6 @@ impl<'a> BindingsBuilder<'a> {
                 is_in_type_checking_block: self.type_checking_depth > 0,
                 is_relative_import,
             },
-            is_unreachable: self.scopes.is_unreachable_from_static_test(),
         }
     }
 
