@@ -10,6 +10,7 @@ use std::iter::once;
 use std::iter::once_with;
 
 use pyrefly_build::handle::Handle;
+use pyrefly_config::config::ConfigSource;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
@@ -21,10 +22,9 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use vec1::Vec1;
 
-use super::DefinitionMetadata;
-use super::FindDefinitionItemWithDocstring;
-use super::FindPreference;
-use crate::config::config::ConfigSource;
+use crate::state::lsp::DefinitionMetadata;
+use crate::state::lsp::FindDefinitionItemWithDocstring;
+use crate::state::lsp::FindPreference;
 use crate::state::pytest::find_pytest_fixture_definitions_for_parameter;
 use crate::state::pytest::find_pytest_fixture_parameter_references;
 use crate::state::pytest::is_directly_parametrized;
@@ -90,7 +90,7 @@ impl<'a> Transaction<'a> {
     ///
     /// This runs during definition lookup. The common non-pytest path is cheap because we first
     /// require either a pytest fixture function or a test-named function.
-    pub(super) fn pytest_fixture_definitions_for_parameter(
+    pub(crate) fn pytest_fixture_definitions_for_parameter(
         &self,
         handle: &Handle,
         identifier: &Identifier,
@@ -210,7 +210,7 @@ impl<'a> Transaction<'a> {
     ///
     /// This is only used after the regular reference path has found a definition. Modules without
     /// pytest metadata return before walking the AST.
-    pub(super) fn local_pytest_fixture_parameter_references(
+    pub(crate) fn local_pytest_fixture_parameter_references(
         &self,
         handle: &Handle,
         definition_range: TextRange,

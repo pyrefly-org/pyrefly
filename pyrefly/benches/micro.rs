@@ -12,8 +12,9 @@
 //! checker (enum member resolution, enum value access, exhaustiveness, protocol
 //! structural matching, narrowing, gradual-typing calls, type-variable joins,
 //! inferred typed dicts, unions of typed dicts, overload resolution, nested generic
-//! construction, and the
-//! Polars/pandas schema-tracking dispatch chain run against non-DataFrame receivers)
+//! construction, the
+//! Polars/pandas schema-tracking dispatch chain run against non-DataFrame receivers,
+//! and comment-heavy source)
 //! and times a single in-memory check of it. `SHARED_STATE`
 //! pre-initializes the stdlib once, so only the snippet's check is measured, and
 //! each case asserts its expected error count up front so a scenario that stops
@@ -40,9 +41,9 @@ use criterion::Criterion;
 use criterion::criterion_group;
 use criterion::criterion_main;
 use dupe::Dupe;
-use pyrefly::state::load::FileContents;
-use pyrefly::state::require::Require;
-use pyrefly::state::state::State;
+use pyrefly::library::library::library::library::FileContents;
+use pyrefly::library::library::library::library::Require;
+use pyrefly::library::library::library::library::State;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error_kind::ErrorKind;
@@ -460,6 +461,13 @@ fn constructor_calls(count: usize) -> String {
     format!("class K: ...\n{calls}")
 }
 
+/// `count` comment-only lines followed by one statement, so that splitting the source into lines and
+/// reading its suppression comments dominate the check. Well-typed, so no errors.
+fn comment_lines(count: usize) -> String {
+    let comments = joined(count, "\n", |i| format!("# comment {i}"));
+    format!("{comments}\nx: int = 1\n")
+}
+
 fn pandas_method_calls(count: usize) -> String {
     const METHODS: [&str; 4] = ["head", "drop", "rename", "copy"];
     let calls = joined(count, "\n", |i| {
@@ -558,9 +566,57 @@ fn attribute_initialization(c: &mut Criterion) {
     group.finish();
 }
 
+fn comment_heavy_module(c: &mut Criterion) {
+    measure(c, "comment_lines_20000", comment_lines(20_000), 0);
+}
+
 /// Smoke benchmark validating the harness end-to-end.
 fn smoke(c: &mut Criterion) {
     measure(c, "smoke", "x: int = 1".to_owned(), 0);
+}
+
+/// A function that initializes `count` names, each under its own test of one guard, as in
+/// `if mode == 3: w3 = 3`. Every such test adds a fact that a later merge carries. With
+/// `reads`, each name is then read under the same test, which the facts prove initialized.
+fn guarded_initializations(count: usize, reads: bool) -> String {
+    let writes = joined(count, "\n", |i| {
+        format!("    if mode == {i}:\n        w{i} = {i}")
+    });
+    let reads = if reads {
+        joined(count, "\n", |i| {
+            format!("    if mode == {i}:\n        print(w{i})")
+        })
+    } else {
+        String::new()
+    };
+    format!("def handle(mode: int) -> None:\n{writes}\n{reads}")
+}
+
+/// A function that initializes `count` names in one branch under a single test of one guard,
+/// as in `if n is not None: w3 = 3`. The merge after the branch adds a fact for every name.
+fn assignments_under_one_guard(count: usize) -> String {
+    let writes = joined(count, "\n", |i| format!("        w{i} = {i}"));
+    format!("def handle(n: int | None) -> None:\n    if n is not None:\n{writes}\n")
+}
+
+/// Merges must not get slower as a function accumulates guarded initializations.
+fn guarded_initialization(c: &mut Criterion) {
+    let mut group = c.benchmark_group("guarded_initialization");
+    for (name, source) in [
+        ("writes_750", guarded_initializations(750, false)),
+        ("writes_and_reads_460", guarded_initializations(460, true)),
+        (
+            "assignments_under_one_guard_5k",
+            assignments_under_one_guard(5000),
+        ),
+    ] {
+        let code = Arc::new(FileContents::from_source(source));
+        assert_eq!(check_module(code.dupe(), "bench", BENCH_FILE), 0, "{name}");
+        group.bench_function(name, |b| {
+            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
+        });
+    }
+    group.finish();
 }
 
 fn enum_members(c: &mut Criterion) {
@@ -1234,6 +1290,19 @@ fn long_function(names: usize, body: impl Iterator<Item = String>) -> String {
 fn flow_merges(c: &mut Criterion) {
     let cases = [
         (
+            "many_branches_2k",
+            long_function(
+                200,
+                (0..2000).map(|k| {
+                    format!(
+                        "    if c == {k}:\n        v{} = v{} + 1\n",
+                        k % 200,
+                        (k * 7) % 200
+                    )
+                }),
+            ),
+        ),
+        (
             "many_loops_2k",
             long_function(
                 100,
@@ -1244,6 +1313,34 @@ fn flow_merges(c: &mut Criterion) {
                         (k * 3) % 100
                     )
                 }),
+            ),
+        ),
+        (
+            "new_names_in_branches_2k",
+            long_function(
+                1,
+                (0..2000).map(|k| format!("    if c - {k}:\n        w{k} = {k}\n")),
+            ),
+        ),
+        // A branch that a test of a value guards, assigning many names.
+        (
+            "value_guarded_branch_5k",
+            long_function(
+                1,
+                iter::once("    if n is not None:\n".to_owned())
+                    .chain((0..5000).map(|k| format!("        w{k} = {k}\n"))),
+            ),
+        ),
+        // Early exits from a `try` statement, each of which its `finally` body runs on.
+        (
+            "returns_through_finally_1k",
+            long_function(
+                200,
+                iter::once("    try:\n".to_owned())
+                    .chain((0..1000).map(|k| {
+                        format!("        if c == {k}:\n            return v{}\n", k % 200)
+                    }))
+                    .chain(iter::once("    finally:\n        v0 = 0\n".to_owned())),
             ),
         ),
         (
@@ -1291,6 +1388,7 @@ criterion_group!(
     benches,
     attribute_initialization,
     smoke,
+    guarded_initialization,
     enum_members,
     enum_value_access,
     enum_exhaustiveness,
@@ -1311,6 +1409,7 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    comment_heavy_module,
     suggestion_search,
     suggestion_whole_file,
     suggestion_real,

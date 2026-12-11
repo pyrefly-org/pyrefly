@@ -231,16 +231,22 @@ use lsp_types::WorkspaceSymbolRequest;
 use lsp_types::WorkspaceSymbolResponse;
 use pyrefly_build::handle::Handle;
 use pyrefly_build::source_db::SourceDatabase;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigScope;
 use pyrefly_config::config::ConfigSource;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_python::PYTHON_EXTENSIONS;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::folding::FoldKind;
+use pyrefly_python::module::Module;
 use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
+use pyrefly_types::class::ClassDefId;
+use pyrefly_types::class::ClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_util::absolutize::Absolutize as _;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::events::CategorizedEvents;
@@ -287,13 +293,10 @@ use tracing::warn;
 use uuid::Uuid;
 use vec1::Vec1;
 
-use crate::ModuleInfo;
 use crate::alt::types::class_metadata::ClassMro;
 use crate::binding::binding::KeyClassMro;
 use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::lsp::IndexingMode;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigScope;
 use crate::error::baseline::BaselineWrite;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::write_baseline_file;
@@ -311,6 +314,8 @@ use crate::lsp::non_wasm::code_lens::OverrideCodeLensRefreshNotification;
 use crate::lsp::non_wasm::code_lens::OverrideCodeLensRequest;
 use crate::lsp::non_wasm::code_lens::OverrideCodeLensTarget;
 use crate::lsp::non_wasm::code_lens::OverrideCodeLensTargets;
+use crate::lsp::non_wasm::connection::Connection;
+use crate::lsp::non_wasm::connection::MessageReader;
 use crate::lsp::non_wasm::convert_module_package::convert_module_package_code_actions;
 use crate::lsp::non_wasm::document_symbols::flatten_to_symbol_information;
 use crate::lsp::non_wasm::external_provider::ExternalProvider;
@@ -338,9 +343,9 @@ use crate::lsp::non_wasm::safe_delete_file::safe_delete_file_code_actions;
 use crate::lsp::non_wasm::stdlib::should_show_stdlib_error;
 use crate::lsp::non_wasm::type_error_display_status::BuildSystemStatus;
 use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatus;
-pub use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusChangedNotification;
+use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusChangedNotification;
 use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusChangedParams;
-pub use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusRequest;
+use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusRequest;
 use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusResponse;
 use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusV2;
 use crate::lsp::non_wasm::type_error_display_status::TypeErrorDisplayStatusVersion;
@@ -400,13 +405,10 @@ use crate::state::subscriber::CompositeSubscriber;
 use crate::state::subscriber::PublishDiagnosticsSubscriber;
 use crate::state::subscriber::Subscriber;
 use crate::state::transaction_manager::TransactionManager;
-use crate::tsp::convert_type_in_transaction;
+use crate::tsp::type_conversion::convert_type_in_transaction;
 use crate::tsp::type_facts::TypeFact;
 use crate::tsp::type_facts::TypeFactsQuery;
 use crate::tsp::type_facts::type_fact;
-use crate::types::class::ClassDefId;
-use crate::types::class::ClassType;
-use crate::types::env::TypeEnv;
 
 enum RequestError {
     Cancelled,
@@ -438,14 +440,14 @@ enum ReferenceTaskKind {
     CodeLens { version: Option<i32> },
 }
 
-pub struct InitializeInfo {
-    pub params: InitializeParams,
-    pub supports_diagnostic_markdown: bool,
+pub(crate) struct InitializeInfo {
+    pub(crate) params: InitializeParams,
+    pub(crate) supports_diagnostic_markdown: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum DiagnosticSource {
+enum DiagnosticSource {
     // The diagnostic comes from an in-progress transaction on the recheck thread
     Streaming,
     // The diagnostic comes from a committing transaction in the LSP thread
@@ -456,16 +458,13 @@ pub enum DiagnosticSource {
     DidClose,
 }
 
-pub enum DidCloseKind {
+enum DidCloseKind {
     NotebookDocument,
     TextDocument,
 }
 
 /// Interface exposed for TSP to interact with the LSP server
-pub trait TspInterface: Send + Sync + 'static {
-    /// Send a response back to the LSP client
-    fn send_response(&self, response: Response);
-
+pub(crate) trait TspInterface: Send + Sync + 'static {
     fn sender(&self) -> &Sender<Message>;
 
     fn lsp_queue(&self) -> &LspQueue;
@@ -621,15 +620,7 @@ pub trait TspInterface: Send + Sync + 'static {
     /// cell URIs (via the `open_notebook_cells` map). Returns `None` when
     /// the URI cannot be mapped to a path.
     fn resolve_uri_to_path(&self, uri: &Uri) -> Option<PathBuf>;
-
-    /// Return the cell index if `uri` is an open notebook cell, or `None`
-    /// for regular file URIs.
-    fn maybe_get_code_cell_index(&self, uri: &Uri) -> Option<usize>;
 }
-
-pub use super::connection::Connection;
-pub use super::connection::IoThread;
-pub use super::connection::MessageReader;
 
 struct ServerConnection(Connection);
 
@@ -932,12 +923,12 @@ mod tests {
     use serde_json::json;
     use starlark_map::small_set::SmallSet;
 
-    use super::SOURCE_FIX_ALL_PYREFLY;
-    use super::Server;
-    use super::client_uses_custom_hover_provider;
-    use super::escape_glob_path;
-    use super::format_diagnostic_message_for_markdown;
-    use super::matches_fix_all_kind;
+    use crate::lsp::non_wasm::server::SOURCE_FIX_ALL_PYREFLY;
+    use crate::lsp::non_wasm::server::Server;
+    use crate::lsp::non_wasm::server::client_uses_custom_hover_provider;
+    use crate::lsp::non_wasm::server::escape_glob_path;
+    use crate::lsp::non_wasm::server::format_diagnostic_message_for_markdown;
+    use crate::lsp::non_wasm::server::matches_fix_all_kind;
 
     #[test]
     fn test_exact_watch_pattern_serialization() {
@@ -1201,7 +1192,7 @@ struct CompletionResolveData {
     auto_import: AutoImportCompletionData,
 }
 
-pub struct Server {
+pub(crate) struct Server {
     connection: ServerConnection,
     lsp_queue: LspQueue,
     recheck_queue: HeavyTaskQueue,
@@ -1340,7 +1331,7 @@ pub struct Server {
     server_version: Option<String>,
 }
 
-pub fn shutdown_finish(sender: &Sender<Message>, reader: &mut MessageReader, id: RequestId) {
+fn shutdown_finish(sender: &Sender<Message>, reader: &mut MessageReader, id: RequestId) {
     let response = Response::new_ok(id, ());
     if sender.send(response.into()).is_err() {
         return;
@@ -1376,7 +1367,7 @@ pub fn shutdown_finish(sender: &Sender<Message>, reader: &mut MessageReader, id:
 // Waits for the client initialize request, returning the initialize request ID and params.
 // If the connection is closed, or we receive an exit notification, returns None.
 // If we receive an unexpected shutdown notification, respond and wait for exit.
-pub fn initialize_start(
+pub(crate) fn initialize_start(
     sender: &Sender<Message>,
     reader: &mut MessageReader,
 ) -> anyhow::Result<Option<(RequestId, InitializeInfo)>> {
@@ -1431,7 +1422,7 @@ pub fn initialize_start(
 // If the connection is closed, or we receive an exit notification, returns false.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ServerCapabilitiesWithTypeHierarchy {
+pub(crate) struct ServerCapabilitiesWithTypeHierarchy {
     #[serde(flatten)]
     base: ServerCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1466,7 +1457,7 @@ impl lsp_types::Request for HoverRequestWithVerbosity {
 }
 
 impl ServerCapabilitiesWithTypeHierarchy {
-    pub fn set_experimental(&mut self, value: Value) {
+    pub(crate) fn set_experimental(&mut self, value: Value) {
         self.base.experimental = Some(value);
     }
 }
@@ -1479,7 +1470,7 @@ struct InitializeResult<C> {
     server_info: Option<ServerInfo>,
 }
 
-pub fn initialize_finish<C: Serialize>(
+pub(crate) fn initialize_finish<C: Serialize>(
     sender: &Sender<Message>,
     reader: &mut MessageReader,
     id: RequestId,
@@ -1541,7 +1532,7 @@ pub fn initialize_finish<C: Serialize>(
 /// - priority_events includes those that should be handled as soon as possible (e.g. know that a
 ///   request is cancelled)
 /// - queued_events includes most of the other events.
-pub fn dispatch_lsp_events(server: &Server, reader: &mut MessageReader) {
+fn dispatch_lsp_events(server: &Server, reader: &mut MessageReader) {
     while let Some(msg) = reader.recv() {
         match msg {
             Message::Request(x) => {
@@ -1684,7 +1675,7 @@ fn client_uses_custom_hover_provider(initialization_params: &InitializeParams) -
         .unwrap_or(false)
 }
 
-pub fn capabilities(
+pub(crate) fn capabilities(
     indexing_mode: IndexingMode,
     initialization_params: &InitializeParams,
 ) -> ServerCapabilitiesWithTypeHierarchy {
@@ -1833,7 +1824,7 @@ pub fn capabilities(
     }
 }
 
-pub enum ProcessEvent {
+pub(crate) enum ProcessEvent {
     Continue,
     Exit,
 }
@@ -1853,7 +1844,7 @@ struct TypeHierarchyTarget {
     is_object: bool,
 }
 
-pub fn lsp_loop(
+pub(crate) fn lsp_loop(
     connection: Connection,
     mut reader: MessageReader,
     initialization: InitializeInfo,
@@ -3144,7 +3135,7 @@ impl Server {
         Ok(ProcessEvent::Continue)
     }
 
-    pub fn new(
+    pub(crate) fn new(
         connection: Connection,
         lsp_queue: LspQueue,
         initialize_params: InitializeParams,
@@ -3306,7 +3297,7 @@ impl Server {
         (s, initial_workspace_configuration_request)
     }
 
-    pub fn telemetry_state(&self) -> TelemetryServerState {
+    pub(crate) fn telemetry_state(&self) -> TelemetryServerState {
         TelemetryServerState {
             has_sourcedb: self.workspaces.sourcedb_available(),
             id: self.id,
@@ -3320,7 +3311,7 @@ impl Server {
 
     /// Record file-level telemetry stats for the given URI.
     /// If the URI is a notebook cell, maps it to the parent notebook path.
-    pub fn set_file_stats(&self, uri: Uri, telemetry: &mut TelemetryEvent) {
+    fn set_file_stats(&self, uri: Uri, telemetry: &mut TelemetryEvent) {
         let path = if let Some(notebook_path) = self.open_notebook_cells.read().get(&uri) {
             Some(notebook_path.clone())
         } else {
@@ -5287,7 +5278,7 @@ impl Server {
                     ..
                 } = definition;
                 // find_global_implementations_from_definition returns Vec<TextRangeWithModule>
-                // but we need to return Vec<(ModuleInfo, Vec<TextRange>)> to match the helper's
+                // but we need to return Vec<(Module, Vec<TextRange>)> to match the helper's
                 // expected format. Group implementations by module while preserving order.
                 let implementations = transaction.find_global_implementations_from_definition(
                     *handle.sys_info(),
@@ -5295,7 +5286,7 @@ impl Server {
                 )?;
 
                 // Group consecutive implementations by module, preserving the sorted order
-                let mut grouped: Vec<(ModuleInfo, Vec<TextRange>)> = Vec::new();
+                let mut grouped: Vec<(Module, Vec<TextRange>)> = Vec::new();
                 for impl_with_module in implementations {
                     if let Some((last_module, ranges)) = grouped.last_mut()
                         && last_module.path() == impl_with_module.module.path()
@@ -5307,7 +5298,7 @@ impl Server {
                 }
                 Ok(grouped)
             },
-            move |results: Vec<(ModuleInfo, Vec<TextRange>)>| {
+            move |results: Vec<(Module, Vec<TextRange>)>| {
                 let mut lsp_targets = Vec::new();
                 for (info, ranges) in results {
                     if let Some(mut uri) = module_info_to_uri(&info, path_remapper.as_ref()) {
@@ -6008,7 +5999,7 @@ impl Server {
                     .unwrap_or_default();
                 Ok((local_results?, external_results))
             },
-            move |results: (Vec<(ModuleInfo, Vec<TextRange>)>, Vec<(Uri, Vec<Range>)>)| {
+            move |results: (Vec<(Module, Vec<TextRange>)>, Vec<(Uri, Vec<Range>)>)| {
                 let (local_results, external_results) = results;
 
                 let mut locations: SmallMap<Uri, Vec<Range>> = SmallMap::new();
@@ -7165,7 +7156,7 @@ impl Server {
         )
     }
 
-    pub fn to_lsp_location(&self, location: &TextRangeWithModule) -> Option<Location> {
+    fn to_lsp_location(&self, location: &TextRangeWithModule) -> Option<Location> {
         let TextRangeWithModule {
             module: definition_module_info,
             range,
@@ -7201,17 +7192,17 @@ impl Server {
             })
     }
 
-    pub fn from_lsp_position(
+    pub(crate) fn from_lsp_position(
         &self,
         uri: &Uri,
-        module: &ModuleInfo,
+        module: &Module,
         position: Position,
     ) -> TextSize {
         let notebook_cell = self.maybe_get_code_cell_index(uri);
         module.from_lsp_position(position, notebook_cell)
     }
 
-    pub fn from_lsp_range(&self, uri: &Uri, module: &ModuleInfo, position: Range) -> TextRange {
+    pub(crate) fn from_lsp_range(&self, uri: &Uri, module: &Module, position: Range) -> TextRange {
         let notebook_cell = self.maybe_get_code_cell_index(uri);
         module.from_lsp_range(position, notebook_cell)
     }
@@ -7764,10 +7755,6 @@ impl Server {
 }
 
 impl TspInterface for Server {
-    fn send_response(&self, response: Response) {
-        self.send_response(response)
-    }
-
     fn sender(&self) -> &Sender<Message> {
         &self.connection.0.sender
     }
@@ -8045,9 +8032,5 @@ impl TspInterface for Server {
 
     fn resolve_uri_to_path(&self, uri: &Uri) -> Option<PathBuf> {
         self.path_for_uri_or_notebook_cell(uri)
-    }
-
-    fn maybe_get_code_cell_index(&self, uri: &Uri) -> Option<usize> {
-        Self::maybe_get_code_cell_index(self, uri)
     }
 }

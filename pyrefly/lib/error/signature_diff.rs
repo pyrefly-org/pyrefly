@@ -133,11 +133,11 @@ fn diff_ranges(expected: &str, found: &str) -> Option<(Range<usize>, Range<usize
 }
 
 /// A signature as displayed in a signature diff.
-pub struct DisplayedSignature<'a> {
-    pub text: &'a str,
+pub(crate) struct DisplayedSignature<'a> {
+    pub(crate) text: &'a str,
     /// The display of each parameter, in the order the parameter list displays them. The
     /// parameter indices of a `ParamsSubsetError` point into this list.
-    pub params: &'a [String],
+    pub(crate) params: &'a [String],
 }
 
 /// Find the byte range of parameter `index` within the parameters of `sig`, which occupy
@@ -158,7 +158,7 @@ fn param_range(
 }
 
 /// The parts of two signatures that fail the assignability check.
-pub enum SignatureFailure<'a> {
+pub(crate) enum SignatureFailure<'a> {
     /// The parameters fail as `params` describes, and the return types also fail if
     /// `return_type` is set.
     Params {
@@ -258,7 +258,7 @@ fn mismatch_spans(
 /// The gutter-stripping logic depends on the current output format of
 /// `SnippetRenderer::plain()`. If that format changes upstream, this
 /// post-processing may need to be updated.
-pub fn render_signature_diff(
+pub(crate) fn render_signature_diff(
     expected: &DisplayedSignature,
     found: &DisplayedSignature,
     failure: Option<&SignatureFailure>,
@@ -323,7 +323,7 @@ pub fn render_signature_diff(
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayedSignature;
+    use crate::error::signature_diff::DisplayedSignature;
     use crate::test::util::TestEnv;
 
     /// A signature whose parameters are not located, for tests without a callable subset failure.
@@ -786,7 +786,7 @@ class B(A):
     /// because `diff_ranges` produced a span past the end of the source string.
     #[test]
     fn test_render_signature_diff_callable_prefix_return_type() {
-        use super::render_signature_diff;
+        use crate::error::signature_diff::render_signature_diff;
         let expected = "() -> EdgeFoo | EdgeBar";
         let found = "() -> Edge";
         // Should not panic. The diff should highlight the return type difference.
@@ -799,7 +799,7 @@ class B(A):
 
     #[test]
     fn test_render_signature_diff_unicode_literal_return_type() {
-        use super::render_signature_diff;
+        use crate::error::signature_diff::render_signature_diff;
 
         let expected = "def _money_desc(cls: type[PensionAsset]) -> Literal['累计可领(元)']: ...";
         let found = "def _money_desc(cls: type[PensionAsset]) -> Literal['90岁累计可领(元)']: ...";

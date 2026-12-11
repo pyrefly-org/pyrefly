@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use pyrefly_config::args::ConfigOverrideArgs;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::file_kind::ConfigFileKind;
 use pyrefly_config::migration::run::MigrationResult;
 use pyrefly_config::migration::run::MigrationSource;
@@ -28,7 +29,6 @@ use crate::commands::check;
 use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::files::FilesArgs;
 use crate::commands::util::CommandExitStatus;
-use crate::config::config::ConfigFile;
 
 const MAX_ERRORS_TO_PROMPT_SUPPRESSION: usize = 100;
 
@@ -68,17 +68,8 @@ pub struct InitArgs {
 }
 
 impl InitArgs {
-    pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            non_interactive: false,
-            migrate_from: MigrationSource::Auto,
-            dry_run: false,
-            print_config: false,
-        }
-    }
-
-    pub fn new_migration(path: PathBuf) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
             non_interactive: false,
@@ -107,7 +98,7 @@ impl InitArgs {
         input == "y" || input == "Y"
     }
 
-    pub fn run(
+    pub(crate) fn run(
         &self,
         version: &str,
         wrapper: Option<ConfigConfigurerWrapper>,
@@ -414,7 +405,6 @@ mod test {
     use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
 
     const TEST_VERSION: &str = "0.0.0";
-    use tempfile;
     use tempfile::TempDir;
 
     use super::*;

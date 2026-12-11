@@ -17,6 +17,7 @@ use dupe::Dupe;
 use pyrefly_bundled::bundled_typeshed;
 use pyrefly_bundled::bundled_typeshed_paths;
 use pyrefly_bundled::bundled_typeshed_versions;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_python::module_name::ModuleName;
@@ -29,7 +30,6 @@ use starlark_map::small_map::SmallMap;
 use tracing::debug;
 use tracing::warn;
 
-use crate::config::config::ConfigFile;
 use crate::module::bundled::Bundle;
 use crate::module::bundled::BundleFile;
 use crate::module::bundled::BundledStub;
@@ -156,7 +156,7 @@ fn stdlib_error_overrides() -> HashMap<ErrorKind, Severity> {
 /// `typeshed_path` config option. Stdlib modules will be resolved from
 /// `<typeshed_path>/stdlib`; the source database supports virtual typesheds supplied by
 /// embedders.
-pub fn custom_typeshed_stdlib_config(config: &ConfigFile) -> ArcId<ConfigFile> {
+pub(crate) fn custom_typeshed_stdlib_config(config: &ConfigFile) -> ArcId<ConfigFile> {
     let mut config_file =
         create_bundled_stub_config(None, Some(stdlib_error_overrides()), Some(true));
     config_file.typeshed_path = config.typeshed_path.clone();
@@ -241,7 +241,7 @@ static CUSTOM_TYPESHED_VERSIONS: LazyLock<RwLock<HashMap<InternedPath, CustomVer
 
 /// Forget every custom typeshed's parsed metadata, so the next lookup re-reads it from disk.
 /// Called when a watched `VERSIONS` file changes.
-pub fn clear_custom_typeshed_versions() {
+pub(crate) fn clear_custom_typeshed_versions() {
     CUSTOM_TYPESHED_VERSIONS.write().clear();
 }
 
@@ -253,7 +253,11 @@ pub fn clear_custom_typeshed_versions() {
 /// than once at load. A module with no declared ancestor is allowed through: absence of metadata
 /// is not evidence of removal. Answering "excludes" rather than "allows" keeps the safe answer
 /// on `false`, so a typeshed we know nothing about is never filtered.
-pub fn custom_typeshed_excludes(stdlib: &Path, module: ModuleName, version: PythonVersion) -> bool {
+pub(crate) fn custom_typeshed_excludes(
+    stdlib: &Path,
+    module: ModuleName,
+    version: PythonVersion,
+) -> bool {
     /// Why the metadata was unusable goes to `debug!`; the caller emits the single user-facing
     /// warning, so that re-reads after a `VERSIONS` edit do not repeat it on every lookup.
     fn load(stdlib: &Path) -> CustomVersions {
@@ -304,15 +308,15 @@ pub fn custom_typeshed_excludes(stdlib: &Path, module: ModuleName, version: Pyth
 
 impl BundledTypeshedStdlib {
     /// Decompress the stubs now instead of when the first one is loaded.
-    pub fn preload(&self) {
+    pub(crate) fn preload(&self) {
         self.bundle.preload();
     }
 
-    pub fn has_module(&self, module: ModuleName) -> bool {
+    pub(crate) fn has_module(&self, module: ModuleName) -> bool {
         self.versions.contains_key(&module)
     }
 
-    pub fn is_available_for_python_version(
+    pub(crate) fn is_available_for_python_version(
         &self,
         module: ModuleName,
         version: PythonVersion,
@@ -322,7 +326,7 @@ impl BundledTypeshedStdlib {
             .is_some_and(|range| range.contains(version))
     }
 
-    pub fn find_for_python_version(
+    pub(crate) fn find_for_python_version(
         &self,
         module: ModuleName,
         version: PythonVersion,
@@ -333,7 +337,7 @@ impl BundledTypeshedStdlib {
         self.find(module)
     }
 
-    pub fn modules_for_python_version(
+    pub(crate) fn modules_for_python_version(
         &self,
         version: PythonVersion,
     ) -> impl Iterator<Item = ModuleName> + '_ {

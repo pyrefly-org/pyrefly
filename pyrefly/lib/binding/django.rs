@@ -23,7 +23,7 @@ const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
-pub fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
+pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
     let mut flags = SmallMap::new();
     for stmt in body {
         if let Stmt::Assign(assign) = stmt
@@ -44,22 +44,22 @@ pub fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
 
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default)]
-pub struct DjangoFieldInfo {
+pub(crate) struct DjangoFieldInfo {
     /// The name of the field that has primary_key=True, if any.
-    pub primary_key_field: Option<Name>,
+    pub(crate) primary_key_field: Option<Name>,
     /// Names of ForeignKey and OneToOneField fields.
-    pub foreign_key_like_fields: Vec<Name>,
+    pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields that may create reverse relationships.
-    pub relation_fields: Vec<Name>,
+    pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
-    pub fields_with_choices: Vec<Name>,
+    pub(crate) fields_with_choices: Vec<Name>,
 }
 
 impl<'a> BindingsBuilder<'a> {
     /// Extract Django field information from class body field definitions.
     /// Scans all fields assigned in the class body for Django-specific patterns
     /// (primary_key, ForeignKey, choices).
-    pub fn extract_django_fields_from_class_body(
+    pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
     ) -> DjangoFieldInfo {

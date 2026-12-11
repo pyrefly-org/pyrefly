@@ -107,7 +107,7 @@ pub static GENERATED_FILE_CONFIG_OVERRIDE: LazyLock<
 
 /// One or more path patterns that select a sub-config.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct SubConfigMatches {
+pub(crate) struct SubConfigMatches {
     first: Glob,
     rest: Vec<Glob>,
 }
@@ -184,9 +184,9 @@ impl<'de> Deserialize<'de> for SubConfigMatches {
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize, Clone)]
 pub struct SubConfig {
-    pub matches: SubConfigMatches,
+    pub(crate) matches: SubConfigMatches,
     #[serde(flatten)]
-    pub settings: ConfigBase,
+    pub(crate) settings: ConfigBase,
 }
 
 impl SubConfig {
@@ -230,14 +230,14 @@ pub struct ResolvedConfigs(Arc<RwLock<SmallMap<ResolvedConfigKey, Arc<ResolvedCo
 #[serde(rename_all = "kebab-case")]
 pub struct CoverageConfig {
     /// Takes precedence over `project_includes` when set.
-    pub includes: Option<Globs>,
+    pub(crate) includes: Option<Globs>,
 
     /// Takes precedence over `project_excludes` when set; `--project-excludes` still wins.
-    pub excludes: Option<Globs>,
+    pub(crate) excludes: Option<Globs>,
 
     /// Any unknown config items
     #[serde(default, flatten)]
-    pub(crate) extras: ExtraConfigs,
+    extras: ExtraConfigs,
 }
 
 impl CoverageConfig {
@@ -314,6 +314,20 @@ pub enum ConfigSource {
 impl Default for ConfigSource {
     fn default() -> Self {
         Self::Synthetic(None)
+    }
+}
+
+impl Display for ConfigSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Synthetic(_) => write!(f, "Default configuration"),
+            Self::PythonToolMarker(path) | Self::Marker(path) | Self::FailedParse(path) => write!(
+                f,
+                "Default configuration for project root marked by `{}`",
+                path.display()
+            ),
+            Self::File(path) => write!(f, "Configuration at `{}`", path.display()),
+        }
     }
 }
 
@@ -561,7 +575,7 @@ impl FallbackSearchPath {
         }
     }
 
-    pub fn repr_for_directory(&self, directory: Option<&Path>) -> String {
+    fn repr_for_directory(&self, directory: Option<&Path>) -> String {
         match (self, directory) {
             (Self::Explicit(paths), _) => format!("{:?}", **paths),
             (Self::DirectoryRelative(c), Some(start)) => format!("{:?}", &**c.get_ancestors(start)),
@@ -948,6 +962,10 @@ pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub django_model_modules: Vec<ModuleName>,
 
+    /// Django settings module used to resolve AUTH_USER_MODEL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub django_settings_module: Option<ModuleName>,
+
     /// Runtime-only metadata. Populated by `resolve_unconfigured_config`
     /// when this `ConfigFile` was synthesized rather than loaded from a
     /// `pyrefly.toml` / `[tool.pyrefly]` section, and by the `--preset`
@@ -1016,6 +1034,7 @@ impl Default for ConfigFile {
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
             django_model_modules: Vec::new(),
+            django_settings_module: None,
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         }
@@ -1176,9 +1195,9 @@ impl ConfigFile {
 
 impl ConfigFile {
     pub const PYREFLY_FILE_NAME: &str = "pyrefly.toml";
-    pub const PYREFLY_HIDDEN_FILE_NAME: &str = ".pyrefly.toml";
+    const PYREFLY_HIDDEN_FILE_NAME: &str = ".pyrefly.toml";
     pub const PYPROJECT_FILE_NAME: &str = "pyproject.toml";
-    pub const CONFIG_FILE_NAMES: &[&str] = &[
+    pub(crate) const CONFIG_FILE_NAMES: &[&str] = &[
         Self::PYREFLY_FILE_NAME,
         Self::PYREFLY_HIDDEN_FILE_NAME,
         Self::PYPROJECT_FILE_NAME,
@@ -1198,7 +1217,7 @@ impl ConfigFile {
 
     /// Files that don't contain pyrefly-specific config information but indicate that we're at the
     /// root of a Python project, which should be added to the search path.
-    pub const ADDITIONAL_ROOT_FILE_NAMES: &[&str] = &["mypy.ini", "pyrightconfig.json"];
+    pub(crate) const ADDITIONAL_ROOT_FILE_NAMES: &[&str] = &["mypy.ini", "pyrightconfig.json"];
 
     /// Typeshed's own record of which Python versions each stdlib module exists on, at the root
     /// of a typeshed's `stdlib/` directory.
@@ -1261,7 +1280,7 @@ impl ConfigFile {
         .unwrap_or_else(|_| Globs::empty())
     }
 
-    pub fn default_true() -> bool {
+    pub(crate) fn default_true() -> bool {
         true
     }
 
@@ -1275,7 +1294,7 @@ impl ConfigFile {
         self.python_environment.python_version.unwrap()
     }
 
-    pub fn python_platform(&self) -> &PythonPlatform {
+    pub(crate) fn python_platform(&self) -> &PythonPlatform {
         // we can use unwrap here, because the value in the root config must
         // be set in `ConfigFile::configure()`.
         self.python_environment.python_platform.as_ref().unwrap()
@@ -1299,7 +1318,7 @@ impl ConfigFile {
 
     /// Explicit search paths from CLI args and config file, excluding the
     /// heuristic import_root.
-    pub fn explicit_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+    fn explicit_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         self.search_path_from_args
             .iter()
             .chain(self.search_path_from_file.iter())
@@ -1313,7 +1332,7 @@ impl ConfigFile {
     }
 
     /// The heuristic import_root, if search path heuristics are enabled.
-    pub fn heuristic_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+    fn heuristic_search_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         if self.disable_search_path_heuristics {
             None.iter()
         } else {
@@ -1324,7 +1343,7 @@ impl ConfigFile {
     /// The fallback search path, if search path heuristics are enabled. Module naming, import
     /// lookup, and the import lookup path in errors read the fallback search path through this
     /// method, so they agree on when it applies.
-    pub fn heuristic_fallback_search_path(&self) -> Option<&FallbackSearchPath> {
+    fn heuristic_fallback_search_path(&self) -> Option<&FallbackSearchPath> {
         (!self.disable_search_path_heuristics).then_some(&self.fallback_search_path)
     }
 
@@ -1338,6 +1357,31 @@ impl ConfigFile {
             || Arc::new(Vec::new()),
             |fallback| fallback.for_directory(directory),
         )
+    }
+
+    /// The directories on the fallback search path that can be import roots for a file in
+    /// `directory`. On the directory-relative fallback search path, a directory inside a regular
+    /// package is left out: it is never an import root at runtime, since it would truncate the
+    /// package's module names. `is_file` reports whether a path is an existing file.
+    pub fn fallback_import_roots_for_directory(
+        &self,
+        directory: Option<&Path>,
+        is_file: impl Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        let directory_relative = matches!(
+            self.fallback_search_path,
+            FallbackSearchPath::DirectoryRelative(_)
+        );
+        self.fallback_search_path_for_directory(directory)
+            .iter()
+            .filter(|root| {
+                !directory_relative
+                    || !["__init__.py", "__init__.pyi"]
+                        .iter()
+                        .any(|init| is_file(&root.join(init)))
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn site_package_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
@@ -1491,6 +1535,22 @@ impl ConfigFile {
         )
     }
 
+    /// Whether `replace-imports-with-any` or `replace-untyped-imports-with-any` has any pattern
+    /// configured for `path`.
+    #[expect(dead_code, reason = "preparatory plumbing for an upcoming commit")]
+    pub(crate) fn has_import_replacements(&self, path: Option<&ModulePath>) -> bool {
+        let resolved = match path {
+            Some(path) => self.resolved(path),
+            None => self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]),
+        };
+        !ConfigBase::get_replace_imports_with_any(&resolved.settings)
+            .expect(RESOLVED_SETTING)
+            .is_empty()
+            || !ConfigBase::get_replace_untyped_imports_with_any(&resolved.settings)
+                .expect(RESOLVED_SETTING)
+                .is_empty()
+    }
+
     /// Whether to use shape comments and shape-stub packages throughout this project.
     pub fn use_shape_comments_and_stubs(&self) -> bool {
         self.use_shape_comments_and_stubs
@@ -1581,7 +1641,7 @@ impl ConfigFile {
             .expect(RESOLVED_SETTING)
     }
 
-    pub fn enabled_ignores(&self, path: &ModulePath) -> SmallSet<Tool> {
+    pub(crate) fn enabled_ignores(&self, path: &ModulePath) -> SmallSet<Tool> {
         self.resolved(path)
             .settings
             .enabled_ignores
@@ -1589,7 +1649,7 @@ impl ConfigFile {
             .expect(RESOLVED_SETTING)
     }
 
-    pub fn type_ignore_unknown_tag_behavior(
+    pub(crate) fn type_ignore_unknown_tag_behavior(
         &self,
         path: &ModulePath,
     ) -> TypeIgnoreUnknownTagBehavior {
@@ -1754,7 +1814,8 @@ impl ConfigFile {
     }
 
     /// Create a `Handle` for the given path, deriving its module name from the search paths,
-    /// falling back to `self.fallback_search_path` and finally `__unknown__`.
+    /// falling back to `self.fallback_search_path`, then to a name relative to the config root
+    /// (see `ModuleName::project_relative`), and finally `__unknown__`.
     pub fn handle_from_module_path(&self, module_path: ModulePath) -> Handle {
         let named_by = |db: &Option<ArcId<Box<dyn SourceDatabase>>>| {
             db.as_ref()
@@ -1787,13 +1848,25 @@ impl ConfigFile {
                     .chain(interpreter_stdlib)
                     .chain(self.site_package_path())
                     .chain(self.heuristic_search_path());
-                let fallback_paths = self.fallback_search_path_for_directory(path.parent());
+                // Naming uses the same import roots as import lookup, or the file's relative
+                // imports would resolve against a truncated package.
+                let fallback_paths =
+                    self.fallback_import_roots_for_directory(path.parent(), Path::is_file);
                 let module_kind = ModuleName::from_path_with_fallback(
                     path,
                     search_paths,
                     fallback_paths.iter(),
                     &self.extra_file_extensions,
                 )
+                .or_else(|| {
+                    if self.disable_search_path_heuristics || !self.from_real_config_file() {
+                        return None;
+                    }
+                    let root = self.source.root_from_file()?.to_path_buf();
+                    ModuleName::from_path(path, [root].iter(), &self.extra_file_extensions).map(
+                        |name| ModuleNameWithKind::fallback(ModuleName::project_relative(name)),
+                    )
+                })
                 .unwrap_or(ModuleNameWithKind::guaranteed(ModuleName::unknown()));
                 Handle::from_with_module_name_kind(module_kind, module_path, self.get_sys_info())
             }
@@ -2769,7 +2842,7 @@ impl Display for ConfigFile {
 }
 
 /// Returns an error if the path is definitely invalid.
-pub fn validate_path(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn validate_path(path: &Path) -> anyhow::Result<()> {
     match path.try_exists() {
         Ok(true) => Ok(()),
         Err(err) => {
@@ -3240,6 +3313,7 @@ mod tests {
                 skip_lsp_config_indexing: false,
                 extra_file_extensions: Vec::new(),
                 django_model_modules: Vec::new(),
+                django_settings_module: None,
                 synthesized_preset_reason: None,
                 extended_config_paths: Vec::new(),
             }
@@ -3591,6 +3665,7 @@ mod tests {
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
             django_model_modules: Vec::new(),
+            django_settings_module: None,
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         };
@@ -3679,6 +3754,7 @@ mod tests {
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
             django_model_modules: Vec::new(),
+            django_settings_module: None,
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         };
@@ -5072,7 +5148,7 @@ output-format = "omit-errors"
             fs::write(
                 &path,
                 format!(
-                    "{prefix}django-model-modules = [\"authors.models\", \"app.books.models\"]"
+                    "{prefix}django-model-modules = [\"authors.models\", \"app.books.models\"]\ndjango-settings-module = \"project.settings\""
                 ),
             )
             .unwrap();
@@ -5084,6 +5160,10 @@ output-format = "omit-errors"
                     .iter()
                     .map(ConfigError::get_message)
                     .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                config.django_settings_module,
+                Some(ModuleName::from_str("project.settings")),
             );
             assert_eq!(
                 config.django_model_modules,
@@ -5520,6 +5600,80 @@ output-format = "omit-errors"
         ));
         assert_eq!(test.module(), ModuleName::from_str("tests.helpers"));
         assert!(test.is_fallback());
+    }
+
+    #[test]
+    fn test_fallback_import_roots_skip_regular_package_directories() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        TestPath::setup_test_directory(
+            root,
+            vec![TestPath::dir(
+                "tests",
+                vec![TestPath::file("__init__.py"), TestPath::dir("sub", vec![])],
+            )],
+        );
+        let tests = root.join("tests");
+        let sub = tests.join("sub");
+        let mut config = ConfigFile {
+            fallback_search_path: FallbackSearchPath::DirectoryRelative(
+                DirectoryRelativeFallbackSearchPathCache::new(Some(root.to_path_buf())),
+            ),
+            ..Default::default()
+        };
+        let all = config.fallback_search_path_for_directory(Some(&sub));
+        assert!(all.contains(&tests));
+        assert_eq!(
+            config.fallback_import_roots_for_directory(Some(&sub), Path::is_file),
+            all.iter()
+                .filter(|p| **p != tests)
+                .cloned()
+                .collect::<Vec<_>>(),
+            "`tests/` has an `__init__.py`, so it is not an import root"
+        );
+        config.fallback_search_path = FallbackSearchPath::Explicit(Arc::new(vec![tests.clone()]));
+        assert_eq!(
+            config.fallback_import_roots_for_directory(Some(&sub), Path::is_file),
+            vec![tests],
+            "the explicit fallback search path is used as given"
+        );
+    }
+
+    #[test]
+    fn test_file_outside_import_roots_is_named_from_config_root() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        let mut config = ConfigFile {
+            source: ConfigSource::File(root.join(ConfigFile::PYREFLY_FILE_NAME)),
+            import_root: Some(root.join("src")),
+            ..Default::default()
+        };
+        config.python_environment.set_empty_to_default();
+        config.interpreters.skip_interpreter_query = true;
+        config.configure();
+        let name = |config: &ConfigFile| {
+            config
+                .handle_from_module_path(ModulePath::filesystem(root.join("tests/sub/test_a.py")))
+                .module()
+        };
+
+        assert_eq!(
+            name(&config),
+            ModuleName::from_str("<project>.tests.sub.test_a")
+        );
+        config.disable_search_path_heuristics = true;
+        assert_eq!(
+            name(&config),
+            ModuleName::unknown(),
+            "the name is a search path heuristic"
+        );
+        config.disable_search_path_heuristics = false;
+        config.source = ConfigSource::PythonToolMarker(root.join(ConfigFile::PYPROJECT_FILE_NAME));
+        assert_eq!(
+            name(&config),
+            ModuleName::unknown(),
+            "a pyproject.toml without a pyrefly section is not a config file"
+        );
     }
 
     #[test]

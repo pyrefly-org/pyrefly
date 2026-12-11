@@ -6,6 +6,7 @@
  */
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use lsp_types::DocumentChange;
 use lsp_types::Edit;
@@ -161,7 +162,7 @@ impl<'a> RenameUsageVisitor<'a> {
 ///
 /// If the client supports `workspace.workspaceEdit.documentChanges`, the response will use
 /// `document_changes` instead of `changes` for better ordering guarantees and version checking.
-pub fn will_rename_files(
+pub(crate) fn will_rename_files(
     state: &State,
     transaction: &Transaction<'_>,
     params: RenameFilesParams,
@@ -224,7 +225,7 @@ pub fn will_rename_files(
             &new_path,
             config.search_path().chain(
                 config
-                    .fallback_search_path_for_directory(new_path.parent())
+                    .fallback_import_roots_for_directory(new_path.parent(), Path::is_file)
                     .iter(),
             ),
             &config.extra_file_extensions,

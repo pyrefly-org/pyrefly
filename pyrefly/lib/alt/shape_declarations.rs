@@ -11,18 +11,18 @@
 use std::sync::Arc;
 
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::TParamsSource;
+use pyrefly_types::types::Type;
 use pyrefly_util::visit::Visit;
 use ruff_text_size::TextRange;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::binding::shape_type::ShapeDeclaration;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::types::Type;
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Report each dimension a definition declares whose name is already a type
@@ -79,7 +79,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// argument order of a generic does not depend on whether those were written
     /// as PEP 695 syntax or as a `Generic[...]` base, which reach this point by
     /// different routes.
-    pub fn finalize_class_tparams(
+    pub(crate) fn finalize_class_tparams(
         &self,
         name_range: TextRange,
         mut tparams: Vec<Quantified>,
@@ -99,7 +99,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// to this definition; it is deliberately not an inference variable that each
     /// call would instantiate independently. A nested definition may capture that
     /// symbol, just as it may capture a native type parameter from this definition.
-    pub fn collect_declared_dimensions(
+    pub(crate) fn collect_declared_dimensions(
         &self,
         callable: &impl Visit<Type>,
         tparams: &Arc<TParams>,

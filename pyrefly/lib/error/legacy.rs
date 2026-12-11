@@ -9,6 +9,8 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 
+use pyrefly_config::config::BaselineFormat;
+use pyrefly_config::config::BaselineMatchingMode;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_util::absolutize::Absolutize;
 use pyrefly_util::thread_pool::in_thread_pool;
@@ -16,8 +18,6 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::config::config::BaselineFormat;
-use crate::config::config::BaselineMatchingMode;
 use crate::error::error::Error;
 use crate::error::error::ReportedError;
 
@@ -53,14 +53,14 @@ fn default_legacy_severity() -> Severity {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct LegacyError {
     line: usize,
-    pub column: usize,
+    pub(crate) column: usize,
     stop_line: usize,
     stop_column: usize,
-    pub path: String,
+    pub(crate) path: String,
     /// This field is no longer used in Pyrefly. It is kept here for Pyre1 backward compatibility.
     code: i32,
     /// The kebab-case name of the error kind.
-    pub name: String,
+    pub(crate) name: String,
     description: String,
     concise_description: String,
     /// This field is not part of Pyre1 error format. But it's useful for Pyrefly clients
@@ -79,7 +79,7 @@ pub struct LegacyError {
 }
 
 impl LegacyError {
-    pub fn from_error(relative_to: &Path, reported: &impl ReportedError) -> Self {
+    pub(crate) fn from_error(relative_to: &Path, reported: &impl ReportedError) -> Self {
         Self::with_path(relative_path(relative_to, reported.error()), reported)
     }
 
@@ -106,14 +106,14 @@ impl LegacyError {
     }
 
     /// Mark the error as suppressed by an ignore comment.
-    pub fn into_suppressed(self) -> Self {
+    pub(crate) fn into_suppressed(self) -> Self {
         Self {
             suppressed: true,
             ..self
         }
     }
 
-    pub fn severity(&self) -> Severity {
+    pub(crate) fn severity(&self) -> Severity {
         self.severity
     }
 
@@ -142,8 +142,8 @@ impl LegacyError {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct LegacyErrors {
-    pub errors: Vec<LegacyError>,
+pub(crate) struct LegacyErrors {
+    pub(crate) errors: Vec<LegacyError>,
 }
 
 /// Below this many errors, `LegacyErrors::from_errors` converts on the calling thread, where
@@ -153,7 +153,7 @@ const PARALLEL_CONVERSION_MIN_ERRORS: usize = 4096;
 impl LegacyErrors {
     /// Convert `errors`, in parallel when there are many. Errors from one module are usually
     /// adjacent, so each run of errors with the same path relativizes that path once.
-    pub fn from_errors<E: ReportedError>(relative_to: &Path, errors: &[E]) -> Self {
+    pub(crate) fn from_errors<E: ReportedError>(relative_to: &Path, errors: &[E]) -> Self {
         fn convert<'a, E: ReportedError>(
             relative_to: &Path,
             run: &'a [E],
@@ -182,7 +182,7 @@ impl LegacyErrors {
     /// from `errors`, without building it. On a thread pool, many errors are converted and
     /// serialized in parallel, each chunk into its own buffer, and the buffers are written in
     /// order. The work is done in waves, so only a wave's buffers are held at once.
-    pub fn write_json<E: ReportedError>(
+    pub(crate) fn write_json<E: ReportedError>(
         writer: &mut impl Write,
         relative_to: &Path,
         errors: &[E],
@@ -261,14 +261,14 @@ impl<W: Write> Write for Indented<W> {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct BaselineError {
+pub(crate) struct BaselineError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<usize>,
-    pub path: String,
+    pub(crate) column: Option<usize>,
+    pub(crate) path: String,
     /// The kebab-case name of the error kind.
-    pub name: String,
+    pub(crate) name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub concise_description: Option<String>,
+    pub(crate) concise_description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     severity: Option<Severity>,
     /// Optional notebook cell number for errors in notebook files
@@ -292,19 +292,19 @@ impl BaselineError {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
-pub struct BaselineErrors {
+pub(crate) struct BaselineErrors {
     /// The severity threshold in effect when the baseline was written. A diagnostic below
     /// it was never recorded, so matching must not let one take part. Recording the
     /// threshold rather than reading the current run's `--min-severity` keeps that
     /// decision stable when the flag differs between runs. Absent in baselines written
     /// before it was tracked, where nothing is held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_severity: Option<Severity>,
-    pub errors: Vec<BaselineError>,
+    pub(crate) min_severity: Option<Severity>,
+    pub(crate) errors: Vec<BaselineError>,
 }
 
 impl BaselineErrors {
-    pub fn from_errors(
+    pub(crate) fn from_errors(
         relative_to: &Path,
         min_severity: Severity,
         errors: &[impl ReportedError],
@@ -319,7 +319,7 @@ impl BaselineErrors {
     }
 
     /// Remove fields that are not needed by a minimal baseline.
-    pub fn with_format(
+    pub(crate) fn with_format(
         mut self,
         matching_mode: BaselineMatchingMode,
         format: BaselineFormat,
@@ -354,6 +354,7 @@ mod tests {
     use std::sync::Arc;
 
     use dupe::Dupe;
+    use pyrefly_config::error_kind::ErrorKind;
     use pyrefly_python::module::Module;
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
@@ -363,7 +364,6 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use super::*;
-    use crate::config::error_kind::ErrorKind;
     use crate::error::error::BaselineStatus;
 
     #[test]

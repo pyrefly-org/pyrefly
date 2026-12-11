@@ -8,18 +8,17 @@
 use std::fmt;
 
 use pyrefly_derive::TypeEq;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use starlark_map::small_set::SmallSet;
 
-use crate::types::env::TypeEnv;
-use crate::types::types::Type;
-
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
-pub struct AbstractClassMembers {
-    pub unimplemented_abstract_methods: SmallSet<Name>,
+pub(crate) struct AbstractClassMembers {
+    pub(crate) unimplemented_abstract_methods: SmallSet<Name>,
 }
 
 static RECURSIVE_ABSTRACT_CLASS_MEMBERS: AbstractClassMembers = AbstractClassMembers {
@@ -45,17 +44,17 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AbstractClassMembers {
 }
 
 impl AbstractClassMembers {
-    pub fn new(unimplemented_abstract_methods: SmallSet<Name>) -> AbstractClassMembers {
+    pub(crate) fn new(unimplemented_abstract_methods: SmallSet<Name>) -> AbstractClassMembers {
         AbstractClassMembers {
             unimplemented_abstract_methods,
         }
     }
 
-    pub fn recursive() -> &'static Self {
+    pub(crate) fn recursive() -> &'static Self {
         &RECURSIVE_ABSTRACT_CLASS_MEMBERS
     }
 
-    pub fn unimplemented_abstract_methods(&self) -> &SmallSet<Name> {
+    pub(crate) fn unimplemented_abstract_methods(&self) -> &SmallSet<Name> {
         &self.unimplemented_abstract_methods
     }
 }

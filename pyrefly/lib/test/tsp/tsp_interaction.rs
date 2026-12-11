@@ -7,19 +7,19 @@
 
 //! Tests for TSP (Type Server Protocol) request handlers
 
-pub mod explicit_config;
+mod explicit_config;
 #[cfg(unix)]
-pub mod extra_connection;
-pub mod get_python_search_paths;
-pub mod get_snapshot;
-pub mod get_supported_protocol_version;
-pub mod get_type_queries;
-pub mod initial_configuration;
-pub mod initialize;
-pub mod notebook;
-pub mod object_model;
-pub mod request_errors;
-pub mod resolve_import;
-pub mod snapshot_changed;
-pub mod type_facts;
-pub mod unopened_files;
+mod extra_connection;
+mod get_python_search_paths;
+mod get_snapshot;
+mod get_supported_protocol_version;
+mod get_type_queries;
+mod initial_configuration;
+mod initialize;
+mod notebook;
+mod object_model;
+mod request_errors;
+mod resolve_import;
+mod snapshot_changed;
+mod type_facts;
+mod unopened_files;

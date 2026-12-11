@@ -14,10 +14,9 @@ use anyhow::anyhow;
 use configparser::ini::Ini;
 use glob::MatchOptions;
 use glob::Pattern;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_util::fs_anyhow;
 use pyrefly_util::unix_path::path_to_unix_string;
-
-use crate::config::config::ConfigFile;
 
 /// How a file that pytest reads its configuration from stores its settings.
 #[derive(Clone, Copy)]
@@ -65,7 +64,7 @@ enum FilePattern {
 
 /// The `.py` files that pytest collects tests from, as its `python_files` setting names them,
 /// and the `conftest.py` files it loads fixtures and hooks from.
-pub struct TestFiles {
+pub(crate) struct TestFiles {
     /// The `python_files` patterns, and `conftest.py`.
     patterns: Vec<FilePattern>,
 }
@@ -73,7 +72,7 @@ pub struct TestFiles {
 impl TestFiles {
     /// Reads `python_files` from the file in `root` that pytest takes its configuration from
     /// when it runs in `root`. A configuration in a parent directory is not read.
-    pub fn project(root: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn project(root: &Path) -> anyhow::Result<Self> {
         for (name, format) in CONFIG_FILES {
             let path = root.join(name);
             if !path.is_file() {
@@ -116,7 +115,7 @@ impl TestFiles {
     }
 
     /// Whether `path` is a `.py` file that pytest collects tests from, or a `conftest.py`.
-    pub fn contains(&self, path: &Path) -> bool {
+    pub(crate) fn contains(&self, path: &Path) -> bool {
         // pytest collects only `.py` files, even for a pattern such as `check_*`.
         if path.extension().is_none_or(|extension| extension != "py") {
             return false;

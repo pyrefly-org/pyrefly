@@ -10,19 +10,45 @@ use std::slice;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModuleStyle;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::ShapeError;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::function::Deprecation;
+use pyrefly_types::function::FuncMetadata;
+use pyrefly_types::function::Function;
+use pyrefly_types::function::FunctionKind;
+use pyrefly_types::keywords::CallWithMetadata;
+use pyrefly_types::keywords::KwCall;
+use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::module::ModuleType;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::type_level_dsl::BroadcastRankPromotion;
+use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::BoundMethod;
+use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::CalleeKind;
+use pyrefly_types::types::Forall;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Overload;
+use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::TArgs;
 use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
+use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::prelude::SliceExt;
@@ -53,7 +79,6 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
-use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
 use crate::alt::class::dataclass::ReplaceKind;
@@ -67,7 +92,6 @@ use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
 use crate::binding::binding::Key;
 use crate::binding::binding::LambdaParamId;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::context::ErrorContext;
@@ -77,31 +101,8 @@ use crate::solver::solver::OverloadTable;
 use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::TypeVarSpecializationError;
 use crate::solver::solver::VarSnapshot;
-use crate::types::callable::Callable;
-use crate::types::callable::ParamList;
-use crate::types::callable::Params;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::function::FuncMetadata;
-use crate::types::function::Function;
-use crate::types::function::FunctionKind;
-use crate::types::keywords::CallWithMetadata;
-use crate::types::keywords::KwCall;
-use crate::types::keywords::TypeMap;
-use crate::types::literal::Lit;
-use crate::types::module::ModuleType;
-use crate::types::type_var::Restriction;
-use crate::types::types::AnyStyle;
-use crate::types::types::BoundMethod;
-use crate::types::types::BoundMethodType;
-use crate::types::types::Forall;
-use crate::types::types::Forallable;
-use crate::types::types::Overload;
-use crate::types::types::OverloadType;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
-pub enum CallStyle<'a> {
+pub(crate) enum CallStyle<'a> {
     Method(&'a Name),
     FreeForm,
 }
@@ -129,7 +130,7 @@ fn nests_calls(x: &Expr, depth: u32) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConstructorKind {
+pub(crate) enum ConstructorKind {
     // `MyClass`
     BareClassName,
     // `MyClass[int]`
@@ -144,7 +145,7 @@ pub enum ConstructorKind {
 /// Note that a single "call" may invoke multiple functions under the hood,
 /// e.g., `__new__` followed by `__init__` for Class.
 #[derive(Debug, Clone)]
-pub enum CallTarget {
+pub(crate) enum CallTarget {
     /// A typing.Callable.
     Callable(TargetWithTParams<Callable>),
     /// A function.
@@ -172,17 +173,17 @@ pub enum CallTarget {
 
 /// One callable view and the return identities justified by its constructor.
 #[derive(Debug, Clone)]
-pub struct IntersectionCallTarget {
-    pub(crate) ty: Type,
+pub(crate) struct IntersectionCallTarget {
+    ty: Type,
     pub(crate) target: CallTarget,
-    pub(crate) constructor_witnesses: Vec<Type>,
+    constructor_witnesses: Vec<Type>,
 }
 
 /// The inferred type of a call and the correlated overload solutions used to build it.
-pub struct CallOutcome {
-    pub ty: Type,
-    pub overload_table: OverloadTable,
-    pub argmap: ArgMap,
+pub(crate) struct CallOutcome {
+    pub(crate) ty: Type,
+    pub(crate) overload_table: OverloadTable,
+    pub(crate) argmap: ArgMap,
 }
 
 impl CallOutcome {
@@ -195,17 +196,31 @@ impl CallOutcome {
     }
 }
 
+/// The class arguments for one constructor attempt. Fixed arguments still supply
+/// receiver and shape context, but this call does not own their inference.
+#[derive(Clone)]
+pub(crate) struct ConstructorTArgs {
+    pub(super) args: TArgs,
+    pub(super) infer: bool,
+}
+
+impl ConstructorTArgs {
+    pub(crate) fn new(args: TArgs, infer: bool) -> Self {
+        Self { args, infer }
+    }
+}
+
 struct AcceptedIntersectionCall {
     index: usize,
     ty: Type,
     arg_errors: ErrorCollector,
     call_errors: ErrorCollector,
     return_errors: ErrorCollector,
-    ctor_targs: Option<TArgs>,
+    ctor_targs: Option<ConstructorTArgs>,
 }
 
 #[derive(Debug, Clone)]
-pub struct TargetWithTParams<T>(pub Option<Arc<TParams>>, pub T);
+pub(crate) struct TargetWithTParams<T>(pub(crate) Option<Arc<TParams>>, pub(crate) T);
 
 impl TargetWithTParams<Function> {
     fn into_type(self) -> Type {
@@ -258,7 +273,7 @@ impl CallTarget {
 }
 
 #[derive(Debug, Clone)]
-pub enum CallTargetLookup {
+pub(crate) enum CallTargetLookup {
     /// When a type is callable, this represents what can be called.
     Ok(Box<CallTarget>),
     /// When a type is not callable, still collect what can be called in callable "subcases". This is
@@ -271,13 +286,6 @@ pub enum CallTargetLookup {
 }
 
 impl CallTargetLookup {
-    pub fn is_error(&self) -> bool {
-        match self {
-            CallTargetLookup::Ok(..) => false,
-            CallTargetLookup::Error(..) | CallTargetLookup::CircularCall(..) => true,
-        }
-    }
-
     fn with_error_type(self, ty: impl FnOnce(Type) -> Type) -> Self {
         match self {
             Self::Error(rejected, targets) => Self::Error(ty(rejected), targets),
@@ -466,7 +474,7 @@ impl<T> Speculation<T> {
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Check candidate parameters without publishing the candidate's inference effects.
-    pub(super) fn probe_call_arguments(
+    pub(crate) fn probe_call_arguments(
         &self,
         args: &[CallArg],
         keywords: &[CallKeyword],
@@ -649,7 +657,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn as_call_target(&self, ty: Type) -> CallTargetLookup {
+    pub(crate) fn as_call_target(&self, ty: Type) -> CallTargetLookup {
         self.as_call_target_impl(ty, None)
     }
 
@@ -1209,7 +1217,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn as_call_target_or_error(
+    pub(crate) fn as_call_target_or_error(
         &self,
         ty: Type,
         call_style: CallStyle,
@@ -1307,7 +1315,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// produce correct results for arbitrary kinds of attributes. If you don't know whether an attribute is a magic
     /// dunder attribute, it's highly likely that this method isn't the right thing to do for you. Examples of
     /// magic dunder methods include: `__getattr__`, `__eq__`, `__contains__`, etc. Also see [`Self::type_of_magic_dunder_attr`].
-    pub fn call_magic_dunder_method(
+    pub(crate) fn call_magic_dunder_method(
         &self,
         ty: &Type,
         method_name: &Name,
@@ -1342,7 +1350,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Calls a method. If no attribute exists with the given method name, logs an error and calls the method with
     /// an assumed type of Callable[..., Any].
-    pub fn call_method_or_error(
+    pub(crate) fn call_method_or_error(
         &self,
         ty: &Type,
         method_name: &Name,
@@ -1378,6 +1386,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn call_metaclass(
         &self,
         cls: &ClassType,
+        infer_class_targs: bool,
         arguments_range: TextRange,
         args: &[CallArg],
         keywords: &[CallKeyword],
@@ -1388,8 +1397,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         hint: Option<HintRef>,
     ) -> Option<CallOutcome> {
         let dunder_call = self.get_metaclass_dunder_call(cls)?;
-        // Clone targs because we don't want instantiations from metaclass __call__
-        let mut ctor_targs = cls.targs().clone();
+        // Clone these arguments because metaclass inference must not change the class call.
+        let mut ctor_targs = ConstructorTArgs::new(cls.targs().clone(), infer_class_targs);
         let mut ret = self.call_infer_with_callee_range(
             self.as_call_target_or_error(
                 dunder_call,
@@ -1409,13 +1418,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             hint,
             Some(&mut ctor_targs),
         );
-        self.solver()
-            .finish_class_targs(&mut ctor_targs, self.uniques, self);
-        ret.ty.subst_mut(&ctor_targs.substitution_map());
+        if ctor_targs.infer {
+            self.solver()
+                .finish_class_targs(&mut ctor_targs.args, self.uniques, self);
+            ret.ty
+                .subst_mut(&ctor_targs.args.inferred_args_substitution(cls.targs()));
+        }
         Some(ret)
     }
 
-    pub fn add_specialization_errors(
+    pub(crate) fn add_specialization_errors(
         &self,
         specialization_errors: impl IntoIterator<Item = TypeVarSpecializationError>,
         argmap: Option<&ArgMap>,
@@ -1439,32 +1451,71 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn add_return_type_resolution_errors(
         &self,
-        errors_to_add: impl IntoIterator<Item = ReturnTypeResolutionError>,
+        errors_to_add: impl IntoIterator<Item = ShapeDslDiagnostic>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
-        for error in errors_to_add.into_iter().unique() {
-            match error {
-                ReturnTypeResolutionError::TypeLevelDsl(ShapeError::BadIndex { message }) => self
-                    .error_with_context(
+        for diagnostic in errors_to_add.into_iter().unique() {
+            match diagnostic {
+                ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { message }) => {
+                    self.error_with_context(
                         errors,
                         range,
                         ErrorKind::BadIndex,
                         message.display_with(self).to_string(),
                         context,
-                    ),
-                ReturnTypeResolutionError::TypeLevelDsl(error) => self.error_with_context(
-                    errors,
+                    );
+                }
+                ShapeDslDiagnostic::Invalid(error) => {
+                    self.error_with_context(
+                        errors,
+                        range,
+                        ErrorKind::UnsupportedOperation,
+                        format!(
+                            "Cannot evaluate type-level shape DSL call: {}",
+                            error.display_with(self)
+                        ),
+                        context,
+                    );
+                }
+                ShapeDslDiagnostic::RankPromotion(promotion) => {
+                    self.report_rank_promotion(promotion, range, errors);
+                }
+            }
+        }
+    }
+
+    pub(super) fn report_rank_promotion(
+        &self,
+        promotion: BroadcastRankPromotion,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) {
+        let BroadcastRankPromotion {
+            min_rank,
+            max_rank,
+            has_displaced_match,
+        } = promotion;
+        errors
+            .error_builder(
+                range,
+                ErrorKind::BroadcastRankPromotion,
+                format!("Broadcast implicitly promotes rank {min_rank} to rank {max_rank}"),
+            )
+            .emit();
+        if has_displaced_match {
+            errors
+                .error_builder(
                     range,
-                    ErrorKind::UnsupportedOperation,
-                    format!(
-                        "Cannot evaluate type-level shape DSL call: {}",
-                        error.display_with(self)
-                    ),
-                    context,
-                ),
-            };
+                    ErrorKind::SuspiciousBroadcastRankPromotion,
+                    concat!(
+                        "Broadcast skips a matching leading dimension; ",
+                        "insert a singleton axis explicitly to choose the alignment"
+                    )
+                    .to_owned(),
+                )
+                .emit();
         }
     }
 
@@ -1763,11 +1814,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<&Type>,
     ) -> ConstructedInstance {
-        // Based on https://typing.readthedocs.io/en/latest/spec/constructors.html.
+        // Only a bare class name introduces slots for this call to infer. An explicit
+        // argument can be the very same quantified type found in the class declaration.
+        let infer_class_targs = constructor_kind == ConstructorKind::BareClassName;
         let (vs, matched_hint) = if let Some(hint) = hint {
-            let vs = self
-                .solver()
-                .freshen_class_targs(cls.targs_mut(), self.uniques, self);
+            let vs = if infer_class_targs {
+                self.solver()
+                    .freshen_class_targs(cls.targs_mut(), self.uniques, self)
+            } else {
+                QuantifiedHandle::empty()
+            };
 
             // Argument matching, not the hint, solves the enclosing call's type parameters.
             let call_vars = hint
@@ -1777,11 +1833,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .collect::<Vec<_>>();
             let snapshot = self.solver().snapshot_exact_vars(&call_vars);
             let matched_hint = self.is_subset_eq(&self.heap.mk_class_type(cls.clone()), hint);
-            self.solver().generalize_class_targs_for_constructor_hint(
-                cls.targs_mut(),
-                &SmallSet::new(),
-                self,
-            );
+            if infer_class_targs {
+                self.solver().generalize_class_targs_for_constructor_hint(
+                    cls.targs_mut(),
+                    &SmallSet::new(),
+                    self,
+                );
+            }
             self.solver().restore_vars(snapshot);
             (vs, matched_hint)
         } else {
@@ -1803,6 +1861,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ty: ret, argmap, ..
         }) = self.call_metaclass(
             &cls,
+            infer_class_targs,
             arguments_range,
             args,
             keywords,
@@ -1863,10 +1922,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 };
             }
         }
+        let mut ctor_targs = ConstructorTArgs::new(cls.targs().clone(), infer_class_targs);
         let mut dunder_new_ret = None;
+        let mut new_signature_targs = None;
         let preserve_self = constructor_kind == ConstructorKind::TypeOfSelf;
         let (overrides_new, dunder_new_has_errors) =
             if let Some(new_method) = self.get_dunder_new(&cls, preserve_self) {
+                new_signature_targs = infer_class_targs.then(|| cls.targs().clone());
                 let cls_ty = if preserve_self {
                     self.heap.mk_type_of(self.heap.mk_self_type(cls.clone()))
                 } else {
@@ -1898,8 +1960,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &return_errors,
                     context,
                     hint,
-                    Some(cls.targs_mut()),
+                    Some(&mut ctor_targs),
                 );
+                if infer_class_targs {
+                    *cls.targs_mut() = ctor_targs.args.clone();
+                }
                 // __new__ was checked against [cls, *args]. Constructor-specific checks
                 // consume args, so exclude the synthetic cls from their source input view.
                 constructor_argmap = Some(argmap.without_first_positional_argument());
@@ -1941,13 +2006,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     // The error/implicit-Any exception above is our recovery policy, not a spec rule:
                     // an unavailable or inferred return annotation should not erase the known
                     // constructed class. Those cases continue to `__init__` below.
-                    self.solver()
-                        .finish_class_targs(cls.targs_mut(), self.uniques, self);
+                    let mut ret = ret;
+                    if let Some(signature_targs) = &new_signature_targs {
+                        self.solver()
+                            .finish_class_targs(cls.targs_mut(), self.uniques, self);
+                        ret.subst_mut(&cls.targs().inferred_args_substitution(signature_targs));
+                    }
                     let specialization_errors = self
                         .finish_quantified(vs, self.solver().config.infer_with_first_use)
                         .err();
                     return ConstructedInstance {
-                        ty: ret.subst(&cls.targs().substitution_map()),
+                        ty: ret,
                         matched_hint,
                         arg_errors,
                         return_errors,
@@ -1986,8 +2055,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 &return_errors,
                 context,
                 hint,
-                Some(cls.targs_mut()),
+                Some(&mut ctor_targs),
             );
+            if infer_class_targs {
+                *cls.targs_mut() = ctor_targs.args;
+            }
             constructor_argmap = Some(argmap);
             if !init_table.is_empty() {
                 ctor_table = Some(init_table);
@@ -2037,13 +2109,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 &errors,
             );
         }
-        self.solver()
-            .finish_class_targs(cls.targs_mut(), self.uniques, self);
+        if infer_class_targs {
+            self.solver()
+                .finish_class_targs(cls.targs_mut(), self.uniques, self);
+        }
         let specialization_errors = self
             .finish_quantified(vs, self.solver().config.infer_with_first_use)
             .err();
         let result = if let Some(mut ret) = dunder_new_ret {
-            ret.subst_mut(&cls.targs().substitution_map());
+            if let Some(signature_targs) = &new_signature_targs {
+                ret.subst_mut(&cls.targs().inferred_args_substitution(signature_targs));
+            }
             ret
         } else if constructor_kind == ConstructorKind::TypeOfSelf {
             self.heap.mk_self_type(cls)
@@ -2153,6 +2229,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let hint = None; // discard hint
         let init_method = self.get_typed_dict_dunder_init(&typed_dict);
+        let mut ctor_targs = ConstructorTArgs {
+            args: typed_dict.targs().clone(),
+            infer: true,
+        };
         let errors = self.error_collector();
         let arg_errors = self.error_collector();
         let return_errors = self.error_collector();
@@ -2173,8 +2253,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             &return_errors,
             context,
             hint,
-            Some(typed_dict.targs_mut()),
+            Some(&mut ctor_targs),
         );
+        *typed_dict.targs_mut() = ctor_targs.args;
         self.solver()
             .finish_class_targs(typed_dict.targs_mut(), self.uniques, self);
         let specialization_errors = self
@@ -2314,11 +2395,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
         let metadata = call_target.function_metadata();
         if let Some(FunctionKind::Synthesized(symbol)) = metadata.map(|meta| &meta.kind)
-            && symbol.name == dunder::INIT
+            && (symbol.name == dunder::INIT || symbol.name == dunder::NEW)
             && let Some(cls) = &symbol.cls
         {
             for keyword in keywords {
@@ -2887,7 +2968,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
         let solver = self.for_intersection_arguments();
         let call = CallWithTypes::new();
@@ -2924,7 +3005,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ctor_targs
                         .as_ref()
                         .into_iter()
-                        .flat_map(|targs| targs.as_slice()),
+                        .flat_map(|ctor| ctor.args.as_slice()),
                 )
                 .cloned(),
         );
@@ -3133,7 +3214,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
         let hint = HintRef::filter_for_call(hint, tparams);
         let retry_input = hint.map(|_| (callable.clone(), self_obj.clone()));
@@ -3232,7 +3313,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn call_infer(
+    pub(crate) fn call_infer(
         &self,
         call_target: CallTarget,
         args: &[CallArg],
@@ -3241,7 +3322,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
         self.call_infer_with_callee_range(
             call_target,
@@ -3268,7 +3349,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
         self.call_infer_with_callee_range(
             call_target,
@@ -3286,7 +3367,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Helper function hide details of call synthesis from the attribute resolution code.
-    pub fn call_property_getter(
+    pub(crate) fn call_property_getter(
         &self,
         getter_method: Type,
         range: TextRange,
@@ -3305,7 +3386,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Helper function hide details of call synthesis from the attribute resolution code.
-    pub fn call_property_setter(
+    pub(crate) fn call_property_setter(
         &self,
         setter_method: Type,
         got: CallArg,
@@ -3325,7 +3406,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Helper function hide details of call synthesis from the attribute resolution code.
-    pub fn call_descriptor_getter(
+    pub(crate) fn call_descriptor_getter(
         &self,
         getter_method: Type,
         base: DescriptorBase,
@@ -3364,7 +3445,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Helper function hide details of call synthesis from the attribute resolution code.
-    pub fn call_descriptor_setter(
+    pub(crate) fn call_descriptor_setter(
         &self,
         setter_method: Type,
         base: DescriptorBase,
@@ -3395,53 +3476,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .ty
     }
 
-    pub fn call_getattr_or_delattr(
+    /// Calls `__getattr__`, `__delattr__` or `__setattr__` for the attribute `attr_name`, where
+    /// `value` is the value that `__setattr__` assigns.
+    pub(crate) fn call_attribute_dunder(
         &self,
-        getattr_ty: Type,
+        dunder_ty: Type,
         attr_name: Name,
+        value: Option<CallArg>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) -> Type {
         let call_target =
-            self.as_call_target_or_error(getattr_ty, CallStyle::FreeForm, range, errors, context);
+            self.as_call_target_or_error(dunder_ty, CallStyle::FreeForm, range, errors, context);
         let attr_name_ty = Lit::Str(attr_name.as_str().into()).to_implicit_type();
-        self.call_infer(
-            call_target,
-            &[CallArg::ty(&attr_name_ty, range)],
-            &[],
-            range,
-            errors,
-            context,
-            None,
-            None,
-        )
-        .ty
-    }
-
-    pub fn call_setattr(
-        &self,
-        setattr_ty: Type,
-        arg: CallArg,
-        attr_name: Name,
-        range: TextRange,
-        errors: &ErrorCollector,
-        context: Option<&dyn Fn() -> ErrorContext>,
-    ) -> Type {
-        let call_target =
-            self.as_call_target_or_error(setattr_ty, CallStyle::FreeForm, range, errors, context);
-        let attr_name_ty = Lit::Str(attr_name.as_str().into()).to_implicit_type();
-        self.call_infer(
-            call_target,
-            &[CallArg::ty(&attr_name_ty, range), arg],
-            &[],
-            range,
-            errors,
-            context,
-            None,
-            None,
-        )
-        .ty
+        let args: Vec<CallArg> = iter::once(CallArg::ty(&attr_name_ty, range))
+            .chain(value)
+            .collect();
+        self.call_infer(call_target, &args, &[], range, errors, context, None, None)
+            .ty
     }
 
     /// Diagnose constructor methods with provably incompatible argument shapes.
@@ -3522,7 +3575,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .emit();
     }
 
-    pub fn constructor_to_callable(&self, cls: &ClassType) -> Type {
+    pub(crate) fn constructor_to_callable(&self, cls: &ClassType) -> Type {
         let class_type = self.heap.mk_class_type(cls.clone());
         if let Some(mut metaclass_call_attr_ty) = self.get_metaclass_dunder_call(cls) {
             // Receiver type variables must be solved before classifying the return.
@@ -3604,7 +3657,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Convert a bare class definition while keeping its type parameters generic.
-    pub fn constructor_to_callable_for_class_def(&self, cls: &Class) -> Type {
+    pub(crate) fn constructor_to_callable_for_class_def(&self, cls: &Class) -> Type {
         let Some(class_tparams) = self
             .get_class_tparams(cls)
             .filter(|tparams| !tparams.is_empty())
@@ -3620,7 +3673,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Convert `type[inner]` to a callable when `inner` is a class, `Self`, or a type variable
     /// bounded by a class.
-    pub fn constructor_to_callable_for_type_of(&self, inner: &Type) -> Option<Type> {
+    pub(crate) fn constructor_to_callable_for_type_of(&self, inner: &Type) -> Option<Type> {
         let cls = match inner {
             Type::ClassType(cls) => return Some(self.constructor_to_callable(cls)),
             Type::SelfType(cls) => cls,
@@ -3689,7 +3742,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ty
     }
 
-    pub fn expr_call_infer(
+    pub(crate) fn expr_call_infer(
         &self,
         mut callee: ExprCallee,
         hint: Option<HintRef>,
@@ -4089,6 +4142,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
 
         let result = match django_call {
+            Some(DjangoCall::GetUserModel) => self
+                .django_user_model()
+                .map(|cls| self.heap.mk_class_def(cls))
+                .unwrap_or(result),
             Some(DjangoCall::Expression(rule)) => {
                 self.apply_django_expression_call(result, rule, &args, &kws, errors)
             }
@@ -4254,7 +4311,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub fn freeform_call_infer(
+    pub(crate) fn freeform_call_infer(
         &self,
         ty: Type,
         args: &[CallArg],

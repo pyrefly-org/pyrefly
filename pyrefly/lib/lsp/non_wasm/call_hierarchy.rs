@@ -43,12 +43,12 @@ use crate::state::lsp::ReferenceOptions;
 use crate::state::require::Require;
 use crate::state::state::CancellableTransaction;
 
-pub struct CallerInfo {
-    pub call_range: TextRange,
-    pub name: String,
-    pub full_range: TextRange,
-    pub name_range: TextRange,
-    pub kind: SymbolKind,
+pub(crate) struct CallerInfo {
+    pub(crate) call_range: TextRange,
+    pub(crate) name: String,
+    pub(crate) full_range: TextRange,
+    pub(crate) name_range: TextRange,
+    pub(crate) kind: SymbolKind,
 }
 
 /// Finds a function definition at a specific position in an AST.
@@ -58,20 +58,17 @@ pub struct CallerInfo {
 ///
 /// Uses `locate_node` for efficient single-pass traversal, consistent with
 /// other LSP position-based queries. Handles nested functions and methods.
-pub fn find_function_at_position_in_ast(
+pub(crate) fn find_function_at_position_in_ast(
     ast: &ModModule,
     position: TextSize,
 ) -> Option<&StmtFunctionDef> {
-    let covering_nodes = Ast::locate_node(ast, position);
-
-    // Find the first StmtFunctionDef in the covering nodes
-    // This returns the innermost function containing the position
-    for node in covering_nodes.iter() {
-        if let AnyNodeRef::StmtFunctionDef(func_def) = node {
-            return Some(func_def);
-        }
-    }
-    None
+    // The covering nodes go from innermost to outermost, so this finds the innermost function.
+    Ast::locate_node(ast, position)
+        .into_iter()
+        .find_map(|node| match node {
+            AnyNodeRef::StmtFunctionDef(func_def) => Some(func_def),
+            _ => None,
+        })
 }
 
 /// Creates call hierarchy information for the function containing a call site.
@@ -80,7 +77,7 @@ pub fn find_function_at_position_in_ast(
 /// information needed to represent it in the call hierarchy.
 /// For module-level code (e.g., `if __name__ == "__main__":`), returns
 /// the module name with `<module>` suffix.
-pub fn find_containing_function_for_call(
+fn find_containing_function_for_call(
     module_name: ModuleName,
     ast: &ModModule,
     position: TextSize,
@@ -89,7 +86,7 @@ pub fn find_containing_function_for_call(
 
     for (i, node) in covering_nodes.iter().enumerate() {
         if let AnyNodeRef::StmtFunctionDef(func_def) = node {
-            if let Some(AnyNodeRef::StmtClassDef(class_def)) = covering_nodes.get(i + 1) {
+            if let Some(class_def) = Ast::enclosing_class(&covering_nodes[i + 1..]) {
                 let name = format!("{}.{}.{}", module_name, class_def.name.id, func_def.name.id);
                 return (
                     name,
@@ -117,7 +114,7 @@ pub fn find_containing_function_for_call(
 ///
 /// Takes the output from `find_global_incoming_calls_from_function_definition`
 /// and transforms it into the LSP response format.
-pub fn transform_incoming_calls(
+pub(crate) fn transform_incoming_calls(
     callers: Vec<(Module, Vec<CallerInfo>)>,
     path_remapper: Option<&PathRemapper>,
 ) -> Vec<CallHierarchyIncomingCall> {
@@ -157,7 +154,7 @@ pub fn transform_incoming_calls(
 ///
 /// Takes the output from `find_global_outgoing_calls_from_function_definition`
 /// and transforms it into the LSP response format.
-pub fn transform_outgoing_calls(
+pub(crate) fn transform_outgoing_calls(
     callees: Vec<(Module, Vec<(TextRange, TextRange)>)>,
     source_module: &Module,
     path_remapper: Option<&PathRemapper>,
@@ -251,7 +248,7 @@ fn module_name_from_path(path: &Path) -> ModuleName {
 /// For each external file, reads the source, parses the AST, filters to actual
 /// call expressions (via `find_enclosing_call_range`), and finds the enclosing
 /// function (via `find_containing_function_for_call`).
-pub fn convert_external_references_to_incoming_calls(
+pub(crate) fn convert_external_references_to_incoming_calls(
     external_refs: Vec<(Uri, Vec<Range>)>,
 ) -> Vec<CallHierarchyIncomingCall> {
     let mut results = Vec::new();
@@ -317,7 +314,7 @@ pub fn convert_external_references_to_incoming_calls(
 ///
 /// Creates the LSP CallHierarchyItem representation for a function,
 /// including its name, fully qualified detail, and range information.
-pub fn prepare_call_hierarchy_item(
+pub(crate) fn prepare_call_hierarchy_item(
     func_def: &StmtFunctionDef,
     module: &Module,
     uri: lsp_types::Uri,
@@ -349,7 +346,7 @@ impl CancellableTransaction<'_> {
     /// - Vector of (call_site_range, containing_function_name, containing_function_range)
     ///
     /// Returns Err if the request is canceled during execution.
-    pub fn find_global_incoming_calls_from_function_definition(
+    pub(crate) fn find_global_incoming_calls_from_function_definition(
         &mut self,
         sys_info: SysInfo,
         definition_kind: DefinitionMetadata,
@@ -452,7 +449,7 @@ impl CancellableTransaction<'_> {
     /// Results are grouped by target module for consistency with find_global_callers_from_definition.
     ///
     /// Returns Err if the request is canceled during execution.
-    pub fn find_global_outgoing_calls_from_function_definition(
+    pub(crate) fn find_global_outgoing_calls_from_function_definition(
         &mut self,
         handle: &Handle,
         position: TextSize,
@@ -539,7 +536,7 @@ mod tests {
     use ruff_python_ast::PySourceType;
     use ruff_text_size::TextSize;
 
-    use super::find_containing_function_for_call;
+    use crate::lsp::non_wasm::call_hierarchy::find_containing_function_for_call;
 
     #[test]
     fn test_find_containing_function_for_call() {
@@ -571,7 +568,7 @@ class MyClass:
 
     #[test]
     fn test_find_function_at_position_in_ast() {
-        use super::find_function_at_position_in_ast;
+        use crate::lsp::non_wasm::call_hierarchy::find_function_at_position_in_ast;
 
         let source = r#"
 def top_level():
@@ -596,7 +593,7 @@ class MyClass:
 
     #[test]
     fn test_find_function_at_position_in_ast_returns_none_outside_functions() {
-        use super::find_function_at_position_in_ast;
+        use crate::lsp::non_wasm::call_hierarchy::find_function_at_position_in_ast;
 
         let source = "x = 10\n";
         let (ast, _, _) = Ast::parse(source, PySourceType::Python);
@@ -608,7 +605,7 @@ class MyClass:
 
     #[test]
     fn test_find_enclosing_call_range() {
-        use super::find_enclosing_call_range;
+        use crate::lsp::non_wasm::call_hierarchy::find_enclosing_call_range;
 
         let source = "foo(bar)\nfoo(bar())\nobj.method()\n";
         let (ast, _, _) = Ast::parse(source, PySourceType::Python);
@@ -636,7 +633,7 @@ class MyClass:
 
         use tempfile::tempdir;
 
-        use super::module_name_from_path;
+        use crate::lsp::non_wasm::call_hierarchy::module_name_from_path;
 
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -680,7 +677,7 @@ class MyClass:
         use lsp_types::Uri;
         use tempfile::NamedTempFile;
 
-        use super::convert_external_references_to_incoming_calls;
+        use crate::lsp::non_wasm::call_hierarchy::convert_external_references_to_incoming_calls;
 
         let source = r#"from other import target
 
@@ -736,7 +733,7 @@ x: target = None
         use lsp_types::Uri;
         use tempfile::NamedTempFile;
 
-        use super::convert_external_references_to_incoming_calls;
+        use crate::lsp::non_wasm::call_hierarchy::convert_external_references_to_incoming_calls;
 
         let source = r#"from other import target
 x: target = None

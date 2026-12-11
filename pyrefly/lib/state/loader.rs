@@ -13,7 +13,13 @@ use std::sync::Once;
 use anyhow::anyhow;
 use dupe::Dupe;
 use pyrefly_build::handle::SitePackagePath;
+use pyrefly_build::module_resolver::DirEntryCache;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::config::ImportLookupPathPart;
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::finder::ConfigError;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModuleStyle;
@@ -22,13 +28,7 @@ use pyrefly_util::locked_map::LockedMap;
 use vec1::Vec1;
 use vec1::vec1;
 
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::config::ImportLookupPathPart;
-use crate::config::finder::ConfigError;
-use crate::config::finder::ConfigFinder;
 use crate::error::context::ErrorContext;
-use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
 use crate::module::finder::ImportLookupMode;
 use crate::module::finder::ImportReplacementPolicy;
@@ -38,7 +38,7 @@ use crate::module::finder::suggest_stdlib_import;
 use crate::state::state::TransactionTimingCounters;
 
 #[derive(Debug, Clone, Dupe, PartialEq, Eq)]
-pub enum FindError {
+pub(crate) enum FindError {
     /// This module resolved only through the fallback search path heuristic.
     FallbackSearchPathRelativeImport(ModuleName),
     /// This module could not be found, and we should emit an error
@@ -59,11 +59,11 @@ pub enum FindError {
 }
 
 impl FindError {
-    pub fn missing_import(err: anyhow::Error, module: ModuleName) -> Self {
+    pub(crate) fn missing_import(err: anyhow::Error, module: ModuleName) -> Self {
         Self::MissingImport(module, Arc::new(vec1![format!("{err:#}")]))
     }
 
-    pub fn import_lookup_path(
+    pub(crate) fn import_lookup_path(
         path: Vec<ImportLookupPathPart>,
         module: ModuleName,
         config_source: &ConfigSource,
@@ -103,7 +103,7 @@ impl FindError {
         FindError::MissingImport(module, Arc::new(explanation))
     }
 
-    pub fn display(&self) -> (Option<Box<dyn Fn() -> ErrorContext + '_>>, Vec1<String>) {
+    pub(crate) fn display(&self) -> (Option<Box<dyn Fn() -> ErrorContext + '_>>, Vec1<String>) {
         match self {
             Self::FallbackSearchPathRelativeImport(module) => (
                 None,
@@ -153,7 +153,7 @@ impl FindError {
         }
     }
 
-    pub fn kind(&self) -> Option<ErrorKind> {
+    pub(crate) fn kind(&self) -> Option<ErrorKind> {
         match self {
             Self::FallbackSearchPathRelativeImport(..) => {
                 Some(ErrorKind::FallbackSearchPathRelativeImport)
@@ -169,14 +169,14 @@ impl FindError {
 }
 
 #[derive(Debug, Clone, Dupe, PartialEq, Eq)]
-pub struct Finding<T> {
-    pub finding: T,
-    pub error: Option<FindError>,
+pub(crate) struct Finding<T> {
+    pub(crate) finding: T,
+    pub(crate) error: Option<FindError>,
 }
 
 /// Result of an attempt to find a module
 #[derive(Debug, Clone, Dupe, PartialEq, Eq)]
-pub enum FindingOrError<T> {
+pub(crate) enum FindingOrError<T> {
     /// Information about a found module. May have a non-fatal error attached.
     Finding(Finding<T>),
     /// A fatal error that prevented us from finding a module.
@@ -184,28 +184,28 @@ pub enum FindingOrError<T> {
 }
 
 impl<T> FindingOrError<T> {
-    pub fn new_finding(finding: T) -> Self {
+    pub(crate) fn new_finding(finding: T) -> Self {
         Self::Finding(Finding {
             finding,
             error: None,
         })
     }
 
-    pub fn finding(self) -> Option<T> {
+    pub(crate) fn finding(self) -> Option<T> {
         match self {
             Self::Finding(finding) => Some(finding.finding),
             Self::Error(_) => None,
         }
     }
 
-    pub fn error(self) -> Option<FindError> {
+    pub(crate) fn error(self) -> Option<FindError> {
         match self {
             Self::Finding(Finding { error, finding: _ }) => error,
             Self::Error(error) => Some(error),
         }
     }
 
-    pub fn map<T2>(self, f: impl FnOnce(T) -> T2) -> FindingOrError<T2> {
+    pub(crate) fn map<T2>(self, f: impl FnOnce(T) -> T2) -> FindingOrError<T2> {
         match self {
             Self::Finding(Finding { finding, error }) => FindingOrError::Finding(Finding {
                 finding: f(finding),
@@ -215,7 +215,7 @@ impl<T> FindingOrError<T> {
         }
     }
 
-    pub fn with_error(self, error: FindError) -> Self {
+    pub(crate) fn with_error(self, error: FindError) -> Self {
         match self {
             Self::Finding(x) if x.error.is_none() => Self::Finding(Finding {
                 finding: x.finding,
@@ -225,7 +225,7 @@ impl<T> FindingOrError<T> {
         }
     }
 
-    pub fn with_error_opt(self, error: Option<FindError>) -> Self {
+    pub(crate) fn with_error_opt(self, error: Option<FindError>) -> Self {
         if let Some(error) = error {
             self.with_error(error)
         } else {
@@ -233,13 +233,13 @@ impl<T> FindingOrError<T> {
         }
     }
 
-    pub fn from_error_opt(error: Option<FindError>) -> Self {
+    pub(crate) fn from_error_opt(error: Option<FindError>) -> Self {
         Self::Error(error.unwrap_or(FindError::Ignored))
     }
 }
 
 #[derive(Debug)]
-pub struct LoaderFindCache {
+pub(crate) struct LoaderFindCache {
     config: ArcId<ConfigFile>,
     /// Report unresolved Django model modules once per import-resolution configuration.
     django_model_modules_checked: Once,
@@ -266,18 +266,20 @@ pub struct LoaderFindCache {
         ),
         FindingOrError<ModulePath>,
     >,
-    dir_cache: DirEntryCache,
+    /// Shared with every other loader of the state. See `StateData::dir_cache`.
+    dir_cache: Arc<DirEntryCache>,
 }
 
 impl LoaderFindCache {
     /// A loader that resolves imports with `config`, but in the Python environment with
     /// site-package path `site_package_path` rather than `config`'s own, if one is given.
-    pub fn new_in_environment(
+    pub(crate) fn new_in_environment(
         config: &ArcId<ConfigFile>,
         site_package_path: Option<SitePackagePath>,
+        dir_cache: Arc<DirEntryCache>,
     ) -> Self {
         let Some(site_package_path) = site_package_path else {
-            return Self::new(config.dupe());
+            return Self::new(config.dupe(), dir_cache);
         };
         // Clear the paths queried from the interpreter as well, so that `site_package_path()`
         // is exactly `site_package_path`.
@@ -288,10 +290,10 @@ impl LoaderFindCache {
             .interpreter_site_package_path
             .clear();
         config.python_environment.interpreter_editable_path.clear();
-        Self::new(ArcId::new(config))
+        Self::new(ArcId::new(config), dir_cache)
     }
 
-    pub fn new(config: ArcId<ConfigFile>) -> Self {
+    pub(crate) fn new(config: ArcId<ConfigFile>, dir_cache: Arc<DirEntryCache>) -> Self {
         // When no config feature uses origin, all import resolutions produce
         // the same result regardless of which file is importing. We can then
         // cache by ModuleName alone, reducing millions of cache entries
@@ -306,11 +308,15 @@ impl LoaderFindCache {
             cache: Default::default(),
             executable_cache: Default::default(),
             replaced_source_cache: Default::default(),
-            dir_cache: DirEntryCache::new(),
+            dir_cache,
         }
     }
 
-    pub fn check_django_model_modules(&self, config_finder: &ConfigFinder, origin: &ModulePath) {
+    pub(crate) fn check_django_model_modules(
+        &self,
+        config_finder: &ConfigFinder,
+        origin: &ModulePath,
+    ) {
         self.django_model_modules_checked.call_once(|| {
             let errors = self
                 .config
@@ -407,7 +413,7 @@ impl LoaderFindCache {
         }
     }
 
-    pub fn find_import_prefer_executable(
+    pub(crate) fn find_import_prefer_executable(
         &self,
         module: ModuleName,
         origin: Option<&ModulePath>,
@@ -447,7 +453,7 @@ impl LoaderFindCache {
         }
     }
 
-    pub fn find_import(
+    pub(crate) fn find_import(
         &self,
         module: ModuleName,
         origin: Option<&ModulePath>,
@@ -502,7 +508,7 @@ impl LoaderFindCache {
         result
     }
 
-    pub fn find_import_for_tensor_shapes(
+    pub(crate) fn find_import_for_tensor_shapes(
         &self,
         origin: Option<&ModulePath>,
         timing: Option<&TransactionTimingCounters>,
@@ -525,7 +531,7 @@ impl LoaderFindCache {
     }
 
     #[allow(unused)] // will be used soon
-    pub fn find_import_with_phantom_paths(
+    fn find_import_with_phantom_paths(
         &self,
         module: ModuleName,
         origin: Option<&ModulePath>,
@@ -609,7 +615,7 @@ mod tests {
                 path: owned.dupe(),
             })));
             config.configure();
-            LoaderFindCache::new(ArcId::new(config))
+            LoaderFindCache::new(ArcId::new(config), Arc::default())
         };
         let find = |loader: &LoaderFindCache, origin: &ModulePath| {
             loader
@@ -657,7 +663,7 @@ mod tests {
             config.configure();
             let config = ArcId::new(config);
             for origins in [[&first, &second, &first], [&second, &first, &second]] {
-                let loader = LoaderFindCache::new(config.dupe());
+                let loader = LoaderFindCache::new(config.dupe(), Arc::default());
                 for origin in origins {
                     let path = loader
                         .find_import(ModuleName::from_str("six"), Some(origin), None)
@@ -693,7 +699,7 @@ mod tests {
         config.source_db = Some(ArcId::new(Box::new(sourcedb)));
         config.configure();
 
-        let loader = LoaderFindCache::new(ArcId::new(config));
+        let loader = LoaderFindCache::new(ArcId::new(config), Arc::default());
         let origin_a = ModulePath::memory(PathBuf::from("a.py"));
         let origin_b = ModulePath::memory(PathBuf::from("b.py"));
 
@@ -739,7 +745,7 @@ mod tests {
         config.search_path_from_file = vec![root.to_path_buf()];
         config.configure();
 
-        let loader = LoaderFindCache::new(ArcId::new(config));
+        let loader = LoaderFindCache::new(ArcId::new(config), Arc::default());
         let fallback_style = Some(ModuleStyle::Interface);
         let find_source = |module| {
             loader.find_import_including_replaced(

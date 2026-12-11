@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
 description = "A fast type checker and language server for Python"
@@ -52,13 +52,13 @@ harness = false
 [dependencies]
 annotate-snippets = "0.12.17"
 anstream = "1.0.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 append-only-vec = "0.1.10"
 arc-swap = { version = "1.9.4", features = ["weak"] }
 blake3 = { version = "=1.8.6", features = ["mmap", "rayon", "traits-preview"] }
 capnp = "0.28.3"
-clap = { version = "4.6.2", features = ["cargo", "derive", "env", "string", "unicode", "wrap_help"] }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
+clap = { version = "4.6.10", features = ["cargo", "derive", "env", "string", "unicode", "wrap_help"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 configparser = { version = "3.3.0", features = ["indexmap"] }
 crossbeam-channel = "0.5.17"
 crossbeam-utils = "0.8.23"
@@ -89,8 +89,8 @@ pyrefly_python = { path = "../crates/pyrefly_python" }
 pyrefly_tsp_types = { path = "../crates/pyrefly_tsp_types" }
 pyrefly_types = { path = "../crates/pyrefly_types" }
 pyrefly_util = { path = "../crates/pyrefly_util" }
-rayon = "1.11.0"
-regex = "1.13.1"
+rayon = "1.12.0"
+regex = "1.13.2"
 ruff_notebook = "0.0.23"
 ruff_python_ast = { version = "0.0.23", features = ["serde"] }
 ruff_python_parser = { version = "0.0.23", features = ["stacker"] }
@@ -98,7 +98,7 @@ ruff_source_file = "0.0.23"
 ruff_text_size = "0.0.23"
 scip = "0.10"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_repr = "0.1.21"
 similar = { version = "3.2.1", features = ["bytes", "inline", "unicode"] }
 starlark_map = "0.14.2"
@@ -108,7 +108,7 @@ thin-vec = "0.2.21"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 uuid = { version = "1.29.1", features = ["rng-getrandom", "v4"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 web-time = "1.1.0"
@@ -121,7 +121,7 @@ pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features 
 pyrefly_bench_harness = { path = "../crates/pyrefly_bench_harness" }
 pyrefly_lsp_test = { path = "../crates/pyrefly_lsp_test" }
 
-[target.'cfg(all(any(target_os = "linux", target_os = "macos"), not(target_arch = "arm")))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), not(any(target_arch = "arm", target_arch = "powerpc64"))))'.dependencies]
 tikv-jemallocator = "0.8.0"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

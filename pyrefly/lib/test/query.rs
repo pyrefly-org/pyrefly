@@ -8,6 +8,9 @@
 //! Tests for the query interface.
 
 use pretty_assertions::assert_eq;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_types::literal::Lit;
@@ -18,12 +21,9 @@ use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::finder::ConfigFinder;
 use crate::query::Query;
 use crate::query::ResolveTargetError;
-use crate::query::SerializedTypeTableEntry;
+use crate::query::type_table::SerializedTypeTableEntry;
 use crate::test::util::init_test;
 
 /// Helper to create a Query with a ConfigFinder that doesn't use sourcedb.
@@ -93,6 +93,40 @@ fn is_indexed_named_shape(shape: &Value, name: &str, args: &[usize]) -> bool {
 fn is_named_shape(shape: &Value, name: &str) -> bool {
     shape.get("kind").and_then(Value::as_str) == Some("named")
         && shape.get("name").and_then(Value::as_str) == Some(name)
+}
+
+#[test]
+fn test_type_table_indexes_shared_fixed_tuple_shape() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("shape.py");
+    let mut code = String::from("type T0 = tuple[int]\n");
+    for i in 1..=12 {
+        let child = i - 1;
+        code.push_str(&format!("type T{i} = tuple[T{child}, T{child}]\n"));
+    }
+    code.push_str("def f(x: T12):\n    return x[0]\n");
+    fs_anyhow::write(&file, code).unwrap();
+    let query = create_query();
+    let module = ModuleName::from_str("shape");
+    let path = ModulePath::filesystem(file);
+    assert!(query.add_files(vec![(module, path.clone())]).is_empty());
+    let response = query
+        .get_type_table_in_file_with_timing(module, path)
+        .unwrap()
+        .0;
+    let table = indexed_shape_values(&response.type_table);
+    let find = |name, args: &[usize]| {
+        table
+            .iter()
+            .position(|shape| is_indexed_named_shape(shape, name, args))
+            .unwrap()
+    };
+    let int = find("builtins.int", &[]);
+    let mut tuple = find("typing.Tuple", &[int]);
+    for _ in 1..=12 {
+        tuple = find("typing.Tuple", &[tuple, tuple]);
+    }
+    assert!(response.types.iter().any(|ty| ty.type_index == tuple));
 }
 
 #[test]

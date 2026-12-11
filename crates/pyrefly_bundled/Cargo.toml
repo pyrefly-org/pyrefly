@@ -2,24 +2,24 @@
 
 [package]
 name = "pyrefly_bundled"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
-description = "Typeshed stubs bundled into Pyrefly"
+description = "Typeshed stubs bundled into Pyrefly. Internal to Pyrefly, with no stable API."
 repository = "https://github.com/pyrefly-org/pyrefly"
 license = "MIT"
 build = "build.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 starlark_map = "0.14.2"
 tar = "0.4.46"
-zstd = "0.14.3"
+zstd = "0.14.5"
 
 [build-dependencies]
 sha2 = "0.11.0"
 tar = "0.4.46"
-zstd = { version = "0.14.3", features = ["experimental", "zstdmt"] }
+zstd = { version = "0.14.5", features = ["experimental", "zstdmt"] }
 
 [features]
 default = ["third-party-stubs"]

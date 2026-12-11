@@ -18,12 +18,23 @@ use dupe::Dupe;
 use num_traits::ToPrimitive;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::module_names::ModuleNames;
+use pyrefly_glean_schema::report::glean::facts::CreateGleanEntry;
+use pyrefly_glean_schema::report::glean::facts::Glean;
+use pyrefly_glean_schema::report::glean::facts::GleanEntry;
+use pyrefly_glean_schema::report::glean::schema::builtin;
+use pyrefly_glean_schema::report::glean::schema::digest;
+use pyrefly_glean_schema::report::glean::schema::gencode;
+use pyrefly_glean_schema::report::glean::schema::python;
+use pyrefly_glean_schema::report::glean::schema::python_xrefs;
+use pyrefly_glean_schema::report::glean::schema::src;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::Docstring;
 use pyrefly_python::dunder;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
+use pyrefly_types::types::Type;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::visit::Visit;
 use regex::RegexBuilder;
@@ -57,21 +68,17 @@ use starlark_map::small_set::SmallSet;
 use thin_vec::ThinVec;
 use vec1::Vec1;
 
-use crate::module::module_info::ModuleInfo;
 use crate::module::typeshed::typeshed;
-use crate::report::glean::facts::*;
-use crate::report::glean::schema::*;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
 use crate::state::state::Transaction;
-use crate::types::types::Type;
 
 const TYPE_SEPARATORS: [char; 12] = [',', '|', '[', ']', '{', '}', '(', ')', '=', ':', '\'', '"'];
 
 #[derive(Clone, Debug)]
-pub struct DefinitionLocation {
-    pub name: String,
-    pub file: Option<src::File>,
+struct DefinitionLocation {
+    pub(crate) name: String,
+    pub(crate) file: Option<src::File>,
 }
 
 fn hash(x: &[u8]) -> String {
@@ -177,7 +184,7 @@ fn to_span(range: TextRange) -> src::ByteSpan {
 }
 
 /// Create a Glean file fact from module info.
-fn file_fact(module_info: &ModuleInfo) -> src::File {
+fn file_fact(module_info: &Module) -> src::File {
     src::File::new(file_key(module_info.path().as_path()))
 }
 
@@ -206,7 +213,7 @@ fn file_key(file_path: &Path) -> String {
 /// Inputs beyond Pyrefly's own import resolution that decide the names and files the Glean
 /// report records.
 #[derive(Default)]
-pub struct GleanNaming {
+pub(crate) struct GleanNaming {
     /// Module names of repository files, from `--module-names`.
     module_names: Option<ArcId<ModuleNames>>,
     /// Repository-relative directory holding the stdlib sources that Pyrefly's bundled typeshed
@@ -215,7 +222,10 @@ pub struct GleanNaming {
 }
 
 impl GleanNaming {
-    pub fn new(module_names: Option<ArcId<ModuleNames>>, stdlib_root: Option<String>) -> Self {
+    pub(crate) fn new(
+        module_names: Option<ArcId<ModuleNames>>,
+        stdlib_root: Option<String>,
+    ) -> Self {
         Self {
             module_names,
             stdlib_root,
@@ -225,9 +235,9 @@ impl GleanNaming {
     /// The module name written to Glean for a module that Pyrefly resolves as `resolved`, given
     /// its source file, if it is a source file of the repository:
     /// - the file's entry in `module_names`, if it has one;
-    /// - otherwise, if `resolved` is unknown, a mapped name, or a stdlib name, the name made
-    ///   from the file's path. Pyrefly can name a file that no import root
-    ///   covers after its file name alone, so a vendored copy `vendor/cpython/Lib/typing.py`
+    /// - otherwise, if `resolved` is unknown, relative to the config root, a mapped name, or a
+    ///   stdlib name, the name made from the file's path. Pyrefly can name a file that no
+    ///   import root covers after its file name alone, so a vendored copy `vendor/cpython/Lib/typing.py`
     ///   resolves as `typing`. Its declaration of `typing.Optional` would then match every
     ///   reference to the stdlib's `typing.Optional`, so it is named `vendor.cpython.Lib.typing`
     ///   instead. The stdlib sources under `stdlib_root` keep their names, and so does the
@@ -247,7 +257,7 @@ impl GleanNaming {
         if let Some(name) = module_names.and_then(|names| names.module_of_file(&file.key)) {
             return name;
         }
-        if resolved == ModuleName::unknown() {
+        if resolved == ModuleName::unknown() || resolved.strip_project_root().is_some() {
             return path_module_name(&file.key);
         }
         let is_stdlib_source = self
@@ -290,7 +300,7 @@ fn path_module_name(path: &str) -> ModuleName {
 /// - a stub bundled with Pyrefly. A bundled stdlib stub instead takes the path of the stdlib
 ///   source it describes under `stdlib_root`, e.g. `logging/__init__.pyi` becomes
 ///   `<stdlib_root>/logging/__init__.py`, where the stdlib's own declarations are indexed.
-fn definition_file_fact(module_info: &ModuleInfo, stdlib_root: Option<&str>) -> Option<src::File> {
+fn definition_file_fact(module_info: &Module, stdlib_root: Option<&str>) -> Option<src::File> {
     match module_info.path().details() {
         ModulePathDetails::FileSystem(_) | ModulePathDetails::Memory(_) => {
             let file = file_fact(module_info);
@@ -472,7 +482,7 @@ struct NodeContext {
 struct GleanState<'a> {
     transaction: &'a Transaction<'a>,
     handle: &'a Handle,
-    module: ModuleInfo,
+    module: Module,
     /// The module name written to Glean for this file (see `GleanNaming::emitted_module_name`).
     /// Pyrefly itself keeps using `module.name()` to resolve imports, so the two differ, for
     /// example, for files in Buck targets with a `base_module`.
@@ -805,7 +815,7 @@ impl GleanState<'_> {
     fn get_definition_location(
         &self,
         def_range: TextRange,
-        module: &ModuleInfo,
+        module: &Module,
         base_type: Option<&Type>,
         additional_definitions: Vec<DefinitionLocation>,
     ) -> Vec<DefinitionLocation> {
@@ -845,7 +855,23 @@ impl GleanState<'_> {
             let fqname_type = type_name.map(|name| name.id().as_str()).unwrap_or_default();
             let fqname = join_names(fqname_type, local_name);
             if module_name == ModuleName::builtins() {
-                vec![DefinitionLocation { name: fqname, file }]
+                // The builtins module object itself has no bare name, so it keeps its module
+                // name.
+                let name = if fqname.is_empty() {
+                    module_name.as_str().to_owned()
+                } else {
+                    fqname
+                };
+                // Builtins are referenced by their bare name, e.g. `str`. A builtin that this
+                // file reaches through an import, e.g. `import builtins` or
+                // `from builtins import len as length`, also references that import.
+                let mut definitions = vec![DefinitionLocation { name, file }];
+                definitions.extend(
+                    additional_definitions
+                        .into_iter()
+                        .filter(|def| self.import_names.contains_key(&def.name)),
+                );
+                definitions
             } else {
                 let name = join_names(emitted_name.as_str(), &fqname);
                 let mut definitions = vec![DefinitionLocation {
@@ -2162,7 +2188,7 @@ impl GleanState<'_> {
 
 /// Emit Glean facts, with names and files adjusted by `naming` and Pyrefly's import resolution
 /// unchanged.
-pub fn glean(
+pub(crate) fn glean(
     transaction: &Transaction,
     handle: &Handle,
     ownership: bool,
@@ -2245,8 +2271,8 @@ mod tests {
 
     use super::*;
 
-    fn module_at(path: &str) -> ModuleInfo {
-        ModuleInfo::new(
+    fn module_at(path: &str) -> Module {
+        Module::new(
             ModuleName::from_str("m"),
             ModulePath::filesystem(PathBuf::from(path)),
             Arc::new(String::new()),
@@ -2308,8 +2334,8 @@ mod tests {
         );
     }
 
-    fn module_with_path(path: ModulePath) -> ModuleInfo {
-        ModuleInfo::new(ModuleName::from_str("m"), path, Arc::new(String::new()))
+    fn module_with_path(path: ModulePath) -> Module {
+        Module::new(ModuleName::from_str("m"), path, Arc::new(String::new()))
     }
 
     #[test]
@@ -2475,6 +2501,14 @@ mod tests {
             emitted(Some("arvr/vendor/b.py"), "__unknown__"),
             "arvr.vendor.b",
             "Unknown modules in different files have different names"
+        );
+        assert_eq!(
+            emitted(
+                Some("arvr/tools/tests/helpers.py"),
+                "<project>.tests.helpers"
+            ),
+            "arvr.tools.tests.helpers",
+            "A module named relative to its config root uses its source path"
         );
         assert_eq!(
             GleanNaming::default()

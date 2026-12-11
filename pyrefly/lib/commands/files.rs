@@ -16,7 +16,16 @@ use anyhow::Context as _;
 use clap::Parser;
 use dupe::Dupe;
 use pyrefly_config::args::ConfigOverrideArgs;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigScope;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::config::ProjectLayout;
+use pyrefly_config::config::SynthesizedPresetReason;
 use pyrefly_config::environment::script;
+use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigError;
+use pyrefly_config::finder::ConfigFinder;
+use pyrefly_config::finder::LookupCallback;
 use pyrefly_config::resolve_unconfigured::UnconfiguredOverride;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
@@ -41,15 +50,6 @@ use crate::commands::config_finder::apply_unconfigured_resolver_if_applicable;
 use crate::commands::config_finder::default_config_finder_with_overrides;
 use crate::commands::config_finder::project_config_finder;
 use crate::commands::util::VersionMismatch;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigScope;
-use crate::config::config::ConfigSource;
-use crate::config::config::ProjectLayout;
-use crate::config::config::SynthesizedPresetReason;
-use crate::config::error_kind::Severity;
-use crate::config::finder::ConfigError;
-use crate::config::finder::ConfigFinder;
-use crate::config::finder::LookupCallback;
 
 /// Whether (and how) to emit the "no `pyrefly.toml` found" upsell after
 /// a CLI check. Computed once during file resolution so the hot path
@@ -122,7 +122,7 @@ fn absolutize(globs: Globs) -> Globs {
     globs.from_root(&PathBuf::new().absolutize())
 }
 
-pub(super) fn get_explicit_config(
+pub(crate) fn get_explicit_config(
     path: &Path,
     args: ConfigOverrideArgs,
 ) -> (ArcId<ConfigFile>, Vec<ConfigError>) {
@@ -134,7 +134,7 @@ pub(super) fn get_explicit_config(
     )
 }
 
-pub(super) fn add_config_errors(
+pub(crate) fn add_config_errors(
     config_finder: &ConfigFinder,
     errors: Vec<ConfigError>,
 ) -> anyhow::Result<()> {
@@ -160,7 +160,7 @@ pub(super) fn add_config_errors(
 /// config to determine the right globs to check. It also does not block the use of
 /// a config with a build system in project type checking mode, but should be done
 /// by [`FilesArgs::resolve`].
-pub fn get_project_config_for_current_dir(
+fn get_project_config_for_current_dir(
     args: ConfigOverrideArgs,
     wrapper: Option<ConfigConfigurerWrapper>,
 ) -> anyhow::Result<(ArcId<ConfigFile>, Vec<ConfigError>)> {
@@ -192,7 +192,7 @@ pub fn get_project_config_for_current_dir(
     Ok((config, errors))
 }
 
-pub fn get_config_finder_for_snippet(
+pub(crate) fn get_config_finder_for_snippet(
     config: Option<PathBuf>,
     args: ConfigOverrideArgs,
 ) -> anyhow::Result<ConfigFinder> {
@@ -711,7 +711,7 @@ impl FilesArgs {
         &self.files
     }
 
-    pub fn resolve(
+    pub(crate) fn resolve(
         self,
         config_override: ConfigOverrideArgs,
         wrapper: Option<ConfigConfigurerWrapper>,
@@ -720,7 +720,7 @@ impl FilesArgs {
     }
 
     /// [`FilesArgs::resolve`], reading the project-mode globs from `scope`.
-    pub fn resolve_scoped(
+    pub(crate) fn resolve_scoped(
         self,
         config_override: ConfigOverrideArgs,
         wrapper: Option<ConfigConfigurerWrapper>,

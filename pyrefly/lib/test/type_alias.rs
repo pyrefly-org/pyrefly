@@ -5,12 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_types::types::Type;
 use ruff_python_ast::name::Name;
 
 use crate::binding::binding::KeyExport;
 use crate::test::util::TestEnv;
 use crate::testcase;
-use crate::types::types::Type;
 
 testcase!(
     test_type_alias_simple,
@@ -858,9 +858,9 @@ ExplicitAlias: TypeAlias = list[T]
 type ScopedAlias[S: (int, bytes)] = list[S]
 
 def f(
-    x: ImplicitAlias[str],  # E: `str` is not assignable to upper bound `bytes | int` of type variable `T`
-    y: ExplicitAlias[str],  # E: `str` is not assignable to upper bound `bytes | int`
-    z: ScopedAlias[str],  # E: `str` is not assignable to upper bound `bytes | int`
+    x: ImplicitAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `T`, got `str`
+    y: ExplicitAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `T`, got `str`
+    z: ScopedAlias[str],  # E: Expected one of constraints `int`, `bytes` of type variable `S`, got `str`
 ): ...
     "#,
 );
@@ -1468,6 +1468,221 @@ type RecursiveTypeAlias4[T] = T | RecursiveTypeAlias4[str]  # E: cyclic self-ref
 type RecursiveTypeAlias6 = RecursiveTypeAlias7  # E: cyclic self-reference in `RecursiveTypeAlias6`
 type RecursiveTypeAlias7 = RecursiveTypeAlias6  # E: cyclic self-reference in `RecursiveTypeAlias7`
 "#,
+);
+
+testcase!(
+    test_shared_tuple_alias_consumers,
+    TestEnv::new().enable_overlapping_overload_error(),
+    r#"
+from typing import Annotated, assert_type, overload, reveal_type
+
+# Each edge of Pair is a forward reference; independently declared shapes agree.
+type Pair = tuple[Leaf, Leaf]
+type Leaf = tuple[int]
+type Tree = tuple[Pair, Pair]
+type Other = tuple[tuple[tuple[int], tuple[int]], Pair]
+type Wrong = tuple[Pair, tuple[Leaf, tuple[str]]]
+type Tagged[T] = Annotated[tuple[Tree, T], "metadata"]
+type Unpacked = tuple[*Pair, str]
+
+def accepts(tree: Tree, tagged: Tagged[str], unpacked: Unpacked) -> Other:
+    reveal_type(type(tree[0]))  # E: revealed type: type[tuple]
+    left, right = tree
+    assert_type(left, Pair)
+    assert_type(right[1][0], int)
+    assert_type(tagged[1], str)
+    assert_type(unpacked[1], Leaf)
+    wrong: Wrong = tree  # E: not assignable
+    return tree
+
+@overload
+def shadow(value: Other) -> int: ...
+@overload
+def shadow(value: Tree) -> str: ...  # E: shadowed by overload 1
+def shadow(value: Tree) -> int | str:
+    return 0
+    "#,
+);
+
+testcase!(
+    test_shared_tuple_alias_reaches_cycles,
+    r#"
+type Good = int | list[Good]
+type Pair = tuple[Good, Good]
+good: Pair = ([1, [2]], 3)
+
+type Bad = Next  # E: cyclic self-reference in `Bad`
+type Next = tuple[int, Bad]  # E: cyclic self-reference in `Next`
+type ReachesBad = Bad  # E: cyclic self-reference in `ReachesBad`
+    "#,
+);
+
+testcase!(
+    test_shared_tuple_alias_limit_reports_uniform_cycle_tail_once,
+    r#"
+type Tree = int | list[Tree]
+value: Tree = [1, [2]]
+type U0 = tuple[Tree]
+type U1 = tuple[U0, U0]
+type U2 = tuple[U1, U1]
+type U3 = tuple[U2, U2]
+type U4 = tuple[U3, U3]
+type U5 = tuple[U4, U4]
+type U6 = tuple[U5, U5]
+type U7 = tuple[U6, U6]
+type U8 = tuple[U7, U7]
+type U9 = tuple[U8, U8]
+type U10 = tuple[U9, U9]  # E: Type alias `U10` exceeds the checker's expansion complexity limit
+type U11 = tuple[U10, U10]
+type U12 = tuple[U11, U11]
+    "#,
+);
+
+testcase!(
+    test_shared_tuple_alias_limit_preserves_distinct_cycle_and_overflow_errors,
+    r#"
+type Self = Self  # E: Found cyclic self-reference in `Self`
+type Bad = Next  # E: Found cyclic self-reference in `Bad`
+type Next = tuple[int, Bad]  # E: Found cyclic self-reference in `Next`
+type Reaches = Bad  # E: Found cyclic self-reference in `Reaches`
+type U0 = tuple[Bad]
+type U1 = tuple[U0, U0]
+type U2 = tuple[U1, U1]
+type U3 = tuple[U2, U2]
+type U4 = tuple[U3, U3]
+type U5 = tuple[U4, U4]
+type U6 = tuple[U5, U5]
+type U7 = tuple[U6, U6]
+type U8 = tuple[U7, U7]
+type U9 = tuple[U8, U8]
+type U10 = tuple[U9, U9]  # E: Type alias `U10` exceeds the checker's expansion complexity limit
+type U11 = tuple[U10, U10]
+type U12 = tuple[U11, U11]
+type T0 = tuple[int]
+type T1 = tuple[T0, T0]
+type T2 = tuple[T1, T1]
+type T3 = tuple[T2, T2]
+type T4 = tuple[T3, T3]
+type T5 = tuple[T4, T4]
+type T6 = tuple[T5, T5]
+type T7 = tuple[T6, T6]
+type T8 = tuple[T7, T7]
+type T9 = tuple[T8, T8]
+type T10 = tuple[T9, T9]
+type T11 = tuple[T10, T10]
+type T12 = tuple[T11, T11]
+type Left = tuple[T12, Bad]  # E: Type alias `Left` exceeds the checker's expansion complexity limit
+type Right = tuple[Bad, T12]  # E: Type alias `Right` exceeds the checker's expansion complexity limit
+    "#,
+);
+
+testcase!(
+    test_shared_tuple_alias_rejects_deep_mismatched_leaf,
+    r#"
+type T0 = tuple[int]
+type T1 = tuple[T0, T0]
+type T2 = tuple[T1, T1]
+type T3 = tuple[T2, T2]
+type T4 = tuple[T3, T3]
+type T5 = tuple[T4, T4]
+type T6 = tuple[T5, T5]
+type T7 = tuple[T6, T6]
+type T8 = tuple[T7, T7]
+type T9 = tuple[T8, T8]
+type T10 = tuple[T9, T9]
+type T11 = tuple[T10, T10]
+type T12 = tuple[T11, T11]
+type Same0 = tuple[int]
+type Same1 = tuple[Same0, Same0]
+type Same2 = tuple[Same1, Same1]
+type Same3 = tuple[Same2, Same2]
+type Same4 = tuple[Same3, Same3]
+type Same5 = tuple[Same4, Same4]
+type Same6 = tuple[Same5, Same5]
+type Same7 = tuple[Same6, Same6]
+type Same8 = tuple[Same7, Same7]
+type Same9 = tuple[Same8, Same8]
+type Same10 = tuple[Same9, Same9]
+type Same11 = tuple[Same10, Same10]
+type Same12 = tuple[Same11, Same11]
+type U0 = tuple[str]
+type U1 = tuple[T0, U0]
+type U2 = tuple[T1, U1]
+type U3 = tuple[T2, U2]
+type U4 = tuple[T3, U3]
+type U5 = tuple[T4, U4]
+type U6 = tuple[T5, U5]
+type U7 = tuple[T6, U6]
+type U8 = tuple[T7, U7]
+type U9 = tuple[T8, U8]
+type U10 = tuple[T9, U9]
+type U11 = tuple[T10, U10]
+type U12 = tuple[T11, U11]
+def good(x:T12)->Same12:
+    return x
+
+def bad(x:T12)->U12:
+    return x  # E: Returned type
+    "#,
+);
+
+testcase!(
+    test_alias_specialization_limit_documentation_example,
+    r#"
+type Eight = tuple[int, int, int, int, int, int, int, int]
+type SixtyFour = tuple[Eight, Eight, Eight, Eight, Eight, Eight, Eight, Eight]
+type Wide = tuple[SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour, SixtyFour]
+type Repeat[T] = tuple[T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T]
+
+x: Repeat[Wide]  # E: Type alias `Repeat` exceeds the checker's specialization complexity limit
+    "#,
+);
+
+testcase!(
+    test_alias_dependent_defaults_and_arity,
+    r#"
+from typing import assert_type
+
+type Alias[A = int, B = tuple[A, A], C = list[B]] = C
+
+class Ordinary[T = int, U = tuple[T, T]]:
+    value: U
+
+def uses(bare: Alias, prefix: Alias[str], explicit: Alias[str, bytes],
+         full: Alias[str, bytes, set[str]], ordinary: Ordinary[str]) -> None:
+    assert_type(bare, list[tuple[int, int]])
+    assert_type(prefix, list[tuple[str, str]])
+    assert_type(explicit, list[bytes])
+    assert_type(full, set[str])
+    assert_type(ordinary.value, tuple[str, str])
+
+type Required[A, B, C = tuple[A, B]] = C
+x: Required[int]  # E: Expected 3 type arguments for `Required`, got 1
+    "#,
+);
+
+testcase!(
+    test_alias_dependent_defaults_expansion_limit,
+    r#"
+type G[
+    T0 = int,
+    T1 = tuple[T0, T0],
+    T2 = tuple[T1, T1],
+    T3 = tuple[T2, T2],
+    T4 = tuple[T3, T3],
+    T5 = tuple[T4, T4],
+    T6 = tuple[T5, T5],
+    T7 = tuple[T6, T6],
+    T8 = tuple[T7, T7],
+    T9 = tuple[T8, T8],
+    T10 = tuple[T9, T9],
+    T11 = tuple[T10, T10],
+    T12 = tuple[T11, T11],
+] = T12
+
+type WithPrefix = G[int]  # E: Type alias `G` exceeds the checker's specialization complexity limit
+type Bare = G  # E: Type alias `G` exceeds the checker's specialization complexity limit
+    "#,
 );
 
 testcase!(

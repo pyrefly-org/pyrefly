@@ -5,24 +5,24 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-pub mod attrs;
-pub mod class_field;
-pub mod class_metadata;
-pub mod classdef;
-pub mod dagster;
-pub mod dataclass;
-pub mod django;
-pub mod enums;
-pub mod factory_boy;
-pub mod named_tuple;
-pub mod new_type;
-pub mod pydantic;
-pub mod pydantic_lax;
-pub mod synthesized_classes_shared;
-pub mod targs;
-pub mod targs_cursor;
-pub mod total_ordering;
-pub mod tparams;
-pub mod tuple;
-pub mod typed_dict;
-pub mod variance_inference;
+pub(crate) mod attrs;
+pub(crate) mod class_field;
+mod class_metadata;
+mod classdef;
+mod dagster;
+pub(crate) mod dataclass;
+pub(crate) mod django;
+pub(crate) mod enums;
+mod factory_boy;
+mod named_tuple;
+mod new_type;
+mod pydantic;
+mod pydantic_lax;
+mod synthesized_classes_shared;
+mod targs;
+mod targs_cursor;
+mod total_ordering;
+mod tparams;
+mod tuple;
+pub(crate) mod typed_dict;
+pub(crate) mod variance_inference;

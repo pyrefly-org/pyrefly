@@ -47,7 +47,9 @@ use pyrefly_config::config::ConfigSource;
 use pyrefly_config::config::OutputFormat;
 use pyrefly_config::config::SynthesizedPresetReason;
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
 use pyrefly_config::finder::ConfigError;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_config::migration::run::MigratedConfigSource;
 use pyrefly_config::migration::run::MigratedFromKind;
 use pyrefly_python::module_name::ModuleName;
@@ -85,8 +87,6 @@ use crate::commands::files::UpsellDecision;
 use crate::commands::files::get_config_finder_for_snippet;
 use crate::commands::util::CommandExitStatus;
 use crate::commands::util::VersionMismatch;
-use crate::config::error_kind::Severity;
-use crate::config::finder::ConfigFinder;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::prepare_baseline_rows;
 use crate::error::baseline::write_baseline_file;
@@ -170,7 +170,7 @@ pub struct FullCheckArgs {
 
     /// Configuration override options
     #[command(flatten, next_help_heading = "Config Overrides")]
-    pub config_override: ConfigOverrideArgs,
+    pub(crate) config_override: ConfigOverrideArgs,
 }
 
 /// Read the bundled stdlib stubs, which every check loads, and the index of the bundled
@@ -186,7 +186,7 @@ fn preload_bundled_stubs() {
 }
 
 impl FullCheckArgs {
-    pub async fn run(
+    pub(crate) async fn run(
         self,
         version: &str,
         wrapper: Option<ConfigConfigurerWrapper>,
@@ -250,11 +250,11 @@ pub struct SnippetCheckArgs {
     output: OutputArgs,
     /// Configuration override options
     #[command(flatten, next_help_heading = "Config Overrides")]
-    pub config_override: ConfigOverrideArgs,
+    pub(crate) config_override: ConfigOverrideArgs,
 }
 
 impl SnippetCheckArgs {
-    pub async fn run(
+    pub(crate) async fn run(
         self,
         version: &str,
         thread_count: ThreadCount,
@@ -1308,7 +1308,7 @@ fn write_error_codeclimate_to_console(
 
 /// Creates the state for a command that runs over `files_to_check`, with the handles of the files.
 /// Fails if the source database cannot resolve the files.
-pub fn state_and_handles(
+pub(crate) fn state_and_handles(
     files_to_check: &dyn Includes,
     config_finder: ConfigFinder,
     thread_count: ThreadCount,
@@ -1344,11 +1344,11 @@ impl Handles {
         handles
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.path_data.is_empty()
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.path_data.len()
     }
 
@@ -1578,6 +1578,48 @@ fn write_unconfigured_upsell<W: Write>(
         }
         SynthesizedPresetReason::UserOverride => {}
     }
+    Ok(())
+}
+
+/// URL referenced from the unresolved-imports hint.
+const IMPORT_RESOLUTION_DOCS_URL: &str = "https://pyrefly.org/en/docs/import-resolution/";
+
+/// The fewest unresolved imports that show the hint, so that a project with a few
+/// missing dependencies is not told that its environment is wrong.
+const MISSING_IMPORT_HINT_MIN: usize = 10;
+
+/// Write the hint shown when unresolved imports are at least half of the errors,
+/// which usually means that Pyrefly is not using the project's Python environment.
+/// `configs` are the configurations of the files with unresolved imports.
+fn write_missing_import_hint<W: Write>(
+    missing_imports: usize,
+    errors: &str,
+    configs: &SmallSet<ArcId<ConfigFile>>,
+    out: &mut W,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} of {errors} are unresolved imports, so Pyrefly is probably not using your project's Python environment.",
+        number_thousands(missing_imports),
+    )?;
+    for config in configs {
+        writeln!(out, "  {}", config.source)?;
+        writeln!(out, "    Using interpreter: {}", config.interpreters)?;
+        writeln!(out, "    Resolving imports from:")?;
+        for path_part in config.structured_import_lookup_path(None) {
+            if !path_part.is_empty() {
+                writeln!(out, "      {path_part}")?;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "Set `search-path`, `site-packages-path`, or `python-interpreter-path` to fix this: {IMPORT_RESOLUTION_DOCS_URL}"
+    )?;
+    writeln!(
+        out,
+        "Run `pyrefly dump-config` with the same arguments to see where each file resolves imports from."
+    )?;
     Ok(())
 }
 
@@ -2072,7 +2114,7 @@ impl CheckArgs {
         Ok((status, checked_file_count, inspected))
     }
 
-    pub fn run_once_with_snippet(
+    pub(crate) fn run_once_with_snippet(
         self,
         code: String,
         version: &str,
@@ -2705,6 +2747,32 @@ impl CheckArgs {
             } else {
                 info!("{} ({})", parts[0], parts[1..].join(", "));
             }
+
+            let missing_imports: Vec<&ModulePath> = output_errors
+                .iter()
+                .filter(|e| {
+                    e.severity() >= min_severity
+                        && e.error().error_kind() == ErrorKind::MissingImport
+                })
+                .map(|e| e.error().path())
+                .collect();
+            if missing_imports.len() >= MISSING_IMPORT_HINT_MIN
+                && missing_imports.len() * 2 >= diagnostics_count
+            {
+                let missing_import_paths: HashSet<&ModulePath> =
+                    missing_imports.iter().copied().collect();
+                let configs: SmallSet<ArcId<ConfigFile>> = handles
+                    .iter()
+                    .filter(|h| missing_import_paths.contains(h.path()))
+                    .filter_map(|h| transaction.get_config(h))
+                    .collect();
+                let _ = write_missing_import_hint(
+                    missing_imports.len(),
+                    &count(diagnostics_count, label),
+                    &configs,
+                    &mut std::io::stderr(),
+                );
+            }
         }
         if self.output.summary == Summary::Full {
             let user_handles: HashSet<&Handle> = handles.iter().collect();
@@ -2758,7 +2826,7 @@ impl CheckArgs {
         if let Some(glean) = &self.output.report_glean {
             fs_anyhow::create_dir_all(glean)?;
             for handle in handles {
-                let naming = report::glean::GleanNaming::new(
+                let naming = report::glean::convert::GleanNaming::new(
                     transaction
                         .get_config(handle)
                         .and_then(|config| config.module_names.dupe()),

@@ -55,6 +55,13 @@ use crate::binding::binding::Key;
 use crate::binding::scope::is_constant_name;
 use crate::state::lsp::exact_forward_ref;
 
+/// A name the semantic tokens resolve: through a key of the main binding table, or through the
+/// read of the name at that location.
+pub(crate) enum NameRef {
+    Key(Key),
+    Read(ShortIdentifier),
+}
+
 const SELF_PARAMETER_MODIFIER: SemanticTokenModifiers =
     SemanticTokenModifiers::Custom(Cow::Borrowed("selfParameter"));
 const CLS_PARAMETER_MODIFIER: SemanticTokenModifiers =
@@ -155,7 +162,7 @@ fn maybe_add_magic_function_modifier(
     }
 }
 
-pub struct SemanticTokensLegends {
+pub(crate) struct SemanticTokensLegends {
     token_types_index: HashMap<SemanticTokenTypes, u32>,
     token_modifiers_index: HashMap<SemanticTokenModifiers, u32>,
 }
@@ -222,7 +229,7 @@ impl SemanticTokensLegends {
         ]
     }
 
-    pub fn lsp_semantic_token_legends() -> SemanticTokensLegend {
+    pub(crate) fn lsp_semantic_token_legends() -> SemanticTokensLegend {
         SemanticTokensLegend {
             token_types: Self::token_type_order()
                 .into_iter()
@@ -235,7 +242,7 @@ impl SemanticTokensLegends {
         }
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut token_types_index = HashMap::new();
         let mut token_modifiers_index = HashMap::new();
         for (i, token_type) in Self::token_type_order().into_iter().enumerate() {
@@ -250,7 +257,7 @@ impl SemanticTokensLegends {
         }
     }
 
-    pub fn convert_tokens_into_lsp_semantic_tokens(
+    pub(crate) fn convert_tokens_into_lsp_semantic_tokens(
         &self,
         tokens: &[SemanticTokenWithFullRange],
         module_info: Module,
@@ -325,7 +332,7 @@ impl SemanticTokensLegends {
     }
 
     #[cfg(test)]
-    pub fn get_modifiers(&self, token_modifiers_bitset: u32) -> Vec<SemanticTokenModifiers> {
+    pub(crate) fn get_modifiers(&self, token_modifiers_bitset: u32) -> Vec<SemanticTokenModifiers> {
         let mut modifiers = Vec::new();
         for (modifier, index) in &self.token_modifiers_index {
             let singleton_set = (1 << *index) as u32;
@@ -341,7 +348,7 @@ impl SemanticTokensLegends {
 
 /// The semantic tokens last sent to the client for each document.
 #[derive(Default)]
-pub struct SentSemanticTokens {
+pub(crate) struct SentSemanticTokens {
     next_result_id: usize,
     by_uri: HashMap<Uri, SemanticTokens>,
 }
@@ -362,7 +369,7 @@ impl SentSemanticTokens {
     }
 
     /// Gives `data` a new result id and records it as sent for `uri`.
-    pub fn send_full(&mut self, uri: &Uri, data: Vec<SemanticToken>) -> SemanticTokens {
+    pub(crate) fn send_full(&mut self, uri: &Uri, data: Vec<SemanticToken>) -> SemanticTokens {
         SemanticTokens {
             result_id: Some(self.record(uri, data.clone())),
             data,
@@ -371,7 +378,7 @@ impl SentSemanticTokens {
 
     /// Sends the edits from the tokens named by `previous_result_id`, if they are the last
     /// tokens sent for `uri`, and the full tokens otherwise.
-    pub fn send_delta(
+    pub(crate) fn send_delta(
         &mut self,
         uri: &Uri,
         previous_result_id: &str,
@@ -393,7 +400,7 @@ impl SentSemanticTokens {
     }
 
     /// Forgets the tokens sent for each document that `keep` rejects.
-    pub fn retain(&mut self, keep: impl Fn(&Uri) -> bool) {
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Uri) -> bool) {
         self.by_uri.retain(|uri, _| keep(uri));
     }
 }
@@ -575,13 +582,13 @@ fn collect_interpolated_string_ranges(
     }
 }
 
-pub struct SemanticTokenWithFullRange {
-    pub range: TextRange,
-    pub token_type: SemanticTokenTypes,
-    pub token_modifiers: Vec<SemanticTokenModifiers>,
+pub(crate) struct SemanticTokenWithFullRange {
+    pub(crate) range: TextRange,
+    pub(crate) token_type: SemanticTokenTypes,
+    pub(crate) token_modifiers: Vec<SemanticTokenModifiers>,
 }
 
-pub struct SemanticTokenBuilder<'a> {
+pub(crate) struct SemanticTokenBuilder<'a> {
     source: &'a str,
     /// Whether the binding step parsed the string literal at a range as a forward reference.
     is_forward_ref: &'a dyn Fn(TextRange) -> bool,
@@ -599,7 +606,7 @@ pub struct SemanticTokenBuilder<'a> {
 }
 
 impl<'a> SemanticTokenBuilder<'a> {
-    pub fn new(
+    pub(crate) fn new(
         source: &'a str,
         is_forward_ref: &'a dyn Fn(TextRange) -> bool,
         is_redefinition: &'a dyn Fn(&Name, TextRange) -> bool,
@@ -704,7 +711,7 @@ impl<'a> SemanticTokenBuilder<'a> {
     /// that call one, like `len` in `len(x)`. A client that augments syntax tokens colors
     /// operators itself, but it does not know which ones are overridden. Call this before
     /// `process_syntax_tokens`, which then skips these operators, and before `process_ast`.
-    pub fn process_overridden(
+    pub(crate) fn process_overridden(
         &mut self,
         operators: impl IntoIterator<Item = (TextRange, SemanticTokenTypes)>,
         callees: impl IntoIterator<Item = TextRange>,
@@ -718,7 +725,7 @@ impl<'a> SemanticTokenBuilder<'a> {
 
     /// Add only escape sequence tokens, for a client that augments syntax tokens. Such a
     /// client colors strings itself, but it does not know where escape sequences are.
-    pub fn process_escape_sequences(&mut self, tokens: &Tokens, source: &str) {
+    pub(crate) fn process_escape_sequences(&mut self, tokens: &Tokens, source: &str) {
         for token in tokens.iter() {
             let kind = token.kind();
             if !matches!(
@@ -741,7 +748,7 @@ impl<'a> SemanticTokenBuilder<'a> {
     }
 
     /// Add syntax-level semantic tokens, using the AST for interpolated and printf formatting.
-    pub fn process_syntax_tokens(&mut self, tokens: &Tokens, ast: &ModModule) {
+    pub(crate) fn process_syntax_tokens(&mut self, tokens: &Tokens, ast: &ModModule) {
         let source = self.source;
         let mut content_ranges = Vec::new();
         let mut punctuation_ranges = Vec::new();
@@ -916,16 +923,21 @@ impl<'a> SemanticTokenBuilder<'a> {
             &ExprAttribute,
         )
             -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
-        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        get_name_kind: &dyn Fn(
+            &NameRef,
+        )
+            -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
     ) {
         match x {
             Expr::Name(name) => {
-                // Use ExprContext to pick the right key type:
+                // Use ExprContext to pick how to resolve the name:
                 // Store context -> Definition (name definition sites)
-                // Load/Del context -> BoundName (name usages/references)
+                // Load/Del context -> its read (name usages/references)
                 let key = match name.ctx {
-                    ExprContext::Store => Key::Definition(ShortIdentifier::expr_name(name)),
-                    _ => Key::BoundName(ShortIdentifier::expr_name(name)),
+                    ExprContext::Store => {
+                        NameRef::Key(Key::Definition(ShortIdentifier::expr_name(name)))
+                    }
+                    _ => NameRef::Read(ShortIdentifier::expr_name(name)),
                 };
                 if let Some((token_type, mut token_modifiers)) = get_name_kind(&key) {
                     if token_type == SemanticTokenTypes::Parameter {
@@ -1103,16 +1115,20 @@ impl<'a> SemanticTokenBuilder<'a> {
         &mut self,
         x: &Stmt,
         class_def: Option<&StmtClassDef>,
-        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        get_name_kind: &dyn Fn(
+            &NameRef,
+        )
+            -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
         module_exists: &dyn Fn(u32, &Name) -> bool,
         is_readonly_property: &dyn Fn(&StmtClassDef, &Name) -> bool,
     ) {
         match x {
             Stmt::ClassDef(class_def) => {
                 self.record_decorator_names(&class_def.decorator_list);
-                let (token_type, mut modifiers) =
-                    get_name_kind(&Key::Definition(ShortIdentifier::new(&class_def.name)))
-                        .unwrap_or((SemanticTokenTypes::Class, Vec::new()));
+                let (token_type, mut modifiers) = get_name_kind(&NameRef::Key(Key::Definition(
+                    ShortIdentifier::new(&class_def.name),
+                )))
+                .unwrap_or((SemanticTokenTypes::Class, Vec::new()));
                 // A `def` or `class` statement both declares and defines its name.
                 modifiers.push(SemanticTokenModifiers::Declaration);
                 modifiers.push(SemanticTokenModifiers::Definition);
@@ -1138,13 +1154,13 @@ impl<'a> SemanticTokenBuilder<'a> {
             }
             Stmt::FunctionDef(function_def) => {
                 self.record_decorator_names(&function_def.decorator_list);
-                let (token_type, mut modifiers) =
-                    match get_name_kind(&Key::Definition(ShortIdentifier::new(&function_def.name)))
-                    {
-                        Some(kind) => kind,
-                        None if class_def.is_some() => (SemanticTokenTypes::Method, Vec::new()),
-                        None => (SemanticTokenTypes::Function, Vec::new()),
-                    };
+                let (token_type, mut modifiers) = match get_name_kind(&NameRef::Key(
+                    Key::Definition(ShortIdentifier::new(&function_def.name)),
+                )) {
+                    Some(kind) => kind,
+                    None if class_def.is_some() => (SemanticTokenTypes::Method, Vec::new()),
+                    None => (SemanticTokenTypes::Function, Vec::new()),
+                };
                 maybe_add_magic_function_modifier(
                     function_def.name.as_str(),
                     &token_type,
@@ -1289,7 +1305,8 @@ impl<'a> SemanticTokenBuilder<'a> {
                     } else {
                         let import_key =
                             Key::Import(Box::new((Name::new(&alias.name.id), alias.name.range)));
-                        get_name_kind(&import_key).map_or(Vec::new(), |(_, modifiers)| modifiers)
+                        get_name_kind(&NameRef::Key(import_key))
+                            .map_or(Vec::new(), |(_, modifiers)| modifiers)
                     };
                     self.push_module_name(&alias.name, 0, &modifiers, module_exists);
                     // If there's an alias, also highlight that as NAMESPACE
@@ -1317,7 +1334,9 @@ impl<'a> SemanticTokenBuilder<'a> {
                     // Look up the symbol kind using the bound name's key
                     let bound_name = alias.asname.as_ref().unwrap_or(&alias.name);
                     let def_key = Key::Definition(ShortIdentifier::new(bound_name));
-                    if let Some((token_type, token_modifiers)) = get_name_kind(&def_key) {
+                    if let Some((token_type, token_modifiers)) =
+                        get_name_kind(&NameRef::Key(def_key))
+                    {
                         // If there's an alias, highlight the original name with the resolved type
                         if alias.asname.is_some() {
                             self.push_if_in_range(
@@ -1342,14 +1361,17 @@ impl<'a> SemanticTokenBuilder<'a> {
         }
     }
 
-    pub fn process_ast(
+    pub(crate) fn process_ast(
         &mut self,
         ast: &ModModule,
         get_attribute_kind: &dyn Fn(
             &ExprAttribute,
         )
             -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
-        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        get_name_kind: &dyn Fn(
+            &NameRef,
+        )
+            -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
         module_exists: &dyn Fn(u32, &Name) -> bool,
         is_readonly_property: &dyn Fn(&StmtClassDef, &Name) -> bool,
     ) {
@@ -1361,7 +1383,7 @@ impl<'a> SemanticTokenBuilder<'a> {
 
     /// Sort the tokens by start. Tokens must not overlap, so a string token is split around the
     /// tokens inside it, such as the names in a forward reference.
-    pub fn all_tokens_sorted(self) -> Vec<SemanticTokenWithFullRange> {
+    pub(crate) fn all_tokens_sorted(self) -> Vec<SemanticTokenWithFullRange> {
         let (strings, mut tokens): (Vec<_>, Vec<_>) = self
             .tokens
             .into_iter()

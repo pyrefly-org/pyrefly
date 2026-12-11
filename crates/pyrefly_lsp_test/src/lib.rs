@@ -14,6 +14,8 @@
 //! that both the `lsp_interaction` tests and the `pyrefly` benchmarks — separate
 //! compilation units — can share it.
 
+#![warn(unreachable_pub)]
+
 mod init;
 pub mod object_model;
 
@@ -23,8 +25,8 @@ pub mod object_model;
 // than the one this harness links. Importing these from the harness guarantees
 // tests construct the exact types the harness expects, rather than tripping over
 // "multiple versions of crate pyrefly" mismatches.
-pub use pyrefly::commands::lsp::IndexingMode;
-pub use pyrefly::commands::lsp::LspArgs;
-pub use pyrefly::lsp::non_wasm::protocol::Message;
-pub use pyrefly::lsp::non_wasm::protocol::Notification;
-pub use pyrefly::lsp::non_wasm::protocol::Request;
+pub use pyrefly::library::library::library::library::IndexingMode;
+pub use pyrefly::library::library::library::library::LspArgs;
+pub use pyrefly::library::library::library::library::Message;
+pub use pyrefly::library::library::library::library::Notification;
+pub use pyrefly::library::library::library::library::Request;

@@ -56,10 +56,10 @@ impl FlatSymbolIndex {
 }
 
 #[derive(Debug)]
-pub struct FlatSymbol {
+pub(crate) struct FlatSymbol {
     /// The name's source range. Its text remains available from the module.
-    pub name: ShortIdentifier,
-    pub kind: SymbolKind,
+    pub(crate) name: ShortIdentifier,
+    pub(crate) kind: SymbolKind,
     /// Index into the owning `FlatSymbols` of the enclosing definition, if any.
     /// Top-level definitions have no parent.
     parent: Option<FlatSymbolIndex>,
@@ -67,11 +67,11 @@ pub struct FlatSymbol {
 
 /// A compact, source-ordered table of declarations and their parent links.
 #[derive(Debug)]
-pub struct FlatSymbols(Box<[FlatSymbol]>);
+pub(crate) struct FlatSymbols(Box<[FlatSymbol]>);
 
 impl FlatSymbols {
     /// Build the symbol table from a module body.
-    pub fn new(body: &[Stmt]) -> Self {
+    pub(crate) fn new(body: &[Stmt]) -> Self {
         let mut out = Vec::new();
         build(
             body,
@@ -93,7 +93,7 @@ impl FlatSymbols {
     ///
     /// The parent is `None` only when no named enclosing definition exists.
     /// Parser recovery skips unnamed scopes and preserves the nearest named parent.
-    pub fn iter(&self) -> impl Iterator<Item = (&FlatSymbol, Option<&FlatSymbol>)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&FlatSymbol, Option<&FlatSymbol>)> {
         self.0
             .iter()
             .map(|symbol| (symbol, symbol.parent.map(|idx| &self.0[idx.to_usize()])))
@@ -154,7 +154,7 @@ pub(crate) fn assignment_kind(name: &Name, scope: ScopeKind) -> SymbolKind {
 }
 
 fn push_assignment_targets(out: &mut Vec<FlatSymbol>, target: &Expr, scope: Scope<'_>) {
-    Ast::expr_assignment_targets(target, &mut |target| match target.kind {
+    Ast::expr_assignment_targets(target, &mut |target| match target {
         AssignmentTargetKind::Name(name) if scope.kind != ScopeKind::Function => {
             push_symbol(
                 out,

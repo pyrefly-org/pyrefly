@@ -15,7 +15,11 @@ use std::sync::Arc;
 use lsp_types::Uri;
 use lsp_types::WorkspaceFoldersChangeEvent;
 use pyrefly_build::source_db::SourceDatabase;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
 use pyrefly_config::config::FallbackSearchPath;
+use pyrefly_config::environment::environment::PythonEnvironment;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_config::resolve_unconfigured::UnconfiguredOverride;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::arc_id::WeakArcId;
@@ -34,10 +38,6 @@ use crate::commands::config_finder::ConfigConfigurer;
 use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::config_finder::apply_unconfigured_resolver_if_applicable;
 use crate::commands::config_finder::standard_config_finder;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::environment::environment::PythonEnvironment;
-use crate::config::finder::ConfigFinder;
 use crate::state::lsp::DisplayTypeErrors;
 use crate::state::lsp::ImportFormat;
 use crate::state::lsp::InlayHintConfig;
@@ -45,7 +45,7 @@ use crate::state::lsp::TypeCheckingMode;
 
 /// LSP workspace settings: this is all that is necessary to run an LSP at a given root.
 #[derive(Debug, Clone, Default)]
-pub struct Workspace {
+pub(crate) struct Workspace {
     /// A Python interpreter path provided by the client (e.g. via `pythonPath`).
     /// Only applied to configs that don't pick their own interpreter and haven't
     /// opted out of interpreter queries (`skip-interpreter-query`).
@@ -58,27 +58,27 @@ pub struct Workspace {
     /// project, not silently re-include files the project's own config
     /// excluded.
     project_excludes: Option<Globs>,
-    pub disable_language_services: bool,
-    pub disabled_language_services: Option<DisabledLanguageServices>,
-    pub runnable_code_lens: bool,
-    pub references_code_lens: bool,
-    pub display_type_errors: Option<DisplayTypeErrors>,
-    pub type_checking_mode: Option<TypeCheckingMode>,
+    pub(crate) disable_language_services: bool,
+    pub(crate) disabled_language_services: Option<DisabledLanguageServices>,
+    pub(crate) runnable_code_lens: bool,
+    pub(crate) references_code_lens: bool,
+    pub(crate) display_type_errors: Option<DisplayTypeErrors>,
+    pub(crate) type_checking_mode: Option<TypeCheckingMode>,
     /// Workspace-scoped IDE-only kill switch. When `true`, all type-error
     /// diagnostics are suppressed for files in this workspace, regardless
     /// of whether they're covered by a `pyrefly.toml`. Mirrors the
     /// in-config `disable_type_errors_in_ide` setting at the workspace
     /// level. The legacy `displayTypeErrors = "force-off"` value is
     /// mapped onto this in `apply_client_configuration`.
-    pub disable_type_errors: bool,
-    pub lsp_analysis_config: Option<LspAnalysisConfig>,
-    pub stream_diagnostics: Option<bool>,
-    pub diagnostic_mode: Option<DiagnosticMode>,
-    pub workspace_config: Option<PathBuf>,
+    pub(crate) disable_type_errors: bool,
+    pub(crate) lsp_analysis_config: Option<LspAnalysisConfig>,
+    pub(crate) stream_diagnostics: Option<bool>,
+    pub(crate) diagnostic_mode: Option<DiagnosticMode>,
+    pub(crate) workspace_config: Option<PathBuf>,
 }
 
 impl Workspace {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 }
@@ -208,20 +208,20 @@ impl ConfigConfigurer for WorkspaceConfigConfigurer {
 /// values are [`WeakArcId`]s, so they will be dropped when no other references
 /// point to them. We use this for determining the list of files we need to watch
 /// when setting up the watcher.
-pub struct WeakConfigCache(Mutex<HashSet<WeakArcId<ConfigFile>>>);
+pub(crate) struct WeakConfigCache(Mutex<HashSet<WeakArcId<ConfigFile>>>);
 
 impl WeakConfigCache {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Mutex::new(HashSet::new()))
     }
 
-    pub fn insert(&self, config: WeakArcId<ConfigFile>) {
+    pub(crate) fn insert(&self, config: WeakArcId<ConfigFile>) {
         self.0.lock().insert(config);
     }
 
     /// Purge any [`WeakArcId`]s that are [`WeakArcId::vacant`], and return
     /// the remaining configs, converted to [`ArcId`]s.
-    pub fn clean_and_get_configs(&self) -> SmallSet<ArcId<ConfigFile>> {
+    pub(crate) fn clean_and_get_configs(&self) -> SmallSet<ArcId<ConfigFile>> {
         let mut configs = self.0.lock();
         let purged_config_count = configs.extract_if(|c| c.vacant()).count();
         if purged_config_count != 0 {
@@ -273,7 +273,7 @@ struct PyreflyClientConfig {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum DiagnosticMode {
+pub(crate) enum DiagnosticMode {
     /// Compute and publish diagnostics for all files in the workspace, not just open files.
     #[serde(rename = "workspace")]
     Workspace,
@@ -285,43 +285,43 @@ pub enum DiagnosticMode {
 /// Configuration for which language services should be disabled
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DisabledLanguageServices {
+pub(crate) struct DisabledLanguageServices {
     #[serde(default)]
-    pub definition: bool,
+    pub(crate) definition: bool,
     #[serde(default)]
-    pub declaration: bool,
+    pub(crate) declaration: bool,
     #[serde(default)]
-    pub type_definition: bool,
+    pub(crate) type_definition: bool,
     #[serde(default)]
-    pub code_action: bool,
+    pub(crate) code_action: bool,
     #[serde(default)]
-    pub completion: bool,
+    pub(crate) completion: bool,
     #[serde(default)]
-    pub document_highlight: bool,
+    pub(crate) document_highlight: bool,
     #[serde(default)]
-    pub references: bool,
+    pub(crate) references: bool,
     #[serde(default)]
-    pub rename: bool,
+    pub(crate) rename: bool,
     #[serde(default)]
-    pub signature_help: bool,
+    pub(crate) signature_help: bool,
     #[serde(default)]
-    pub hover: bool,
+    pub(crate) hover: bool,
     #[serde(default)]
-    pub inlay_hint: bool,
+    pub(crate) inlay_hint: bool,
     #[serde(default)]
-    pub document_symbol: bool,
+    pub(crate) document_symbol: bool,
     #[serde(default)]
-    pub code_lens: bool,
+    pub(crate) code_lens: bool,
     #[serde(default)]
-    pub semantic_tokens: bool,
+    pub(crate) semantic_tokens: bool,
     #[serde(default)]
-    pub implementation: bool,
+    pub(crate) implementation: bool,
 }
 
 impl DisabledLanguageServices {
     /// Check if a language service is disabled based on the LSP request METHOD string
     /// Uses the METHOD constants from lsp_types::request::* types
-    pub fn is_disabled(&self, method: &str) -> bool {
+    pub(crate) fn is_disabled(&self, method: &str) -> bool {
         match method {
             "textDocument/definition" => self.definition,
             "textDocument/declaration" => self.declaration,
@@ -347,7 +347,7 @@ impl DisabledLanguageServices {
 
 /// How Pyrefly's LSP server is being driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServerMode {
+pub(crate) enum ServerMode {
     /// Pyrefly is its own language server (the standalone Pyrefly VS Code
     /// extension, or any direct LSP client).
     LanguageServer,
@@ -360,17 +360,17 @@ pub enum ServerMode {
 /// https://code.visualstudio.com/docs/python/settings-reference#_pylance-language-server
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LspAnalysisConfig {
-    pub diagnostic_mode: Option<DiagnosticMode>,
-    pub import_format: Option<ImportFormat>,
-    pub complete_function_parens: Option<bool>,
+pub(crate) struct LspAnalysisConfig {
+    pub(crate) diagnostic_mode: Option<DiagnosticMode>,
+    pub(crate) import_format: Option<ImportFormat>,
+    pub(crate) complete_function_parens: Option<bool>,
     /// When false, completions no longer offer symbols that require adding a new
     /// import (and the corresponding import edit). Defaults to true, matching Pylance.
-    pub auto_import_completions: Option<bool>,
-    pub inlay_hints: Option<InlayHintConfig>,
+    pub(crate) auto_import_completions: Option<bool>,
+    pub(crate) inlay_hints: Option<InlayHintConfig>,
     // TODO: this is not a pylance setting. it should be in pyrefly settings
     #[serde(default)]
-    pub show_hover_go_to_links: Option<bool>,
+    pub(crate) show_hover_go_to_links: Option<bool>,
     /// Debounce window (milliseconds) for inlay hint requests. VS Code exposes
     /// no client-side inlay-hint debounce (microsoft/vscode#133730), so without
     /// this, hints recompute on every keystroke and their widths jitter
@@ -378,7 +378,7 @@ pub struct LspAnalysisConfig {
     /// request is deferred until editing pauses. `0` disables debouncing.
     // TODO: this is not a pylance setting. it should be in pyrefly settings
     #[serde(default)]
-    pub inlay_hint_debounce_ms: Option<u64>,
+    pub(crate) inlay_hint_debounce_ms: Option<u64>,
 }
 
 fn deserialize_analysis<'de, D>(deserializer: D) -> Result<Option<LspAnalysisConfig>, D::Error>
@@ -464,18 +464,26 @@ struct LspConfig {
     pyrefly: Option<PyreflyClientConfig>,
 }
 
-pub struct Workspaces {
+pub(crate) struct Workspaces {
     /// If a workspace is not found, this one is used. It contains every possible file on the system but is lowest priority.
     default: RwLock<Workspace>,
-    pub workspaces: RwLock<SmallMap<PathBuf, Workspace>>,
-    pub loaded_configs: Arc<WeakConfigCache>,
+    pub(crate) workspaces: RwLock<SmallMap<PathBuf, Workspace>>,
+    pub(crate) loaded_configs: Arc<WeakConfigCache>,
     source_db_config_map: Mutex<
         HashMap<WeakArcId<Box<dyn SourceDatabase + 'static>>, HashSet<WeakArcId<ConfigFile>>>,
     >,
 }
 
+/// Sets `field` to `value`, setting `modified` if that changes `field`.
+fn set_if_changed<T: PartialEq>(field: &mut T, value: T, modified: &mut bool) {
+    if *field != value {
+        *modified = true;
+        *field = value;
+    }
+}
+
 impl Workspaces {
-    pub fn new(default: Workspace, folders: &[PathBuf]) -> Self {
+    pub(crate) fn new(default: Workspace, folders: &[PathBuf]) -> Self {
         Self {
             default: RwLock::new(default),
             workspaces: RwLock::new(
@@ -492,7 +500,7 @@ impl Workspaces {
     /// Get best workspace for a given file. Return pathbuf of workspace root along
     /// with the workspace. If PathBuf is None, we could not find
     /// a workspace and are returning the default workspace.
-    pub fn get_with<F, R>(&self, uri: PathBuf, f: F) -> R
+    pub(crate) fn get_with<F, R>(&self, uri: PathBuf, f: F) -> R
     where
         F: FnOnce((Option<&PathBuf>, &Workspace)) -> R,
     {
@@ -507,7 +515,7 @@ impl Workspaces {
         f(workspace.unwrap_or((None, &default_workspace)))
     }
 
-    pub fn config_finder(
+    pub(crate) fn config_finder(
         workspaces: Arc<Workspaces>,
         wrapper: Option<ConfigConfigurerWrapper>,
     ) -> ConfigFinder {
@@ -515,12 +523,12 @@ impl Workspaces {
         standard_config_finder(configure, wrapper)
     }
 
-    pub fn roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
         self.workspaces.read().keys().cloned().collect::<Vec<_>>()
     }
 
     /// Return whether reference lenses are enabled in any configured scope.
-    pub fn references_code_lens_enabled(&self) -> bool {
+    pub(crate) fn references_code_lens_enabled(&self) -> bool {
         self.workspaces
             .read()
             .values()
@@ -529,7 +537,7 @@ impl Workspaces {
     }
 
     /// Return explicit config paths from all workspaces and the default workspace.
-    pub fn explicit_config_paths(&self) -> SmallSet<PathBuf> {
+    pub(crate) fn explicit_config_paths(&self) -> SmallSet<PathBuf> {
         let mut paths = self
             .workspaces
             .read()
@@ -542,7 +550,7 @@ impl Workspaces {
         paths
     }
 
-    pub fn changed(&self, event: WorkspaceFoldersChangeEvent) {
+    pub(crate) fn changed(&self, event: WorkspaceFoldersChangeEvent) {
         let mut workspaces = self.workspaces.write();
         for x in event.removed {
             if let Ok(path) = x.uri.to_file_path() {
@@ -567,7 +575,7 @@ impl Workspaces {
     /// owns. Ignoring them also stops a stale setting (e.g. `disableTypeErrors`
     /// left over from running the extension) from silently suppressing the
     /// diagnostics the host asked us to compute.
-    pub fn apply_client_configuration(
+    pub(crate) fn apply_client_configuration(
         &self,
         modified: &mut bool,
         scope_uri: &Option<Uri>,
@@ -585,61 +593,91 @@ impl Workspaces {
         };
 
         if let Some(python_path) = config.python_path {
-            self.update_pythonpath(modified, scope_uri, &python_path);
+            self.update_workspace(scope_uri, |workspace, _| {
+                *modified = true;
+                workspace.client_interpreter = Some(PathBuf::from(python_path));
+            });
         }
 
         if let Some(pyrefly) = config.pyrefly
             && mode == ServerMode::LanguageServer
         {
-            if let Some(extra_paths) = pyrefly.extra_paths {
-                self.update_search_paths(modified, scope_uri, extra_paths);
-            }
-            if let Some(extra_paths) = pyrefly.extra_search_paths {
-                self.update_search_paths(modified, scope_uri, extra_paths);
+            for extra_paths in [pyrefly.extra_paths, pyrefly.extra_search_paths]
+                .into_iter()
+                .flatten()
+            {
+                self.update_workspace(scope_uri, |workspace, _| {
+                    *modified = true;
+                    workspace.search_path = Some(extra_paths);
+                });
             }
             self.update_project_excludes(modified, scope_uri, pyrefly.extra_project_excludes);
             if let Some(disable_language_services) = pyrefly.disable_language_services {
-                self.update_disable_language_services(scope_uri, disable_language_services);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.disable_language_services = disable_language_services
+                });
             }
             if let Some(disabled_language_services) = pyrefly.disabled_language_services {
-                self.update_disabled_language_services(scope_uri, disabled_language_services);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.disabled_language_services = Some(disabled_language_services)
+                });
             }
             if let Some(runnable_code_lens) = pyrefly.runnable_code_lens {
-                self.update_runnable_code_lens(scope_uri, runnable_code_lens);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.runnable_code_lens = runnable_code_lens
+                });
             }
             if let Some(enabled) = pyrefly.references_code_lens {
-                self.update_references_code_lens(scope_uri, enabled);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.references_code_lens = enabled
+                });
             }
             if let Some(stream_diagnostics) = pyrefly.stream_diagnostics {
-                self.update_stream_diagnostics(scope_uri, stream_diagnostics);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.stream_diagnostics = Some(stream_diagnostics)
+                });
             }
             if let Some(diagnostic_mode) = pyrefly.diagnostic_mode {
-                self.update_diagnostic_mode(scope_uri, diagnostic_mode);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    workspace.diagnostic_mode = Some(diagnostic_mode)
+                });
             }
             // Always write a definitive value for each of these three
             // settings — including `None` when absent — so that removing a
             // setting from VS Code clears the previously-stored workspace
-            // value. The `update_*` helpers compare against the current
-            // value and only flip `*modified = true` on an actual change,
-            // so a partial `did_change_configuration` touching some other
-            // key won't pay for a needless recheck.
-            self.update_display_type_errors(modified, scope_uri, pyrefly.display_type_errors);
-            self.update_type_checking_mode(
-                modified,
-                scope_uri,
-                resolve_type_checking_mode(pyrefly.type_checking_mode, pyrefly.display_type_errors),
+            // value. `set_if_changed` compares against the current value
+            // and only flips `*modified = true` on an actual change, so a
+            // partial `did_change_configuration` touching some other key
+            // won't pay for a needless recheck.
+            let type_checking_mode =
+                resolve_type_checking_mode(pyrefly.type_checking_mode, pyrefly.display_type_errors);
+            let disable_type_errors = resolve_disable_type_errors(
+                pyrefly.disable_type_errors,
+                pyrefly.display_type_errors,
             );
-            self.update_disable_type_errors(
-                modified,
-                scope_uri,
-                resolve_disable_type_errors(
-                    pyrefly.disable_type_errors,
+            self.update_workspace(scope_uri, |workspace, _| {
+                set_if_changed(
+                    &mut workspace.display_type_errors,
                     pyrefly.display_type_errors,
-                ),
-            );
+                    modified,
+                );
+                set_if_changed(
+                    &mut workspace.type_checking_mode,
+                    type_checking_mode,
+                    modified,
+                );
+                set_if_changed(
+                    &mut workspace.disable_type_errors,
+                    disable_type_errors,
+                    modified,
+                );
+            });
             // Handle analysis config nested under pyrefly (e.g., pyrefly.analysis)
             if let Some(analysis) = pyrefly.analysis {
-                self.update_ide_settings(modified, scope_uri, analysis);
+                self.update_workspace(scope_uri, |workspace, _| {
+                    *modified = true;
+                    workspace.lsp_analysis_config = Some(analysis);
+                });
             }
             if let Some(config_path) = pyrefly.config_path {
                 self.update_workspace_config(modified, scope_uri, config_path);
@@ -647,255 +685,30 @@ impl Workspaces {
         }
         // Always handle analysis at top level (no longer conditional on analysis_handled)
         if let Some(analysis) = config.analysis {
-            self.update_ide_settings(modified, scope_uri, analysis);
-        }
-    }
-
-    /// Update disableLanguageServices setting for scope_uri, None if default workspace
-    fn update_disable_language_services(
-        &self,
-        scope_uri: &Option<Uri>,
-        disable_language_services: bool,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    workspace.disable_language_services = disable_language_services;
-                }
-            }
-            None => self.default.write().disable_language_services = disable_language_services,
-        }
-    }
-
-    /// Update disabledLanguageServices setting for scope_uri, None if default workspace
-    fn update_disabled_language_services(
-        &self,
-        scope_uri: &Option<Uri>,
-        disabled_language_services: DisabledLanguageServices,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    workspace.disabled_language_services = Some(disabled_language_services);
-                }
-            }
-            None => {
-                self.default.write().disabled_language_services = Some(disabled_language_services);
-            }
-        }
-    }
-
-    fn update_runnable_code_lens(&self, scope_uri: &Option<Uri>, runnable_code_lens: bool) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    workspace.runnable_code_lens = runnable_code_lens;
-                }
-            }
-            None => self.default.write().runnable_code_lens = runnable_code_lens,
-        }
-    }
-
-    /// Apply the reference CodeLens setting for one scope.
-    fn update_references_code_lens(&self, scope_uri: &Option<Uri>, enabled: bool) {
-        match scope_uri {
-            Some(uri) => {
-                if let Ok(path) = uri.to_file_path()
-                    && let Some(workspace) = self.workspaces.write().get_mut(&path)
-                {
-                    workspace.references_code_lens = enabled;
-                }
-            }
-            None => self.default.write().references_code_lens = enabled,
-        }
-    }
-
-    /// Update streamDiagnostics setting for scope_uri, None if default workspace
-    fn update_stream_diagnostics(&self, scope_uri: &Option<Uri>, stream_diagnostics: bool) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    workspace.stream_diagnostics = Some(stream_diagnostics);
-                }
-            }
-            None => self.default.write().stream_diagnostics = Some(stream_diagnostics),
-        }
-    }
-
-    /// Update diagnosticMode setting for scope_uri, None if default workspace
-    fn update_diagnostic_mode(&self, scope_uri: &Option<Uri>, diagnostic_mode: DiagnosticMode) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    workspace.diagnostic_mode = Some(diagnostic_mode);
-                }
-            }
-            None => self.default.write().diagnostic_mode = Some(diagnostic_mode),
-        }
-    }
-
-    /// Update displayTypeErrors setting for scope_uri, None if default workspace
-    fn update_display_type_errors(
-        &self,
-        modified: &mut bool,
-        scope_uri: &Option<Uri>,
-        display_type_errors: Option<DisplayTypeErrors>,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                    && workspace.display_type_errors != display_type_errors
-                {
-                    *modified = true;
-                    workspace.display_type_errors = display_type_errors;
-                }
-            }
-            None => {
-                let mut default = self.default.write();
-                if default.display_type_errors != display_type_errors {
-                    *modified = true;
-                    default.display_type_errors = display_type_errors;
-                }
-            }
-        }
-    }
-
-    fn update_type_checking_mode(
-        &self,
-        modified: &mut bool,
-        scope_uri: &Option<Uri>,
-        mode: Option<TypeCheckingMode>,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                    && workspace.type_checking_mode != mode
-                {
-                    *modified = true;
-                    workspace.type_checking_mode = mode;
-                }
-            }
-            None => {
-                let mut default = self.default.write();
-                if default.type_checking_mode != mode {
-                    *modified = true;
-                    default.type_checking_mode = mode;
-                }
-            }
-        }
-    }
-
-    fn update_disable_type_errors(
-        &self,
-        modified: &mut bool,
-        scope_uri: &Option<Uri>,
-        disable: bool,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                    && workspace.disable_type_errors != disable
-                {
-                    *modified = true;
-                    workspace.disable_type_errors = disable;
-                }
-            }
-            None => {
-                let mut default = self.default.write();
-                if default.disable_type_errors != disable {
-                    *modified = true;
-                    default.disable_type_errors = disable;
-                }
-            }
-        }
-    }
-
-    fn update_ide_settings(
-        &self,
-        modified: &mut bool,
-        scope_uri: &Option<Uri>,
-        lsp_analysis_config: LspAnalysisConfig,
-    ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&path)
-                {
-                    *modified = true;
-                    workspace.lsp_analysis_config = Some(lsp_analysis_config);
-                }
-            }
-            None => {
+            self.update_workspace(scope_uri, |workspace, _| {
                 *modified = true;
-                self.default.write().lsp_analysis_config = Some(lsp_analysis_config);
-            }
+                workspace.lsp_analysis_config = Some(analysis);
+            });
         }
     }
 
-    /// Updates pythonpath with specified python path
-    /// scope_uri = None for default workspace
-    fn update_pythonpath(&self, modified: &mut bool, scope_uri: &Option<Uri>, python_path: &str) {
-        let mut workspaces = self.workspaces.write();
-        let interpreter = PathBuf::from(python_path);
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(workspace_path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&workspace_path)
-                {
-                    *modified = true;
-                    workspace.client_interpreter = Some(interpreter);
-                }
-            }
-            None => {
-                *modified = true;
-                self.default.write().client_interpreter = Some(interpreter);
-            }
-        }
-    }
-
-    // Updates search paths for scope uri.
-    fn update_search_paths(
+    /// Applies `update` to the workspace whose root is `scope_uri`, passing that root, or to the
+    /// default workspace, which has no root, if `scope_uri` is `None`. A `scope_uri` that is not
+    /// the root of a known workspace changes nothing.
+    fn update_workspace(
         &self,
-        modified: &mut bool,
         scope_uri: &Option<Uri>,
-        search_paths: Vec<PathBuf>,
+        update: impl FnOnce(&mut Workspace, Option<&Path>),
     ) {
-        let mut workspaces = self.workspaces.write();
         match scope_uri {
             Some(scope_uri) => {
-                if let Ok(workspace_path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&workspace_path)
+                if let Ok(root) = scope_uri.to_file_path()
+                    && let Some(workspace) = self.workspaces.write().get_mut(&root)
                 {
-                    *modified = true;
-                    workspace.search_path = Some(search_paths);
+                    update(workspace, Some(&root));
                 }
             }
-            None => {
-                *modified = true;
-                self.default.write().search_path = Some(search_paths);
-            }
+            None => update(&mut self.default.write(), None),
         }
     }
 
@@ -912,28 +725,13 @@ impl Workspaces {
         scope_uri: &Option<Uri>,
         project_excludes: Option<Globs>,
     ) {
-        let mut workspaces = self.workspaces.write();
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(workspace_path) = scope_uri.to_file_path()
-                    && let Some(workspace) = workspaces.get_mut(&workspace_path)
-                {
-                    let project_excludes =
-                        project_excludes.map(|globs| globs.from_root(&workspace_path));
-                    if workspace.project_excludes != project_excludes {
-                        *modified = true;
-                        workspace.project_excludes = project_excludes;
-                    }
-                }
-            }
-            None => {
-                let mut default = self.default.write();
-                if default.project_excludes != project_excludes {
-                    *modified = true;
-                    default.project_excludes = project_excludes;
-                }
-            }
-        }
+        self.update_workspace(scope_uri, |workspace, root| {
+            let project_excludes = match root {
+                Some(root) => project_excludes.map(|globs| globs.from_root(root)),
+                None => project_excludes,
+            };
+            set_if_changed(&mut workspace.project_excludes, project_excludes, modified);
+        });
     }
 
     /// Update workspace config path for scope_uri, None if default workspace.
@@ -945,44 +743,27 @@ impl Workspaces {
         config_path: PathBuf,
     ) {
         let workspace_config = (!config_path.as_os_str().is_empty()).then_some(config_path);
-        match scope_uri {
-            Some(scope_uri) => {
-                if let Ok(workspace_path) = scope_uri.to_file_path() {
-                    let workspace_config = workspace_config.map(|path| {
-                        if path.is_absolute() {
-                            path
-                        } else {
-                            workspace_path.join(path)
-                        }
-                    });
-                    let mut workspaces = self.workspaces.write();
-                    if let Some(workspace) = workspaces.get_mut(&workspace_path) {
-                        *modified = true;
-                        workspace.workspace_config = workspace_config;
-                    }
+        self.update_workspace(scope_uri, |workspace, root| {
+            *modified = true;
+            workspace.workspace_config = workspace_config.map(|path| {
+                if path.is_absolute() {
+                    return path;
                 }
-            }
-            None => {
-                let workspace_config = workspace_config.map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        match current_dir().map(|cwd| cwd.join(&path)) {
-                            Ok(path) => path,
-                            Err(error) => {
-                                warn!("Could not make the config path absolute: {error}");
-                                path
-                            }
+                match root {
+                    Some(root) => root.join(path),
+                    None => match current_dir().map(|cwd| cwd.join(&path)) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            warn!("Could not make the config path absolute: {error}");
+                            path
                         }
-                    }
-                });
-                *modified = true;
-                self.default.write().workspace_config = workspace_config;
-            }
-        }
+                    },
+                }
+            });
+        });
     }
 
-    pub fn get_configs_for_source_db(
+    pub(crate) fn get_configs_for_source_db(
         &self,
         source_db: ArcId<Box<dyn SourceDatabase + 'static>>,
     ) -> SmallSet<ArcId<ConfigFile>> {
@@ -1008,13 +789,13 @@ impl Workspaces {
         result
     }
 
-    pub fn sourcedb_available(&self) -> bool {
+    pub(crate) fn sourcedb_available(&self) -> bool {
         !self.source_db_config_map.lock().is_empty()
     }
 
     /// Check if diagnostics should be streamed for a file at the given path.
     /// Defaults to true if not explicitly configured.
-    pub fn should_stream_diagnostics(&self, path: &Path) -> bool {
+    pub(crate) fn should_stream_diagnostics(&self, path: &Path) -> bool {
         self.get_with(path.to_path_buf(), |(_, workspace)| {
             workspace.stream_diagnostics.unwrap_or(true)
         })
@@ -1028,7 +809,7 @@ impl Workspaces {
     /// never for the catch-all default workspace. If the file resolves to the
     /// default workspace, `OpenFilesOnly` is returned regardless of the default
     /// workspace's settings, preventing the server from scanning the entire filesystem.
-    pub fn diagnostic_mode(&self, path: &Path) -> DiagnosticMode {
+    pub(crate) fn diagnostic_mode(&self, path: &Path) -> DiagnosticMode {
         self.get_with(path.to_path_buf(), |(workspace_root, workspace)| {
             // Only honor Workspace mode for explicit workspace folders, not
             // the catch-all default (workspace_root == None).
@@ -1047,7 +828,7 @@ impl Workspaces {
     }
 
     /// Returns the workspace roots that have `DiagnosticMode::Workspace` enabled.
-    pub fn workspace_diagnostic_roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn workspace_diagnostic_roots(&self) -> Vec<PathBuf> {
         self.workspaces
             .read()
             .iter()

@@ -15,33 +15,56 @@ use std::slice;
 use dupe::Dupe;
 use itertools::Either;
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::DefaultValue;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::Required;
+use pyrefly_types::callable::params_are_gradual_variadic;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::canonicalize;
 use pyrefly_types::dimension::gradual_size;
 use pyrefly_types::dimension::int_type_is_provably_negative;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::FuncFlags;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::literal::Literal;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::TypeVarLike;
+use pyrefly_types::sentinel::SentinelName;
 use pyrefly_types::series::SeriesSchema;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::shaped_array::IntTupleView;
 use pyrefly_types::shaped_array::shape_to_tuple_carrier;
 use pyrefly_types::shaped_array::tuple_carrier_to_shape;
 use pyrefly_types::shaped_array::type_to_dim;
+use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_alias::TypeAliasData;
+use pyrefly_types::type_info::TypeInfo;
 use pyrefly_types::type_level_dsl::TypeShapeDslDomain;
+use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::AnonymousTypedDictInner;
 use pyrefly_types::typed_dict::ExtraItems;
 use pyrefly_types::typed_dict::TypedDictField;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Type;
 use pyrefly_types::types::UnpackKind;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
@@ -111,38 +134,15 @@ use crate::binding::binding::KeyYieldFrom;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::int_from_slice;
 use crate::binding::shape_type::ShapeCommentMode;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::CallContext;
-use crate::types::callable::Callable;
-use crate::types::callable::DefaultValue;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Params;
-use crate::types::callable::Required;
-use crate::types::callable::params_are_gradual_variadic;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::env::TypeEnv;
-use crate::types::facet::FacetKind;
-use crate::types::literal::Lit;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::TypeVarLike;
-use crate::types::sentinel::SentinelName;
-use crate::types::special_form::SpecialForm;
-use crate::types::tuple::Tuple;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::Restriction;
-use crate::types::types::AnyStyle;
-use crate::types::types::Type;
 
 #[derive(Debug, Clone, Copy)]
-pub enum TypeOrExpr<'a> {
+pub(crate) enum TypeOrExpr<'a> {
     /// Bundles a `Type` with a `TextRange`, allowing us to give good errors.
     Type(&'a Type, TextRange),
     Expr(&'a Expr),
@@ -151,7 +151,7 @@ pub enum TypeOrExpr<'a> {
 /// Inference under concrete hints, owned by one constructor argument.
 /// The key preserves hint member order and distinguishes inference without a hint.
 #[derive(Debug, Default)]
-pub struct ArgumentCache {
+pub(crate) struct ArgumentCache {
     outcomes: RefCell<SmallMap<Option<Vec<Type>>, CachedArgument>>,
 }
 
@@ -163,15 +163,15 @@ struct CachedArgument {
     traces: Option<TraceSideEffects>,
 }
 
-pub(crate) enum PreparedExprCall<'a> {
+enum PreparedExprCall<'a> {
     Resolved(Type),
     Callee(ExprCallee<'a>),
 }
 
 #[derive(Debug, Clone)]
-pub struct ExprCallee<'a> {
-    pub ty: Type,
-    pub expr: &'a ExprCall,
+pub(crate) struct ExprCallee<'a> {
+    pub(crate) ty: Type,
+    pub(crate) expr: &'a ExprCall,
 }
 
 /// Where a dimension expression appears, which controls whether a plain
@@ -221,7 +221,7 @@ impl DimensionExprContext {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum DimensionExprError {
+pub(crate) enum DimensionExprError {
     Invalid,
     InvalidExplicitIntWrapper,
     RawIntVar { range: TextRange, ty: Type },
@@ -239,7 +239,7 @@ impl Ranged for TypeOrExpr<'_> {
 static ANONYMOUS_TYPED_DICT_MAX_ITEMS: usize = 20;
 
 impl<'a> TypeOrExpr<'a> {
-    pub fn infer<Ans: LookupAnswer>(
+    pub(crate) fn infer<Ans: LookupAnswer>(
         self,
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
@@ -251,7 +251,7 @@ impl<'a> TypeOrExpr<'a> {
     }
 }
 
-pub struct ExprOptions<'a, 'b, 'subset> {
+pub(crate) struct ExprOptions<'a, 'b, 'subset> {
     errors: &'a ErrorCollector,
     expectation: ExprExpectation<'a, 'b, 'subset>,
     type_form_context: Option<TypeFormContext<'subset>>,
@@ -282,7 +282,7 @@ struct FStringFormatSpec {
 }
 
 impl<'a, 'b, 'subset> ExprOptions<'a, 'b, 'subset> {
-    pub fn infer(errors: &'a ErrorCollector, hint: Option<HintRef<'a, 'b>>) -> Self {
+    pub(crate) fn infer(errors: &'a ErrorCollector, hint: Option<HintRef<'a, 'b>>) -> Self {
         Self {
             errors,
             expectation: ExprExpectation::Infer(hint),
@@ -290,7 +290,7 @@ impl<'a, 'b, 'subset> ExprOptions<'a, 'b, 'subset> {
         }
     }
 
-    pub fn check(
+    pub(crate) fn check(
         want: &'b Type,
         errors: &'a ErrorCollector,
         check_errors: &'a ErrorCollector,
@@ -309,7 +309,10 @@ impl<'a, 'b, 'subset> ExprOptions<'a, 'b, 'subset> {
         }
     }
 
-    pub fn with_type_form_context(mut self, context: Option<TypeFormContext<'subset>>) -> Self {
+    pub(crate) fn with_type_form_context(
+        mut self,
+        context: Option<TypeFormContext<'subset>>,
+    ) -> Self {
         self.type_form_context = context;
         self
     }
@@ -757,7 +760,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Infer a type for an expression, with an optional type hint that influences the inferred type.
     /// The inferred type is also checked against the hint.
     /// Convenience wrapper around `expr_with_options`.
-    pub fn expr_check(
+    pub(crate) fn expr_check(
         &self,
         x: &Expr,
         check: Option<(&Type, &dyn Fn() -> TypeCheckContext)>,
@@ -771,7 +774,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Infer a type for an expression. Convenience wrapper around `expr_with_options`.
-    pub fn expr_infer(&self, x: &Expr, errors: &ErrorCollector) -> Type {
+    pub(crate) fn expr_infer(&self, x: &Expr, errors: &ErrorCollector) -> Type {
         self.expr_with_options(x, ExprOptions::infer(errors, None))
             .into_ty()
     }
@@ -779,7 +782,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Infer the normal type and observe elements of non-empty, unprojected list/set/dict displays.
     /// The observation keeps string and bytes literals; other expressions leave it unset.
     /// This entry point has no type-form context, expected-type check, or argument cache.
-    pub(super) fn expr_infer_for_iteration(
+    pub(crate) fn expr_infer_for_iteration(
         &self,
         x: &Expr,
         errors: &ErrorCollector,
@@ -793,7 +796,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Infer a type for an expression, with an optional type hint that influences the inferred type.
     /// Convenience wrapper around `expr_with_options`.
-    pub fn expr_infer_with_hint(
+    pub(crate) fn expr_infer_with_hint(
         &self,
         x: &Expr,
         hint: Option<HintRef>,
@@ -805,7 +808,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Infer a type for an expression, with options to influence the inference and control whether
     /// and how the type is checked against an expected type.
-    pub fn expr_with_options(&self, x: &Expr, options: ExprOptions<'_, '_, '_>) -> TypeInfo {
+    pub(crate) fn expr_with_options(&self, x: &Expr, options: ExprOptions<'_, '_, '_>) -> TypeInfo {
         self.expr_with_argument_cache(x, options, None)
     }
 
@@ -1023,6 +1026,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     TypeInfo::of_ty(self.heap.mk_type_of(ty))
                 } else {
                     let base = self.expr_infer_impl(&x.value, None, errors, type_form_context);
+                    self.record_typed_dict_key_index(base.ty(), &x.slice);
                     if let Type::Forall(forall) = base.ty()
                         && matches!(forall.body, Forallable::TypeAlias(_))
                     {
@@ -1091,9 +1095,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if Ast::is_synthesized_empty_name(x) {
             TypeInfo::of_ty(self.heap.mk_any_error())
         } else {
-            let mut result = self
-                .get(&Key::BoundName(ShortIdentifier::expr_name(x)))
-                .clone();
+            let mut result = self.get_read(ShortIdentifier::expr_name(x)).clone();
             // See `Bindings::class_scope_fallback`. A module is not a type form, but a
             // type expression may access its attributes, so it needs no fallback.
             if type_form_context.is_some()
@@ -1498,7 +1500,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     )
                 }
             }
-            Expr::Dict(x) => self.dict_infer(&x.items, hint, x.range, errors, iteration_element),
+            Expr::Dict(x) => {
+                self.dict_infer(&x.items, true, hint, x.range, errors, iteration_element)
+            }
             Expr::Set(x) => self.infer_with_decomposed_hint(
                 hint,
                 |hint| self.decompose_set(hint),
@@ -1766,7 +1770,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn prepare_expr_call<'a>(
+    fn prepare_expr_call<'a>(
         &self,
         x: &'a ExprCall,
         errors: &ErrorCollector,
@@ -1795,7 +1799,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub(crate) fn finish_prepared_expr_call(
+    fn finish_prepared_expr_call(
         &self,
         prepared: PreparedExprCall,
         hint: Option<HintRef>,
@@ -1814,35 +1818,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.check_legacy_typevar_scoping(&mut callee.ty, callee.expr.func.range(), errors);
         }
 
-        self.check_pytorch_tensor_item_call(callee.expr, &callee.ty, errors);
-        self.check_pytorch_tensor_cuda_call(callee.expr, &callee.ty, errors);
+        self.check_pytorch_tensor_method_call(callee.expr, &callee.ty, errors);
         self.check_pytorch_print_tensor(callee.expr, &callee.ty, errors);
         self.check_pytorch_redundant_to_call(callee.expr, &callee.ty, errors);
         self.check_sqlalchemy_keyword_call(callee.expr, errors);
         if let Some(d) = self.call_to_dict(&callee.ty, &callee.expr.arguments) {
-            self.dict_infer(&d, hint, callee.expr.range(), errors, None)
-        } else if let Some(ty) = self
-            .anonymous_typed_dict_get_or_setdefault_with_literal(
+            self.dict_infer(&d, false, hint, callee.expr.range(), errors, None)
+        } else if let Some(ty) = ["get", "setdefault", "pop"].into_iter().find_map(|method| {
+            self.anonymous_typed_dict_method_with_literal(
                 &callee.expr.func,
                 &callee.expr.arguments,
-                "get",
+                method,
                 errors,
             )
-            .or_else(|| {
-                self.anonymous_typed_dict_get_or_setdefault_with_literal(
-                    &callee.expr.func,
-                    &callee.expr.arguments,
-                    "setdefault",
-                    errors,
-                )
-            })
-        {
-            ty
-        } else if let Some(ty) = self.anonymous_typed_dict_pop_with_literal(
-            &callee.expr.func,
-            &callee.expr.arguments,
-            errors,
-        ) {
+        }) {
             ty
         } else if let Some((obj_ty, key_expr, key)) =
             self.is_dict_get_with_literal(&callee.expr.func, &callee.expr.arguments, errors)
@@ -2078,9 +2067,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Warn when `.item()` is called on a `torch.Tensor`. This forces GPU→CPU
-    /// synchronization, stalling the training loop until all pending GPU ops finish.
-    fn check_pytorch_tensor_item_call(
+    /// Warn when a `torch.Tensor` method that hurts GPU efficiency is called with no arguments.
+    /// `.item()` forces GPU→CPU synchronization, stalling the training loop until all pending GPU
+    /// ops finish. `.cuda()` hard-codes the target device, where `.to(device)` is preferred for
+    /// device-agnostic code.
+    fn check_pytorch_tensor_method_call(
         &self,
         x: &ExprCall,
         callee_ty: &Type,
@@ -2089,9 +2080,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Expr::Attribute(attr_expr) = &*x.func else {
             return;
         };
-        if attr_expr.attr.id.as_str() != "item" {
-            return;
-        }
+        let (kind, message, detail) = match attr_expr.attr.id.as_str() {
+            "item" => (
+                ErrorKind::PytorchEfficiencyLintItemCall,
+                "`Tensor.item()` causes implicit GPU-to-CPU synchronization",
+                "This call blocks until all pending GPU operations complete, \
+                 which can reduce GPU utilization from >90% to under 50%. \
+                 Consider `tensor[0]` for scalar tensors, accumulate values \
+                 on the GPU with `torch.sum()`, or defer `.item()` to outside \
+                 the training loop.",
+            ),
+            "cuda" => (
+                ErrorKind::PytorchEfficiencyLintCudaCall,
+                "`Tensor.cuda()` hard-codes the target device",
+                "Use `.to(device)` instead so your code works on any \
+                 accelerator (CUDA, XPU, MPS, etc.). For example: \
+                 `tensor.to(device)` where `device` is set at the top of \
+                 your script.",
+            ),
+            _ => return,
+        };
         if !x.arguments.is_empty() {
             return;
         }
@@ -2099,54 +2107,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // rather than re-inferring the base expression.
         if matches!(callee_ty, Type::BoundMethod(bm) if Self::is_pytorch_tensor_type(&bm.obj)) {
             errors
-                .error_builder(
-                    x.range(),
-                    ErrorKind::PytorchEfficiencyLintItemCall,
-                    "`Tensor.item()` causes implicit GPU-to-CPU synchronization".to_owned(),
-                )
-                .with_detail(
-                    "This call blocks until all pending GPU operations complete, \
-                     which can reduce GPU utilization from >90% to under 50%. \
-                     Consider `tensor[0]` for scalar tensors, accumulate values \
-                     on the GPU with `torch.sum()`, or defer `.item()` to outside \
-                     the training loop."
-                        .to_owned(),
-                )
-                .emit();
-        }
-    }
-
-    /// Warn when `.cuda()` is called on a `torch.Tensor`. This hard-codes the
-    /// target device; `.to(device)` is preferred for device-agnostic code.
-    fn check_pytorch_tensor_cuda_call(
-        &self,
-        x: &ExprCall,
-        callee_ty: &Type,
-        errors: &ErrorCollector,
-    ) {
-        let Expr::Attribute(attr_expr) = &*x.func else {
-            return;
-        };
-        if attr_expr.attr.id.as_str() != "cuda" {
-            return;
-        }
-        if !x.arguments.is_empty() {
-            return;
-        }
-        if matches!(callee_ty, Type::BoundMethod(bm) if Self::is_pytorch_tensor_type(&bm.obj)) {
-            errors
-                .error_builder(
-                    x.range(),
-                    ErrorKind::PytorchEfficiencyLintCudaCall,
-                    "`Tensor.cuda()` hard-codes the target device".to_owned(),
-                )
-                .with_detail(
-                    "Use `.to(device)` instead so your code works on any \
-                     accelerator (CUDA, XPU, MPS, etc.). For example: \
-                     `tensor.to(device)` where `device` is set at the top of \
-                     your script."
-                        .to_owned(),
-                )
+                .error_builder(x.range(), kind, message.to_owned())
+                .with_detail(detail.to_owned())
                 .emit();
         }
     }
@@ -2535,9 +2497,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
+    /// Infers a dict from `items`, which come from a dict display if `is_display` holds, and
+    /// otherwise from the keywords of a `dict(...)` call.
     fn dict_infer(
         &self,
         items: &[DictItem],
+        is_display: bool,
         hint: Option<HintRef>,
         range: TextRange,
         errors: &ErrorCollector,
@@ -2577,6 +2542,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 };
                 if use_hint {
+                    // A key names a field only if the dict passes the check. Overload resolution
+                    // checks an argument against each overload, and the keys of a failed check
+                    // must not become references. The keys of `dict(x=1)` are keyword names,
+                    // not string literals.
+                    if is_display && !check_errors.has_hard() {
+                        for key in items.iter().filter_map(|item| item.key.as_ref()) {
+                            self.record_typed_dict_key_index(hint_ty, key);
+                        }
+                    }
                     if let Some(hint_errors) = hint.errors() {
                         hint_errors.extend(check_errors);
                     }
@@ -3003,10 +2977,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .then(|| (obj_ty, key_expr, key.clone()))
     }
 
-    /// `.get`/`.setdefault` on an anonymous TypedDict with a literal key. Both yield the
-    /// value if present, else `None`/the default, so the result is `field.ty | None`, or
-    /// `field.ty | default`. (`.setdefault` also inserts the key; the result type is the same.)
-    fn anonymous_typed_dict_get_or_setdefault_with_literal(
+    /// `.get`, `.setdefault` or `.pop` on an anonymous TypedDict with a literal key. Each yields
+    /// the value if the key is present, or the default if one is given, so the result is
+    /// `field.ty | default`. Without a default, a missing key gives `None` for `.get` and
+    /// `.setdefault`, so the result is `field.ty | None`, but raises `KeyError` for `.pop`, so the
+    /// result is `field.ty`. (`.setdefault` also inserts the key; the result type is the same.)
+    fn anonymous_typed_dict_method_with_literal(
         &self,
         func: &Expr,
         args: &Arguments,
@@ -3031,6 +3007,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 field.ty,
                 self.expr_infer(default, errors).promote(self.stdlib),
             )
+        } else if method == "pop" {
+            field.ty
         } else {
             self.heap.mk_optional(field.ty)
         };
@@ -3041,44 +3019,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
-    /// `.pop` on an anonymous TypedDict with a literal key. Unlike `.get`, a missing key
-    /// raises `KeyError` instead of returning `None`, so the result is `field.ty`, or
-    /// `field.ty | default` when a default is given.
-    fn anonymous_typed_dict_pop_with_literal(
-        &self,
-        func: &Expr,
-        args: &Arguments,
-        errors: &ErrorCollector,
-    ) -> Option<Type> {
-        if !args.keywords.is_empty() || args.args.len() > 2 {
-            return None;
-        }
-        let (obj_ty, _key_expr, key) = self.dict_method_literal_key(func, args, "pop", errors)?;
-        let Type::AnonymousTypedDict(td) = obj_ty.ty() else {
-            return None;
-        };
-        let field = td.field(&Name::new(key.to_str()))?.clone();
-        // A presence-narrowed key is known to be present, so any default is unreachable.
-        if obj_ty.has_value_less_presence(&FacetKind::Key(key.to_string())) {
-            return Some(field.ty);
-        }
-        let result = if let Some(default) = args.args.get(1) {
-            self.union(
-                field.ty,
-                self.expr_infer(default, errors).promote(self.stdlib),
-            )
-        } else {
-            field.ty
-        };
-        Some(
-            obj_ty
-                .at_facet(&FacetKind::Key(key.to_string()), || result.clone())
-                .into_ty(),
-        )
-    }
-
     // Is this type a `TypedDict` or subtype of `dict`, but not `Any`?
-    pub fn is_dict_like(&self, ty: &Type) -> bool {
+    pub(crate) fn is_dict_like(&self, ty: &Type) -> bool {
         if ty.is_any() {
             return false;
         }
@@ -3097,7 +3039,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///   or falsey (as determined by some baked in rules for literals
     ///   and looking at the `__bool__` method, if it is present).
     /// - `None` if it's truthiness is not statically known.
-    pub fn as_bool(&self, ty: &Type, range: TextRange, errors: &ErrorCollector) -> Option<bool> {
+    pub(crate) fn as_bool(
+        &self,
+        ty: &Type,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<bool> {
         if let Type::ClassType(ct) = ty
             && self.is_typed_dict_class(ct.class_object())
         {
@@ -3257,7 +3204,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         false
     }
 
-    pub fn attr_infer_for_type(
+    pub(crate) fn attr_infer_for_type(
         &self,
         base: &Type,
         attr_name: &Name,
@@ -3352,7 +3299,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         result
     }
 
-    pub fn attr_infer(
+    pub(crate) fn attr_infer(
         &self,
         base: &TypeInfo,
         attr_name: &Name,
@@ -3365,7 +3312,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub fn subscript_infer(
+    pub(crate) fn subscript_infer(
         &self,
         base: &TypeInfo,
         slice: &Expr,
@@ -3459,7 +3406,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// are gradual if needed (e.g. `list` is treated as `list[Any]` when used as an annotation).
     ///
     /// This function canonicalizes to `Type::ClassType`.
-    pub fn canonicalize_all_class_types(
+    pub(crate) fn canonicalize_all_class_types(
         &self,
         ty: Type,
         range: TextRange,
@@ -3528,7 +3475,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// The name that a `Sentinel` call gives the sentinel it creates, after checking the call's
     /// arguments.
-    pub fn solve_sentinel_name(
+    pub(crate) fn solve_sentinel_name(
         &self,
         binding: &BindingSentinelName,
         errors: &ErrorCollector,
@@ -3761,7 +3708,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn subscript_infer_for_type(
+    pub(crate) fn subscript_infer_for_type(
         &self,
         base: &Type,
         slice: &Expr,
@@ -4955,7 +4902,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Parse a generic `IntVar` argument or default without tensor-size restrictions.
-    pub(super) fn parse_int_var_argument(
+    pub(crate) fn parse_int_var_argument(
         &self,
         arg: &Expr,
         type_form_context: TypeFormContext<'_>,
@@ -4978,7 +4925,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Parse a list of dimension expressions, simplifying and validating each one.
     /// Returns None if any dimension fails to parse or is negative.
-    pub(super) fn parse_dimension_list(
+    fn parse_dimension_list(
         &self,
         args: &[Expr],
         type_form_context: TypeFormContext<'_>,
@@ -5011,7 +4958,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Parse an `Int` or `Int | None` shape-DSL argument, where explicit `Int[...]`
     /// wrappers are valid arithmetic operands.
-    pub(super) fn parse_dimension_list_for_type_shape_dsl_int_argument(
+    pub(crate) fn parse_dimension_list_for_type_shape_dsl_int_argument(
         &self,
         args: &[Expr],
         type_form_context: TypeFormContext<'_>,
@@ -5097,7 +5044,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Dimensions are not required to be positive here. Unlike an annotation, this
     /// records a shape that was observed rather than one being declared, and both a
     /// genuinely empty array and a shape Pyrefly gets wrong are worth writing down.
-    pub fn parse_assert_shape_expr(
+    pub(crate) fn parse_assert_shape_expr(
         &self,
         expr: &Expr,
         errors: &ErrorCollector,
@@ -5230,7 +5177,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(super) fn parse_class_type_args<'a>(
+    pub(crate) fn parse_class_type_args<'a>(
         &self,
         cls: &Class,
         args: impl Iterator<Item = &'a Expr> + Clone,
@@ -5261,7 +5208,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Parse type arguments that depend on their corresponding type parameters, falling back to
     /// the caller's parser for ordinary type arguments.
-    pub(super) fn parse_type_args_for_tparams_with_fallback<'a>(
+    pub(crate) fn parse_type_args_for_tparams_with_fallback<'a>(
         &self,
         args: impl Iterator<Item = &'a Expr> + Clone,
         tparams: &[Quantified],
@@ -5605,7 +5552,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Ok(self.heap.mk_type_of(size))
     }
 
-    pub(super) fn try_parse_int_type(
+    pub(crate) fn try_parse_int_type(
         &self,
         args: &[Expr],
         range: TextRange,
@@ -5621,7 +5568,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Parse Int[3], Int[N], Int[N+1] into `Type::Int(...)`.
-    pub(super) fn parse_int_type(
+    fn parse_int_type(
         &self,
         args: &[Expr],
         range: TextRange,
@@ -5704,7 +5651,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn check_redundant_condition(
+    pub(crate) fn check_redundant_condition(
         &self,
         condition: &Expr,
         condition_type: &Type,
@@ -5737,7 +5684,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Report a non-`bool` type used where Python implicitly tests truthiness.
-    pub fn check_implicit_bool(
+    pub(crate) fn check_implicit_bool(
         &self,
         condition_type: &Type,
         range: TextRange,

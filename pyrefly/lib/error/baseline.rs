@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
+use pyrefly_config::config::BaselineMatchingMode;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_util::absolutize::Absolutize;
 use pyrefly_util::prelude::SliceExt;
@@ -24,7 +25,6 @@ use similar::DiffOp;
 use similar::capture_diff_slices;
 use tempfile::Builder;
 
-use crate::config::config::BaselineMatchingMode;
 use crate::error::error::Error;
 use crate::error::error::ReportedError;
 use crate::error::legacy::BaselineError;
@@ -35,7 +35,7 @@ const INVALID_BASELINE_GUIDANCE: &str =
 
 /// Whether a rewrite reached the baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BaselineWrite {
+pub(crate) enum BaselineWrite {
     Written,
     /// Someone else rewrote the baseline after this rewrite was computed, so it was left
     /// alone rather than reverting their work.
@@ -58,7 +58,7 @@ pub enum BaselineWrite {
 /// rewrite happened before a whole check's worth of work, whereas this one happens
 /// microseconds earlier. It cannot close the window entirely — nothing short of locking
 /// the file could — so this narrows the race rather than removing it.
-pub fn write_baseline_file(
+pub(crate) fn write_baseline_file(
     path: &Path,
     errors: &BaselineErrors,
     expected: Option<&str>,
@@ -433,7 +433,7 @@ impl BaselineIndex {
 
 /// A lightweight, keys-only baseline matcher for the language server.
 #[derive(Debug)]
-pub struct BaselineProcessor {
+pub(crate) struct BaselineProcessor {
     index: BaselineIndex,
 }
 
@@ -442,7 +442,7 @@ impl BaselineProcessor {
     /// that was used when the baseline was written (i.e. the resolved
     /// `--relative-to` value), so that relative paths in the file are resolved
     /// correctly.
-    pub fn from_json(
+    pub(crate) fn from_json(
         content: &str,
         relative_to: &Path,
         matching_mode: BaselineMatchingMode,
@@ -467,7 +467,7 @@ impl BaselineProcessor {
     ///
     /// Under `column-ordered`, each call must include every diagnostic for the files it
     /// covers, because each file's rows are aligned against that file's diagnostics.
-    pub fn process_errors<E: ReportedError>(
+    pub(crate) fn process_errors<E: ReportedError>(
         &self,
         shown_errors: &mut Vec<E>,
         baseline_errors: &mut Vec<E>,
@@ -477,16 +477,16 @@ impl BaselineProcessor {
 }
 
 /// The result of classifying unmatched baseline entries after a CLI check.
-pub struct BaselinePruningResult {
-    pub unused_entry_count: usize,
+pub(crate) struct BaselinePruningResult {
+    pub(crate) unused_entry_count: usize,
     /// The rows that survive, kept as a whole baseline so that a prune rewrite preserves
     /// anything recorded alongside them rather than reconstructing the file from the rows.
-    pub retained: BaselineErrors,
+    pub(crate) retained: BaselineErrors,
 }
 
 /// Which unmatched baseline rows a prune may drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaleRowScope {
+pub(crate) enum StaleRowScope {
     /// Drop a row whose file was checked, and a row whose file is conclusively absent.
     /// Only sound when the check covered the whole project, because that is what makes an
     /// absent file genuinely deleted rather than merely outside the checked set.
@@ -512,7 +512,7 @@ fn is_definitely_unused(
 }
 
 /// A baseline matcher that also retains rows and tracks matches for CLI maintenance actions.
-pub struct TrackedBaselineProcessor {
+pub(crate) struct TrackedBaselineProcessor {
     /// The baseline's rows, in the same order as `index.keys`.
     entries: Vec<BaselineError>,
     /// The baseline's recorded severity threshold, written back unchanged by a prune.
@@ -521,7 +521,7 @@ pub struct TrackedBaselineProcessor {
 }
 
 impl TrackedBaselineProcessor {
-    pub fn from_json(
+    pub(crate) fn from_json(
         content: &str,
         relative_to: &Path,
         matching_mode: BaselineMatchingMode,
@@ -555,7 +555,7 @@ impl TrackedBaselineProcessor {
     /// for it. The set-based modes instead treat a single match as covering every row
     /// sharing that key, because there one row already suppresses any number of
     /// diagnostics.
-    pub fn process_errors<E: ReportedError>(
+    pub(crate) fn process_errors<E: ReportedError>(
         self,
         shown_errors: &mut Vec<E>,
         baseline_errors: &mut Vec<E>,
@@ -598,6 +598,7 @@ mod tests {
     use std::sync::Arc;
 
     use dupe::Dupe;
+    use pyrefly_config::error_kind::ErrorKind;
     use pyrefly_python::module::Module;
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
@@ -605,7 +606,6 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use super::*;
-    use crate::config::error_kind::ErrorKind;
 
     /// Whether the processor suppresses `error`, expressed through the public batch API.
     fn is_suppressed(processor: &BaselineProcessor, error: &Error) -> bool {

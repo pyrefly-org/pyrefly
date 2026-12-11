@@ -6,4 +6,4 @@
  */
 
 mod schema;
-pub mod util;
+mod util;

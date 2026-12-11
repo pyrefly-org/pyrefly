@@ -14,6 +14,7 @@ use std::mem;
 use pyrefly_python::module_name::ModuleName;
 use starlark_map::small_map::SmallMap;
 
+use crate::binding::binding::KeyRead;
 use crate::binding::binding::Keyed;
 use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
@@ -25,7 +26,7 @@ use crate::table_for_each;
 
 table!(
     #[derive(Default)]
-    pub struct PhantomTable(PhantomData)
+    pub(crate) struct PhantomTable(PhantomData)
 );
 
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
@@ -59,7 +60,7 @@ impl ReportKey {
 }
 
 /// Report on how many there are of each binding, and how much memory they take up, per module.
-pub fn binding_memory(transaction: &Transaction) -> String {
+pub(crate) fn binding_memory(transaction: &Transaction) -> String {
     #[allow(clippy::trivially_copy_pass_by_ref)] // required to match the macro signature
     fn f<K: Keyed>(
         _: &PhantomData<K>,
@@ -88,6 +89,14 @@ pub fn binding_memory(transaction: &Transaction) -> String {
             bindings,
             &mut report
         ));
+        for (read, entry) in bindings.reads() {
+            *report
+                .entry(ReportKey::new(handle.module(), &KeyRead(read)))
+                .or_default() += 1;
+            *report
+                .entry(ReportKey::new(handle.module(), entry))
+                .or_default() += 1;
+        }
     }
 
     let mut entries = report.into_iter().collect::<Vec<_>>();
@@ -114,6 +123,8 @@ pub fn binding_memory(transaction: &Transaction) -> String {
 mod tests {
     use pyrefly_graph::index::Idx;
     use pyrefly_python::short_identifier::ShortIdentifier;
+    use pyrefly_types::class::ClassDefId;
+    use pyrefly_types::def_path::DefPath;
     use ruff_python_ast::Identifier;
     use ruff_text_size::TextRange;
 
@@ -122,14 +133,12 @@ mod tests {
     use crate::binding::binding::BindingClassMetadata;
     use crate::binding::binding::Key;
     use crate::binding::pydantic::PydanticConfigDict;
-    use crate::types::class::ClassDefId;
-    use crate::types::def_path::DefPath;
 
     #[test]
     fn test_binding_memory() {
         let module = ModuleName::from_str("my_module");
 
-        let v = Key::BoundName(ShortIdentifier::new(&Identifier::new(
+        let v = Key::ComputedRead(ShortIdentifier::new(&Identifier::new(
             "my_usage",
             TextRange::default(),
         )));
@@ -138,7 +147,7 @@ mod tests {
             ReportKey {
                 module,
                 type_name: "Key",
-                ctor: "BoundName".to_owned(),
+                ctor: "ComputedRead".to_owned(),
                 size: mem::size_of_val(&v),
             }
         );

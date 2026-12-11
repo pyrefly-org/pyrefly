@@ -2,27 +2,27 @@
 
 [package]
 name = "pyrefly_build"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
-description = "Build system integration for Pyrefly"
+description = "Build system integration for Pyrefly. Internal to Pyrefly, with no stable API."
 repository = "https://github.com/pyrefly-org/pyrefly"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 derive_more = { version = "2.1.1", features = ["full"] }
 dupe = "0.9.1"
 itertools = "0.15.0"
 pyrefly_python = { path = "../pyrefly_python" }
 pyrefly_util = { path = "../pyrefly_util" }
-regex = "1.13.1"
+regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 starlark_map = "0.14.2"
 static_interner = { version = "0.1.3", features = ["dupe"] }
 tempfile = "3.27.0"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 
 [dev-dependencies]

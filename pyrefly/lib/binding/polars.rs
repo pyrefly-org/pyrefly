@@ -15,7 +15,7 @@ use ruff_python_ast::name::Name;
 
 /// How an in-place mutation changes a Polars frame's tracked column set.
 #[derive(Clone, Debug)]
-pub enum PolarsMutationKind {
+pub(crate) enum PolarsMutationKind {
     /// Preserve known columns but make the schema partial.
     Add,
     /// Discard the schema because the replaced column is unknown.
@@ -84,7 +84,7 @@ fn series_literal_name(expr: &Expr) -> Option<(Name, Box<Expr>)> {
 }
 
 /// Classify mutations that may change a bound frame's columns.
-pub fn polars_column_mutation(method: &str, args: &Arguments) -> Option<PolarsMutationKind> {
+pub(crate) fn polars_column_mutation(method: &str, args: &Arguments) -> Option<PolarsMutationKind> {
     match PolarsMutationMethod::parse(method)? {
         PolarsMutationMethod::InsertColumn => Some(match insert_column_spec(args) {
             Some((name, index, callee)) => PolarsMutationKind::Insert(name, index, callee),

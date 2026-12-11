@@ -5,10 +5,28 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::Required;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
+use pyrefly_types::display::ClassDisplayContext;
+use pyrefly_types::function::FuncMetadata;
+use pyrefly_types::function::Function;
+use pyrefly_types::keywords::ConverterMap;
+use pyrefly_types::keywords::DataclassFieldDefault;
+use pyrefly_types::keywords::DataclassFieldKeywords;
+use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::typed_dict::AnonymousTypedDictInner;
 use pyrefly_types::typed_dict::TypedDictField;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::SliceExt;
 use ruff_python_ast::Arguments;
@@ -43,32 +61,14 @@ use crate::binding::pydantic::LT;
 use crate::binding::pydantic::MODEL_CONSTRUCT;
 use crate::binding::pydantic::STRICT;
 use crate::binding::pydantic::VALIDATION_ALIAS;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
-use crate::types::callable::Callable;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Params;
-use crate::types::callable::Required;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::display::ClassDisplayContext;
-use crate::types::function::FuncMetadata;
-use crate::types::function::Function;
-use crate::types::keywords::ConverterMap;
-use crate::types::keywords::DataclassFieldDefault;
-use crate::types::keywords::DataclassFieldKeywords;
-use crate::types::keywords::TypeMap;
-use crate::types::literal::Lit;
-use crate::types::types::Forallable;
-use crate::types::types::Type;
 
 /// Which constructor-copy builtin `call_dataclasses_replace` is serving. Chosen by the caller so the
 /// method itself doesn't re-derive dispatch from boolean flags.
 #[derive(Clone, Copy)]
-pub enum ReplaceKind {
+pub(crate) enum ReplaceKind {
     /// `dataclasses.replace` / `copy.replace`: accepts any dataclass.
     Replace,
     /// `attrs.evolve`: requires an attrs class; keys by constructor alias, init-only.
@@ -87,7 +87,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Returns the names of `cls`'s dataclass fields, ordered as they appear in the synthesized
     /// `__init__`. The order is built by merging the fields that `cls` inherits through
     /// `bases_with_metadata` with the fields that `cls` defines in its own body.
-    pub fn get_dataclass_fields(
+    pub(crate) fn get_dataclass_fields(
         &self,
         cls: &Class,
         bases_with_metadata: &[(Class, &ClassMetadata)],
@@ -135,7 +135,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         all_fields
     }
 
-    pub fn get_dataclass_synthesized_fields(
+    pub(crate) fn get_dataclass_synthesized_fields(
         &self,
         cls: &Class,
         errors: &ErrorCollector,
@@ -296,8 +296,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     );
                 }
             }
-            fields.insert(dunder::SETATTR, self.get_frozen_setattr(cls));
-            fields.insert(dunder::DELATTR, self.get_frozen_delattr(cls));
+            for method in [dunder::SETATTR, dunder::DELATTR] {
+                fields.insert(method.clone(), self.get_frozen_attr_mutator(cls, method));
+            }
         }
         // `__hash__` synthesis: stdlib dataclass follows CPython's rules; attrs follows its
         // `hash=`/`unsafe_hash=` arguments. https://docs.python.org/3/library/dataclasses.html#module-contents
@@ -512,7 +513,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn call_dataclasses_replace(
+    pub(crate) fn call_dataclasses_replace(
         &self,
         kind: ReplaceKind,
         replace_ty: &Type,
@@ -625,7 +626,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.unions(rets)
     }
 
-    pub fn call_dataclasses_asdict(
+    pub(crate) fn call_dataclasses_asdict(
         &self,
         asdict_ty: &Type,
         args: &[CallArg],
@@ -753,7 +754,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Validate that frozen and non-frozen dataclasses are not mixed in an inheritance chain.
     /// A `dataclass_transform` root is neither frozen nor non-frozen, so it is skipped.
-    pub fn validate_frozen_dataclass_inheritance(
+    pub(crate) fn validate_frozen_dataclass_inheritance(
         &self,
         cls: &Class,
         dataclass_metadata: &DataclassMetadata,
@@ -797,7 +798,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn validate_post_init(
+    pub(crate) fn validate_post_init(
         &self,
         cls: &Class,
         dataclass_metadata: &DataclassMetadata,
@@ -823,7 +824,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         });
     }
 
-    pub fn dataclass_field_keywords(
+    pub(crate) fn dataclass_field_keywords(
         &self,
         func: &Type,
         field_name: &Name,
@@ -1180,7 +1181,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ))
     }
 
-    pub fn compute_kw_only_fields_by_class(&self, cls: &Class) -> SmallMap<Class, SmallSet<Name>> {
+    pub(crate) fn compute_kw_only_fields_by_class(
+        &self,
+        cls: &Class,
+    ) -> SmallMap<Class, SmallSet<Name>> {
         let is_kw_only_marker =
             |ty: &Type| matches!(ty, Type::ClassType(cls) if cls.is(KnownClass::DataclassesKwOnly));
 
@@ -1221,7 +1225,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         result
     }
 
-    pub fn iter_fields(
+    pub(crate) fn iter_fields(
         &self,
         cls: &Class,
         dataclass: &DataclassMetadata,
@@ -1551,42 +1555,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ClassSynthesizedField::new(self.synthesized_method(cls, dunder::HASH, params, ret))
     }
 
-    fn get_frozen_setattr(&self, cls: &Class) -> ClassSynthesizedField {
-        // Match typeshed's `object.__setattr__(self, name: str, value: Any, /) -> None`
-        // — all parameters are positional-only.
-        let params = vec![
+    /// The `__setattr__` or `__delattr__` of a frozen dataclass, which is final. It matches
+    /// typeshed's `object.__setattr__(self, name: str, value: Any, /) -> None` and
+    /// `object.__delattr__(self, name: str, /) -> None`, where all parameters are positional-only.
+    fn get_frozen_attr_mutator(&self, cls: &Class, method: Name) -> ClassSynthesizedField {
+        let mut params = vec![
             self.class_self_param(cls, true),
             Param::PosOnly(
                 Some(Name::new_static("name")),
                 self.heap.mk_class_type(self.stdlib.str().clone()),
                 Required::Required,
             ),
-            Param::PosOnly(
+        ];
+        if method == dunder::SETATTR {
+            params.push(Param::PosOnly(
                 Some(Name::new_static("value")),
                 self.heap.mk_any_implicit(),
                 Required::Required,
-            ),
-        ];
-        let mut metadata = FuncMetadata::synthesized(self.module(), Some(cls), dunder::SETATTR);
-        metadata.flags.has_final_decoration = true;
-        ClassSynthesizedField::new(self.heap.mk_function(Function {
-            signature: Callable::list(ParamList::new(params), self.heap.mk_none()),
-            metadata,
-        }))
-    }
-
-    fn get_frozen_delattr(&self, cls: &Class) -> ClassSynthesizedField {
-        // Match typeshed's `object.__delattr__(self, name: str, /) -> None`
-        // — all parameters are positional-only.
-        let params = vec![
-            self.class_self_param(cls, true),
-            Param::PosOnly(
-                Some(Name::new_static("name")),
-                self.heap.mk_class_type(self.stdlib.str().clone()),
-                Required::Required,
-            ),
-        ];
-        let mut metadata = FuncMetadata::synthesized(self.module(), Some(cls), dunder::DELATTR);
+            ));
+        }
+        let mut metadata = FuncMetadata::synthesized(self.module(), Some(cls), method);
         metadata.flags.has_final_decoration = true;
         ClassSynthesizedField::new(self.heap.mk_function(Function {
             signature: Callable::list(ParamList::new(params), self.heap.mk_none()),

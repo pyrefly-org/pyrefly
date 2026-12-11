@@ -21,6 +21,7 @@ use starlark_map::small_set::SmallSet;
 
 use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
+use crate::binding::binding::ReadKind;
 use crate::report::pysa::ast_visitor::AstScopedVisitor;
 use crate::report::pysa::ast_visitor::ExportClassDecorators;
 use crate::report::pysa::ast_visitor::ExportDefaultArguments;
@@ -34,14 +35,14 @@ use crate::report::pysa::function::FunctionId;
 use crate::report::pysa::function::FunctionRef;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CapturedVariableRef<Function: FunctionTrait> {
-    pub outer_function: Function,
-    pub name: Name,
+pub(crate) struct CapturedVariableRef<Function: FunctionTrait> {
+    pub(crate) outer_function: Function,
+    pub(crate) name: Name,
 }
 
 impl<Function: FunctionTrait> CapturedVariableRef<Function> {
     #[cfg(test)]
-    pub fn map_function<OutputFunction: FunctionTrait, MapFunction>(
+    pub(crate) fn map_function<OutputFunction: FunctionTrait, MapFunction>(
         self,
         map: &MapFunction,
     ) -> CapturedVariableRef<OutputFunction>
@@ -56,25 +57,25 @@ impl<Function: FunctionTrait> CapturedVariableRef<Function> {
 }
 
 #[derive(Debug, Clone)]
-pub enum CaptureKind<Function: FunctionTrait> {
+pub(crate) enum CaptureKind<Function: FunctionTrait> {
     Local(Function),
     Global,
 }
 
 #[derive(Debug, Clone)]
-pub struct ModuleCapturedVariables<Function: FunctionTrait>(
+pub(crate) struct ModuleCapturedVariables<Function: FunctionTrait>(
     HashMap<Function, HashMap<Name, CaptureKind<Function>>>,
 );
 
 impl<Function: FunctionTrait> ModuleCapturedVariables<Function> {
     #[cfg(test)]
-    pub fn into_iter(
+    pub(crate) fn into_iter(
         self,
     ) -> impl Iterator<Item = (Function, HashMap<Name, CaptureKind<Function>>)> {
         self.0.into_iter()
     }
 
-    pub fn get<'a>(
+    pub(crate) fn get<'a>(
         &'a self,
         function_ref: &Function,
     ) -> Option<&'a HashMap<Name, CaptureKind<Function>>> {
@@ -178,8 +179,8 @@ struct CapturedVariableVisitor<'a> {
 }
 
 impl<'a> CapturedVariableVisitor<'a> {
-    fn check_capture(&mut self, key: Key, name: &Name) {
-        if let Some(definition) = self.get_definition_from_usage(key)
+    fn check_capture(&mut self, definition: Option<FunctionRef>, name: &Name) {
+        if let Some(definition) = definition
             && let Some(current_function) = &self.current_exported_function
             && definition != *current_function
             && !matches!(definition.function_id, FunctionId::ClassTopLevel { .. })
@@ -196,12 +197,32 @@ impl<'a> CapturedVariableVisitor<'a> {
         }
     }
 
+    /// The function defining what the read of a name at `read` reads.
+    fn get_definition_from_read(&self, read: ShortIdentifier) -> Option<FunctionRef> {
+        let entry = self.module_context.answers_context.bindings().read(read)?;
+        match entry.kind {
+            ReadKind::Plain => self.get_definition_from_idx(
+                entry.target,
+                /* seen */ SmallSet::new(),
+                /* depth */ 0,
+            ),
+            ReadKind::Promoted | ReadKind::FirstUse | ReadKind::Computed => {
+                self.get_definition_from_forward(entry.target)
+            }
+        }
+    }
+
+    /// The function defining what the key `key` forwards to.
     fn get_definition_from_usage(&self, key: Key) -> Option<FunctionRef> {
         let idx = self
             .module_context
             .answers_context
             .bindings()
             .key_to_idx_hashed_opt(Hashed::new(&key))?;
+        self.get_definition_from_forward(idx)
+    }
+
+    fn get_definition_from_forward(&self, idx: Idx<Key>) -> Option<FunctionRef> {
         let binding = self.module_context.answers_context.bindings().get(idx);
         match binding {
             Binding::Forward(definition_idx)
@@ -245,7 +266,7 @@ impl<'a> CapturedVariableVisitor<'a> {
             | Binding::PromoteForward(idx)
             | Binding::ForwardToFirstUse(idx)
             | Binding::Narrow(idx, _, _) => self.get_definition_from_idx(*idx, seen, depth),
-            Binding::Phi(_, branches) => {
+            Binding::Phi(_, branches, _) => {
                 for branch in branches {
                     if let Some(function_ref) =
                         self.get_definition_from_idx(branch.value_key, seen.clone(), depth)
@@ -282,7 +303,10 @@ impl<'a> AstScopedVisitor for CapturedVariableVisitor<'a> {
 
         match expr {
             Expr::Name(x) => {
-                self.check_capture(Key::BoundName(ShortIdentifier::expr_name(x)), x.id());
+                self.check_capture(
+                    self.get_definition_from_read(ShortIdentifier::expr_name(x)),
+                    x.id(),
+                );
             }
             _ => (),
         }
@@ -297,7 +321,9 @@ impl<'a> AstScopedVisitor for CapturedVariableVisitor<'a> {
             Stmt::Nonlocal(nonlocal) => {
                 for identifier in &nonlocal.names {
                     self.check_capture(
-                        Key::MutableCapture(ShortIdentifier::new(identifier)),
+                        self.get_definition_from_usage(Key::MutableCapture(ShortIdentifier::new(
+                            identifier,
+                        ))),
                         identifier.id(),
                     );
                 }
@@ -305,7 +331,9 @@ impl<'a> AstScopedVisitor for CapturedVariableVisitor<'a> {
             Stmt::Global(global) => {
                 for identifier in &global.names {
                     self.check_capture(
-                        Key::MutableCapture(ShortIdentifier::new(identifier)),
+                        self.get_definition_from_usage(Key::MutableCapture(ShortIdentifier::new(
+                            identifier,
+                        ))),
                         identifier.id(),
                     );
                 }
@@ -319,7 +347,7 @@ impl<'a> AstScopedVisitor for CapturedVariableVisitor<'a> {
     }
 }
 
-pub fn collect_captured_variables_for_module(
+pub(crate) fn collect_captured_variables_for_module(
     context: &ModuleContext,
 ) -> ModuleCapturedVariables<FunctionRef> {
     let definition_to_function_map = build_definition_to_function_map(context);
@@ -334,7 +362,7 @@ pub fn collect_captured_variables_for_module(
     ModuleCapturedVariables(captured_variables)
 }
 
-pub fn export_captured_variables_for_module(
+pub(crate) fn export_captured_variables_for_module(
     captured_variables: &ModuleCapturedVariables<FunctionRef>,
 ) -> HashMap<FunctionRef, Vec<CapturedVariableRef<FunctionRef>>> {
     captured_variables

@@ -12,17 +12,38 @@ use std::sync::Arc;
 
 use dupe::Dupe;
 use itertools::Itertools;
+use pyrefly_config::base::ClassDecoratorBehavior;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::DefaultValue;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
 use pyrefly_types::callable::Params;
+use pyrefly_types::callable::PrefixParam;
+use pyrefly_types::callable::Required;
+use pyrefly_types::callable::params_are_gradual_variadic;
 use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassKind;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::function::FuncDefId;
+use pyrefly_types::function::FuncDefIndex;
+use pyrefly_types::function::FuncFlags;
+use pyrefly_types::function::FuncMetadata;
+use pyrefly_types::function::Function;
+use pyrefly_types::function::FunctionKind;
+use pyrefly_types::function::PropertyMetadata;
+use pyrefly_types::function::PropertyRole;
+use pyrefly_types::function::UnresolvedImports;
+use pyrefly_types::keywords::DataclassFieldDefault;
+use pyrefly_types::keywords::DataclassTransformMetadata;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::AnchorIndex;
@@ -36,8 +57,14 @@ use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::BoundMethod;
 use pyrefly_types::types::BoundMethodType;
+use pyrefly_types::types::CalleeKind;
+use pyrefly_types::types::Forall;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Overload;
+use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::TParamsSource;
+use pyrefly_types::types::Type;
 use pyrefly_types::types::UnpackKind;
 use pyrefly_util::display::pluralize;
 use pyrefly_util::owner::Owner;
@@ -76,8 +103,6 @@ use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyLegacyTypeParam;
 use crate::binding::binding::KeyUndecoratedFunction;
 use crate::binding::classmethod::MethodReceiverKind;
-use crate::config::base::ClassDecoratorBehavior;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
@@ -85,31 +110,6 @@ use crate::error::style::ErrorStyle;
 use crate::solver::solver::OverloadInputOverlap;
 use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::SubsetError;
-use crate::types::callable::Callable;
-use crate::types::callable::DefaultValue;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::PrefixParam;
-use crate::types::callable::Required;
-use crate::types::callable::params_are_gradual_variadic;
-use crate::types::class::ClassKind;
-use crate::types::env::TypeEnv;
-use crate::types::function::FuncDefIndex;
-use crate::types::function::FuncFlags;
-use crate::types::function::FuncMetadata;
-use crate::types::function::Function;
-use crate::types::function::FunctionKind;
-use crate::types::function::PropertyMetadata;
-use crate::types::function::PropertyRole;
-use crate::types::function::UnresolvedImports;
-use crate::types::keywords::DataclassFieldDefault;
-use crate::types::keywords::DataclassTransformMetadata;
-use crate::types::types::CalleeKind;
-use crate::types::types::Forall;
-use crate::types::types::Forallable;
-use crate::types::types::Overload;
-use crate::types::types::OverloadType;
-use crate::types::types::Type;
 
 /// Extract a display string for numeric default values whose types don't preserve
 /// the source spelling. This preserves both values that lose precision in the
@@ -342,7 +342,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.bindings().get(idx).def.name.range()
     }
 
-    pub fn solve_function_binding(
+    pub(crate) fn solve_function_binding(
         &self,
         idx: Idx<KeyDecoratedFunction>,
         predecessor: &mut Option<Idx<Key>>,
@@ -539,7 +539,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ty
     }
 
-    pub fn undecorated_function(
+    pub(crate) fn undecorated_function(
         &self,
         def: &FunctionDefData,
         def_index: FuncDefIndex,
@@ -857,7 +857,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn decorated_function_type(
+    pub(crate) fn decorated_function_type(
         &self,
         def: &UndecoratedFunction,
         binding: &BindingUndecoratedFunction,
@@ -1345,7 +1345,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    pub fn get_special_decorator<'a>(
+    pub(crate) fn get_special_decorator<'a>(
         &'a self,
         decorator: &'a Decorator,
     ) -> Option<SpecialDecorator<'a>> {
@@ -1423,7 +1423,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// If the decorator corresponds to a function flag, set the flag appropriately. Returns whether a flag was set.
-    pub fn set_flag_from_special_decorator(
+    pub(crate) fn set_flag_from_special_decorator(
         &self,
         flags: &mut FuncFlags,
         decorator: &SpecialDecorator,
@@ -1584,7 +1584,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Infer a dataclass field default the same way as a parameter default.
-    pub fn field_default_for_expr(
+    pub(crate) fn field_default_for_expr(
         &self,
         value: &Expr,
         annotated: Option<&Type>,
@@ -2808,7 +2808,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// If `implementation` implements the `@overload` definitions before it, check that its
     /// signature is consistent with theirs.
-    pub fn check_overload_implementation(
+    pub(crate) fn check_overload_implementation(
         &self,
         implementation: Idx<KeyDecoratedFunction>,
         predecessor: Idx<Key>,
@@ -3613,7 +3613,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Bind a bound method by stripping its first (self/cls) parameter and optionally
     /// instantiating type variables.
-    pub fn bind_boundmethod(
+    pub(crate) fn bind_boundmethod(
         &self,
         m: &BoundMethod,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
@@ -3650,7 +3650,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// could accept the receiver. As with the receiver of a non-overloaded call, a protocol class
     /// may bind its classmethods even though it cannot be passed explicitly where `type[P]` is
     /// expected.
-    pub fn accepts_receiver(&self, function: &Function, receiver: &Type) -> bool {
+    pub(crate) fn accepts_receiver(&self, function: &Function, receiver: &Type) -> bool {
         let any = self.heap.mk_any_implicit();
         let erase_tparams = |ty: &Type| {
             let mut ty = ty.clone();
@@ -3687,7 +3687,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Bind `__new__` to `cls`, dropping overloads whose `cls` parameter cannot accept the
     /// class object.
-    pub fn bind_dunder_new(&self, t: &Type, cls: ClassType) -> Option<Type> {
+    pub(crate) fn bind_dunder_new(&self, t: &Type, cls: ClassType) -> Option<Type> {
         let cls_type = self.heap.mk_type_of(self.heap.mk_class_type(cls));
         let t = self.filter_overloads_by_receiver(t.clone(), &cls_type);
         let mut bound =
@@ -3699,7 +3699,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Bind a `__init__` method for constructor callable conversion.
     /// Attempts to strip the first parameter and sets the return type to the first param's type.
     /// Does not instantiate type variables (they should be inferred at the call site).
-    pub fn bind_dunder_init(&self, mut t: Type, cls: &ClassType) -> Type {
+    pub(crate) fn bind_dunder_init(&self, mut t: Type, cls: &ClassType) -> Type {
         let bound = if let Type::BoundMethod(m) = &t {
             let mut func_type = self.filter_overloads_by_receiver(m.func.clone().as_type(), &m.obj);
             // For each callable, set its return type to its first param's type (i.e. `self`).

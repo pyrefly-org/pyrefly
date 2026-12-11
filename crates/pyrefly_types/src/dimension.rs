@@ -79,17 +79,6 @@ impl Int {
         Self::Literal(value)
     }
 
-    pub fn as_literal(&self) -> Option<i64> {
-        match self {
-            Self::Literal(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    pub fn is_literal(&self) -> bool {
-        matches!(self, Self::Literal(_))
-    }
-
     /// Replace a gradual size leaf with a materialization marker, mirroring how
     /// `Type::materialize` rewrites `Any` to `Type::Materialization`. A gradual
     /// dimension is the shape analog of `Any`, so materializing it keeps
@@ -97,7 +86,7 @@ impl Int {
     /// equivalent to a concrete one, while still leaving it consistent (via the
     /// `Type::Materialization` subset arm) with any concrete size. Canonical
     /// gradual dimensions are always the bare `Int::Int` leaf.
-    pub fn materialize(&mut self) {
+    pub(crate) fn materialize(&mut self) {
         if matches!(self, Self::Int) {
             *self = Self::Symbolic(Box::new(Type::Materialization));
         }
@@ -167,6 +156,12 @@ impl Int {
             }
             _ => None,
         }
+    }
+
+    /// Whether this dimension applies arithmetic to a solver variable, such as `N + 1`. Unlike
+    /// a bare variable, such a dimension cannot bind the variable.
+    pub fn has_var_arithmetic(&self) -> bool {
+        contains_var_in_int(self, false)
     }
 
     fn from_type_or_legacy_symbolic(ty: Type, env: &dyn TypeEnv) -> Int {
@@ -252,7 +247,7 @@ pub fn int_type_is_provably_nonnegative(ty: &Type) -> bool {
     }
 }
 
-pub fn int_is_provably_nonnegative(dim: &Int) -> bool {
+fn int_is_provably_nonnegative(dim: &Int) -> bool {
     match dim {
         Int::Literal(n) => *n >= 0,
         Int::Int => false,
@@ -339,7 +334,7 @@ pub fn int_type_is_provably_negative(ty: &Type) -> bool {
     }
 }
 
-pub fn int_is_provably_negative(dim: &Int) -> bool {
+fn int_is_provably_negative(dim: &Int) -> bool {
     match dim {
         Int::Literal(n) => *n < 0,
         Int::Int | Int::Symbolic(_) | Int::Abs(_) | Int::Pow(_, _) => false,
@@ -1566,22 +1561,22 @@ enum ShapeMessagePart {
 }
 
 impl ShapeMessage {
-    pub fn text(mut self, text: impl Into<String>) -> Self {
+    pub(crate) fn text(mut self, text: impl Into<String>) -> Self {
         self.0.push(ShapeMessagePart::Text(text.into()));
         self
     }
 
-    pub fn dim(mut self, dim: Int) -> Self {
+    pub(crate) fn dim(mut self, dim: Int) -> Self {
         self.0.push(ShapeMessagePart::Dim(dim));
         self
     }
 
-    pub fn ty(mut self, ty: Type) -> Self {
+    pub(crate) fn ty(mut self, ty: Type) -> Self {
         self.0.push(ShapeMessagePart::Type(ty));
         self
     }
 
-    pub fn error(mut self, error: ShapeError) -> Self {
+    pub(crate) fn error(mut self, error: ShapeError) -> Self {
         self.0.push(ShapeMessagePart::Error(Box::new(error)));
         self
     }
@@ -1657,13 +1652,6 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for ShapeError {
 impl ShapeError {
     pub fn rank_mismatch(got: usize, want: usize) -> Self {
         Self::RankMismatch { got, want }
-    }
-
-    pub fn invalid_dimension(value: i64, reason: impl Into<String>) -> Self {
-        Self::InvalidDimension {
-            value,
-            reason: reason.into(),
-        }
     }
 
     pub fn structural_mismatch(

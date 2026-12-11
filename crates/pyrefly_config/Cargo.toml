@@ -2,16 +2,16 @@
 
 [package]
 name = "pyrefly_config"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
-description = "Configuration handling for Pyrefly"
+description = "Configuration handling for Pyrefly. Internal to Pyrefly, with no stable API."
 repository = "https://github.com/pyrefly-org/pyrefly"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.104"
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 configparser = { version = "3.3.0", features = ["indexmap"] }
 convert_case = "0.12"
 derivative = "2.2"
@@ -22,17 +22,17 @@ parse-display = "0.11.0"
 pyrefly_build = { path = "../pyrefly_build" }
 pyrefly_python = { path = "../pyrefly_python" }
 pyrefly_util = { path = "../pyrefly_util" }
-regex = "1.13.1"
+regex = "1.13.2"
 regex-syntax = "0.8.12"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_jsonrc = "0.1"
 serde_with = { version = "3.24.0", features = ["hex", "json", "macros"], default-features = false }
 starlark_map = "0.14.2"
 thiserror = "2.0.21"
 toml = { version = "1.2.1", features = ["preserve_order"] }
 toml_edit = { version = "0.25.19", features = ["serde"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 url = "2.5.8"
 yansi = { version = "1.0.0-rc.1", features = ["hyperlink"] }
 

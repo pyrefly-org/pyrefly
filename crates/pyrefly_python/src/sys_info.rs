@@ -162,7 +162,7 @@ impl Serialize for PythonVersion {
 }
 
 impl PythonVersion {
-    pub const MINIMUM_SUPPORTED: Self = Self {
+    const MINIMUM_SUPPORTED: Self = Self {
         major: 3,
         minor: 5,
         micro: 0,

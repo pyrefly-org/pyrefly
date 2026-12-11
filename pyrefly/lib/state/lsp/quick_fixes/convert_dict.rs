@@ -13,6 +13,7 @@ use pyrefly_build::handle::Handle;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::keywords::is_valid_identifier;
 use pyrefly_python::module::Module;
+use pyrefly_types::env::TypeEnv;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprDict;
@@ -21,20 +22,19 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
-use super::extract_shared::build_from_import_edit;
-use super::extract_shared::build_from_import_line;
-use super::extract_shared::code_at_range;
-use super::extract_shared::find_enclosing_statement_range;
-use super::extract_shared::is_exact_expression;
-use super::extract_shared::line_indent_and_start;
-use super::extract_shared::selection_anchor;
-use super::extract_shared::split_selection;
-use super::extract_shared::type_to_annotation;
-use super::extract_shared::unique_name;
-use super::types::LocalRefactorCodeAction;
 use crate::state::ide::prepare_import_insertion;
 use crate::state::lsp::Transaction;
-use crate::types::env::TypeEnv;
+use crate::state::lsp::quick_fixes::extract_shared::build_from_import_edit;
+use crate::state::lsp::quick_fixes::extract_shared::build_from_import_line;
+use crate::state::lsp::quick_fixes::extract_shared::code_at_range;
+use crate::state::lsp::quick_fixes::extract_shared::find_enclosing_statement_range;
+use crate::state::lsp::quick_fixes::extract_shared::is_exact_expression;
+use crate::state::lsp::quick_fixes::extract_shared::line_indent_and_start;
+use crate::state::lsp::quick_fixes::extract_shared::selection_anchor;
+use crate::state::lsp::quick_fixes::extract_shared::split_selection;
+use crate::state::lsp::quick_fixes::extract_shared::type_to_annotation;
+use crate::state::lsp::quick_fixes::extract_shared::unique_name;
+use crate::state::lsp::quick_fixes::types::LocalRefactorCodeAction;
 
 const BODY_INDENT: &str = "    ";
 const DEFAULT_MODEL_NAME: &str = "Model";
@@ -81,7 +81,7 @@ pub(crate) fn convert_dict_code_actions(
             insert_range,
             &statement_indent,
         )?,
-        build_dataclass_action(
+        build_imported_class_action(
             &module_info,
             ast.as_ref(),
             &class_name,
@@ -89,8 +89,9 @@ pub(crate) fn convert_dict_code_actions(
             requires_any,
             insert_range,
             &statement_indent,
+            ImportedClass::Dataclass,
         )?,
-        build_pydantic_action(
+        build_imported_class_action(
             &module_info,
             ast.as_ref(),
             &class_name,
@@ -98,6 +99,7 @@ pub(crate) fn convert_dict_code_actions(
             requires_any,
             insert_range,
             &statement_indent,
+            ImportedClass::PydanticModel,
         )?,
     ])
 }
@@ -290,41 +292,14 @@ fn build_typed_dict_action(
     })
 }
 
-fn build_dataclass_action(
-    module_info: &Module,
-    ast: &ModModule,
-    class_name: &str,
-    fields: &[DictField],
-    requires_any: bool,
-    insert_range: TextRange,
-    indent: &str,
-) -> Option<LocalRefactorCodeAction> {
-    let mut edits = Vec::new();
-    let mut import_text = String::new();
-    if requires_any && let Some(line) = build_from_import_line(ast, "typing", &["Any"]) {
-        import_text.push_str(&line);
-    }
-    if let Some(line) = build_from_import_line(ast, "dataclasses", &["dataclass"]) {
-        import_text.push_str(&line);
-    }
-    if !import_text.is_empty() {
-        let (position, import_text) = prepare_import_insertion(ast, import_text);
-        edits.push((
-            module_info.dupe(),
-            TextRange::at(position, TextSize::new(0)),
-            import_text,
-        ));
-    }
-    let class_text = build_class_body(indent, class_name, "", fields, Some("@dataclass"));
-    edits.push((module_info.dupe(), insert_range, class_text));
-    Some(LocalRefactorCodeAction {
-        title: format!("Create dataclass `{class_name}`"),
-        edits,
-        kind: CodeActionKind::RefactorRewrite,
-    })
+/// A class that is not a `TypedDict` and is created from a dict, with the import it needs.
+#[derive(Clone, Copy)]
+enum ImportedClass {
+    Dataclass,
+    PydanticModel,
 }
 
-fn build_pydantic_action(
+fn build_imported_class_action(
     module_info: &Module,
     ast: &ModModule,
     class_name: &str,
@@ -332,13 +307,26 @@ fn build_pydantic_action(
     requires_any: bool,
     insert_range: TextRange,
     indent: &str,
+    imported_class: ImportedClass,
 ) -> Option<LocalRefactorCodeAction> {
+    let (import_module, import_name, base, decorator, label) = match imported_class {
+        ImportedClass::Dataclass => (
+            "dataclasses",
+            "dataclass",
+            "",
+            Some("@dataclass"),
+            "dataclass",
+        ),
+        ImportedClass::PydanticModel => {
+            ("pydantic", "BaseModel", "BaseModel", None, "pydantic model")
+        }
+    };
     let mut edits = Vec::new();
     let mut import_text = String::new();
     if requires_any && let Some(line) = build_from_import_line(ast, "typing", &["Any"]) {
         import_text.push_str(&line);
     }
-    if let Some(line) = build_from_import_line(ast, "pydantic", &["BaseModel"]) {
+    if let Some(line) = build_from_import_line(ast, import_module, &[import_name]) {
         import_text.push_str(&line);
     }
     if !import_text.is_empty() {
@@ -349,10 +337,10 @@ fn build_pydantic_action(
             import_text,
         ));
     }
-    let class_text = build_class_body(indent, class_name, "BaseModel", fields, None);
+    let class_text = build_class_body(indent, class_name, base, fields, decorator);
     edits.push((module_info.dupe(), insert_range, class_text));
     Some(LocalRefactorCodeAction {
-        title: format!("Create pydantic model `{class_name}`"),
+        title: format!("Create {label} `{class_name}`"),
         edits,
         kind: CodeActionKind::RefactorRewrite,
     })

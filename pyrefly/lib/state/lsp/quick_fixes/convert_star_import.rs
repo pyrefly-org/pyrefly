@@ -22,14 +22,13 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
-use super::extract_shared::line_indent_and_start;
-use super::extract_shared::selection_anchor;
-use crate::binding::binding::Key;
 use crate::binding::bindings::Bindings;
 use crate::state::ide::IntermediateDefinition;
 use crate::state::ide::key_to_intermediate_definition;
 use crate::state::lsp::LocalRefactorCodeAction;
 use crate::state::lsp::Transaction;
+use crate::state::lsp::quick_fixes::extract_shared::line_indent_and_start;
+use crate::state::lsp::quick_fixes::extract_shared::selection_anchor;
 
 fn rewrite_kind() -> CodeActionKind {
     CodeActionKind::new("refactor.rewrite")
@@ -130,21 +129,18 @@ fn collect_star_imported_names(
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::Name(name) = expr
                 && matches!(name.ctx, ExprContext::Load | ExprContext::Del)
+                && let Some(target) = self.bindings.read_target(ShortIdentifier::expr_name(name))
+                && let Some(intermediate) = key_to_intermediate_definition(self.bindings, target)
+                && let IntermediateDefinition::NamedImport(
+                    import_range,
+                    import_module,
+                    import_name,
+                    _,
+                ) = intermediate
+                && import_range == self.star_range
+                && import_module == self.module_name
             {
-                let key = Key::BoundName(ShortIdentifier::expr_name(name));
-                if self.bindings.is_valid_key(&key)
-                    && let Some(intermediate) = key_to_intermediate_definition(self.bindings, &key)
-                    && let IntermediateDefinition::NamedImport(
-                        import_range,
-                        import_module,
-                        import_name,
-                        _,
-                    ) = intermediate
-                    && import_range == self.star_range
-                    && import_module == self.module_name
-                {
-                    self.names.insert(import_name.as_str().to_owned());
-                }
+                self.names.insert(import_name.as_str().to_owned());
             }
             ruff_python_ast::visitor::walk_expr(self, expr);
         }

@@ -18,7 +18,7 @@ use crate::migration::pyright::PyrightConfig;
 use crate::migration::pyright::TypeCheckingMode;
 
 /// Configuration option for error codes
-pub struct ErrorCodes;
+pub(crate) struct ErrorCodes;
 
 impl ConfigOptionMigrater for ErrorCodes {
     fn migrate_from_mypy(
@@ -103,7 +103,7 @@ mod tests {
     use crate::error_kind::ErrorKind;
     use crate::error_kind::Severity;
     use crate::migration::mypy::ini::parse_mypy_config;
-    use crate::migration::mypy::parse_pyproject_config;
+    use crate::migration::mypy::pyproject::parse_pyproject_config;
     use crate::migration::pyright::parse_pyproject_toml;
     use crate::migration::test_util::default_pyright_config;
 
@@ -410,7 +410,7 @@ enable_error_code = "misc"
              [mypy-disabled.*]\ndisable_error_code = overload-cannot-match\n",
         )?;
         let ini = crate::migration::mypy::ini::parse_mypy_config(&ini_path)?;
-        let toml = crate::migration::mypy::parse_pyproject_config(
+        let toml = crate::migration::mypy::pyproject::parse_pyproject_config(
             r#"[tool.mypy]
 disable_error_code = ["overload-overlap"]
 [[tool.mypy.overrides]]

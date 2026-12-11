@@ -69,24 +69,31 @@ struct PhysicalLineRange {
 
 fn physical_line_ranges(code: &str) -> Vec<PhysicalLineRange> {
     let bytes = code.as_bytes();
+    // Most sources end every line with a lone `\n`, which `str::find` locates with a vectorized
+    // search. Only a source containing `\r` needs the byte-by-byte scan.
+    let has_carriage_return = bytes.contains(&b'\r');
+    let next_terminator = |from: usize| {
+        let offset = if has_carriage_return {
+            bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n')
+        } else {
+            code[from..].find('\n')
+        };
+        offset.map(|offset| from + offset)
+    };
     let mut lines = Vec::new();
     let mut line_start = 0;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] == b'\r' || bytes[pos] == b'\n' {
-            let content_end = pos;
-            if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
-                pos += 1;
-            }
-            let end = pos + 1;
-            lines.push(PhysicalLineRange {
-                start: line_start,
-                content_end,
-                end,
-            });
-            line_start = end;
-        }
-        pos += 1;
+    while let Some(content_end) = next_terminator(line_start) {
+        let end = if bytes[content_end..].starts_with(b"\r\n") {
+            content_end + 2
+        } else {
+            content_end + 1
+        };
+        lines.push(PhysicalLineRange {
+            start: line_start,
+            content_end,
+            end,
+        });
+        line_start = end;
     }
     if line_start < code.len() {
         lines.push(PhysicalLineRange {
@@ -96,6 +103,42 @@ fn physical_line_ranges(code: &str) -> Vec<PhysicalLineRange> {
         });
     }
     lines
+}
+
+/// A module's physical lines, split using Python's universal-newline rules. Splitting walks
+/// every byte of the source, so a module computes its lines once and shares them between the
+/// passes that read the source line by line.
+pub struct PhysicalLines<'a> {
+    code: &'a str,
+    ranges: Vec<PhysicalLineRange>,
+}
+
+impl<'a> PhysicalLines<'a> {
+    pub fn new(code: &'a str) -> Self {
+        Self {
+            code,
+            ranges: physical_line_ranges(code),
+        }
+    }
+
+    /// The source the lines were split from.
+    pub fn code(&self) -> &'a str {
+        self.code
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// The text of the zero-indexed line `idx`, without its terminator.
+    pub fn text(&self, idx: usize) -> &'a str {
+        let line = self.ranges[idx];
+        &self.code[line.start..line.content_end]
+    }
 }
 
 /// A physical source line with its original line terminator.
@@ -128,11 +171,6 @@ fn physical_lines_iter(code: &str) -> impl Iterator<Item = PhysicalLine<'_>> {
             text: &code[line.start..line.content_end],
             ending: &code[line.content_end..line.end],
         })
-}
-
-/// Splits source using Python's universal-newline rules.
-pub fn physical_lines(code: &str) -> Vec<&str> {
-    physical_lines_iter(code).map(PhysicalLine::text).collect()
 }
 
 /// Records comment positions from their absolute source ranges.
@@ -573,9 +611,9 @@ pub struct Ignore {
 
 impl Ignore {
     pub fn new(code: &str) -> Self {
-        let lines = physical_line_ranges(code);
-        let comments = comments_from_source(code, &lines);
-        let (ignores, malformed) = Self::parse(code, &lines, &comments);
+        let lines = PhysicalLines::new(code);
+        let comments = comments_from_source(code, &lines.ranges);
+        let (ignores, malformed) = Self::parse(&lines, &comments);
         Self {
             ignores,
             comments,
@@ -583,11 +621,10 @@ impl Ignore {
         }
     }
 
-    /// Builds suppressions from parser tokens produced from the same source text.
-    pub fn from_tokens(code: &str, tokens: &Tokens) -> Self {
-        let lines = physical_line_ranges(code);
-        let comments = comments_from_tokens(tokens, &lines);
-        let (ignores, malformed) = Self::parse(code, &lines, &comments);
+    /// Builds suppressions from parser tokens produced from the lines' source text.
+    pub fn from_tokens(lines: &PhysicalLines, tokens: &Tokens) -> Self {
+        let comments = comments_from_tokens(tokens, &lines.ranges);
+        let (ignores, malformed) = Self::parse(lines, &comments);
         Self {
             ignores,
             comments,
@@ -596,8 +633,7 @@ impl Ignore {
     }
 
     fn parse(
-        code: &str,
-        lines: &[PhysicalLineRange],
+        lines: &PhysicalLines,
         comments: &SmallMap<LineNumber, Comment>,
     ) -> (SmallMap<LineNumber, Vec<Suppression>>, Vec<MalformedIgnore>) {
         let mut ignores: SmallMap<LineNumber, Vec<Suppression>> = SmallMap::new();
@@ -605,8 +641,8 @@ impl Ignore {
         // If we see a comment on a non-code line, apply it to the next non-comment line.
         let mut pending = Vec::new();
         let mut line = LineNumber::default();
-        for (idx, source_line) in lines.iter().enumerate() {
-            let line_str = &code[source_line.start..source_line.content_end];
+        for (idx, source_line) in lines.ranges.iter().enumerate() {
+            let line_str = &lines.code[source_line.start..source_line.content_end];
             line = LineNumber::from_zero_indexed(idx as u32);
             let comment_start = comments.get(&line).map(|comment| comment.offset);
             let is_comment_only_line = comment_start
@@ -737,20 +773,6 @@ impl Ignore {
         &self.malformed
     }
 
-    pub fn is_ignored(
-        &self,
-        start_line: LineNumber,
-        kind: &str,
-        enabled_ignores: &SmallSet<Tool>,
-    ) -> bool {
-        self.suppression_effect(
-            start_line,
-            kind,
-            enabled_ignores,
-            TypeIgnoreUnknownTagBehavior::default(),
-        ) == SuppressionEffect::Suppress
-    }
-
     pub fn suppression_effect(
         &self,
         start_line: LineNumber,
@@ -770,8 +792,7 @@ impl Ignore {
         SuppressionEffect::None
     }
 
-    /// Similar to `is_ignored`, but it only returns true if the error is ignored
-    /// by a suppression that targets a specific line.
+    /// Whether a suppression that targets `suppression_line` fully suppresses the error.
     pub fn is_ignored_by_suppression_line(
         &self,
         suppression_line: LineNumber,
@@ -796,20 +817,6 @@ impl Ignore {
     }
 
     // gets either just pyrefly ignores or pyrefly and type: ignore comments
-    pub fn get_pyrefly_ignores(&self, all: bool) -> SmallSet<LineNumber> {
-        let ignore_iter = self.ignores.iter();
-        let filtered_ignores: Box<dyn Iterator<Item = (&LineNumber, &Vec<Suppression>)>> = if all {
-            Box::new(ignore_iter.filter(|ignore| {
-                ignore
-                    .1
-                    .iter()
-                    .any(|s| s.tool == Tool::Pyrefly || s.tool == Tool::Type)
-            }))
-        } else {
-            Box::new(ignore_iter.filter(|ignore| ignore.1.iter().any(|s| s.tool == Tool::Pyrefly)))
-        };
-        filtered_ignores.map(|(line, _)| *line).collect()
-    }
 
     /// Returns an iterator over all suppressions in the file.
     /// Each item is a (line_number, suppressions) pair where line_number is where the suppression applies.
@@ -866,16 +873,16 @@ fn is_in_multiline_string(
 /// `# type: ignore` is not, since it could plausibly be meant as a per-line
 /// suppression for code that follows.
 pub fn parse_ignore_all(
-    code: &str,
+    lines: &PhysicalLines,
     multiline_string_ranges: &[(LineNumber, LineNumber)],
 ) -> Vec<Suppression> {
     let mut res = Vec::new();
     let mut prev_ignore = None;
     let mut seen_docstring = false;
 
-    for (idx, source_line) in physical_line_ranges(code).into_iter().enumerate() {
+    for idx in 0..lines.len() {
         let line = LineNumber::from_zero_indexed(idx as u32);
-        let raw_line = &code[source_line.start..source_line.content_end];
+        let raw_line = lines.text(idx);
         let trimmed = raw_line.trim();
 
         // Lines inside a multiline string (e.g. a module docstring) are not
@@ -1020,15 +1027,15 @@ fn is_pyrefly_ignore_errors(comment: &str) -> bool {
 /// classification mirrors `parse_ignore_all` so the two functions partition
 /// directives into "honored" (preamble) and "misplaced" (after code).
 pub fn misplaced_ignore_errors(
-    code: &str,
+    lines: &PhysicalLines,
     multiline_string_ranges: &[(LineNumber, LineNumber)],
 ) -> Vec<LineNumber> {
     let mut res = Vec::new();
     let mut seen_code = false;
 
-    for (idx, source_line) in physical_line_ranges(code).into_iter().enumerate() {
+    for idx in 0..lines.len() {
         let line = LineNumber::from_zero_indexed(idx as u32);
-        let raw_line = &code[source_line.start..source_line.content_end];
+        let raw_line = lines.text(idx);
         let trimmed = raw_line.trim();
 
         // Lines inside a multiline string (docstring, multi-line assignment) and
@@ -1439,20 +1446,28 @@ x = """
     fn test_type_ignore_specific_codes_require_pyrefly_prefix() {
         let enabled = Tool::default_enabled();
         let line = LineNumber::from_zero_indexed(0);
+        let is_ignored = |ignore: &Ignore, kind| {
+            ignore.suppression_effect(
+                line,
+                kind,
+                &enabled,
+                TypeIgnoreUnknownTagBehavior::default(),
+            ) == SuppressionEffect::Suppress
+        };
 
         let blanket = Ignore::new("x: int = ''  # type: ignore");
-        assert!(blanket.is_ignored(line, "bad-assignment", &enabled));
+        assert!(is_ignored(&blanket, "bad-assignment"));
 
         let mypy_code = Ignore::new("x: int = ''  # type: ignore[assignment]");
-        assert!(mypy_code.is_ignored(line, "bad-assignment", &enabled));
+        assert!(is_ignored(&mypy_code, "bad-assignment"));
 
         let pyrefly_code = Ignore::new("x: int = ''  # type: ignore[pyrefly:bad-assignment]");
-        assert!(pyrefly_code.is_ignored(line, "bad-assignment", &enabled));
-        assert!(!pyrefly_code.is_ignored(line, "bad-return", &enabled));
+        assert!(is_ignored(&pyrefly_code, "bad-assignment"));
+        assert!(!is_ignored(&pyrefly_code, "bad-return"));
 
         let mixed_codes =
             Ignore::new("x: int = ''  # type: ignore[assignment, pyrefly:bad-assignment]");
-        assert!(mixed_codes.is_ignored(line, "bad-assignment", &enabled));
+        assert!(is_ignored(&mixed_codes, "bad-assignment"));
 
         assert_eq!(
             mypy_code.suppression_effect(
@@ -1502,7 +1517,7 @@ x = """
     fn test_parse_ignore_all() {
         fn f(x: &str, ignores: &[(Tool, u32, &[&str])]) {
             assert_eq!(
-                parse_ignore_all(x, &[])
+                parse_ignore_all(&PhysicalLines::new(x), &[])
                     .into_iter()
                     .map(|x| (x.tool, x.comment_line.get(), x.kind))
                     .collect::<Vec<_>>(),
@@ -1592,7 +1607,7 @@ x = """
     fn test_parse_ignore_all_with_docstring() {
         fn f(x: &str, ranges: &[(LineNumber, LineNumber)], ignores: &[(Tool, u32, &[&str])]) {
             assert_eq!(
-                parse_ignore_all(x, ranges)
+                parse_ignore_all(&PhysicalLines::new(x), ranges)
                     .into_iter()
                     .map(|x| (x.tool, x.comment_line.get(), x.kind))
                     .collect::<Vec<_>>(),
@@ -1649,7 +1664,7 @@ x = """
     fn test_misplaced_ignore_errors() {
         fn f(x: &str, expect: &[u32]) {
             assert_eq!(
-                misplaced_ignore_errors(x, &[]),
+                misplaced_ignore_errors(&PhysicalLines::new(x), &[]),
                 expect
                     .iter()
                     .map(|line| LineNumber::new(*line).unwrap())
@@ -1698,7 +1713,7 @@ x = """
     fn test_misplaced_ignore_errors_with_docstring() {
         fn f(x: &str, ranges: &[(LineNumber, LineNumber)], expect: &[u32]) {
             assert_eq!(
-                misplaced_ignore_errors(x, ranges),
+                misplaced_ignore_errors(&PhysicalLines::new(x), ranges),
                 expect
                     .iter()
                     .map(|line| LineNumber::new(*line).unwrap())

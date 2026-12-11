@@ -11,6 +11,8 @@ use std::str::FromStr;
 
 use clap::Parser;
 use pyrefly_config::args::ConfigOverrideArgs;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_util::absolutize::Absolutize as _;
 use pyrefly_util::arc_id::ArcId;
@@ -22,8 +24,6 @@ use crate::commands::check::Handles;
 use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::files::FilesArgs;
 use crate::commands::util::CommandExitStatus;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
 
 #[derive(Debug, Clone)]
 enum MaxFiles {
@@ -86,7 +86,7 @@ pub struct DumpConfigArgs {
 }
 
 impl DumpConfigArgs {
-    pub fn run(
+    pub(crate) fn run(
         self,
         wrapper: Option<ConfigConfigurerWrapper>,
     ) -> anyhow::Result<CommandExitStatus> {
@@ -128,29 +128,14 @@ fn dump_config(
     config_finder.print_errors();
     for (config, files) in configs_to_files.into_iter() {
         let config_env = clap_env("CONFIG");
-        match &config.source {
-            ConfigSource::Synthetic(_) => {
-                println!("Default configuration");
-            }
-            ConfigSource::PythonToolMarker(path)
-            | ConfigSource::Marker(path)
-            | ConfigSource::FailedParse(path) => {
-                println!(
-                    "Default configuration for project root marked by `{}`",
-                    path.display()
-                );
-            }
-            ConfigSource::File(path) => {
-                let config_from = if std::env::var(&config_env)
-                    .is_ok_and(|f| &Path::new(&f).absolutize() == path)
-                {
-                    format!(" (from env {})", config_env)
-                } else {
-                    "".to_owned()
-                };
-                println!("Configuration at `{}`{}", path.display(), config_from);
-            }
-        }
+        let config_from = if let ConfigSource::File(path) = &config.source
+            && std::env::var(&config_env).is_ok_and(|f| &Path::new(&f).absolutize() == path)
+        {
+            format!(" (from env {config_env})")
+        } else {
+            String::new()
+        };
+        println!("{}{config_from}", config.source);
         println!("  Using interpreter: {}", config.interpreters);
         if full {
             println!("  Configuration settings (TOML):");

@@ -1124,3 +1124,121 @@ def f(a: A) -> None:
         assert_type(a.y, int | None)
     "#,
 );
+
+// A path on which the name is `Never` holds on no execution, so the merge after it keeps the
+// facets that the other paths narrowed.
+testcase!(
+    test_merge_with_never_branch_keeps_facets,
+    r#"
+from typing import assert_type
+
+class C:
+    y: int | None
+
+def f(c: C) -> None:
+    if c.y is None:
+        return
+    if c is None:
+        pass
+    assert_type(c.y, int)
+"#,
+);
+
+// An attribute that every branch assigns joins the assigned values, not narrows of its type
+// before the branches, even when the assigned values are `Any`.
+testcase!(
+    test_attribute_assigned_any_in_every_branch,
+    r#"
+from typing import Any, assert_type
+
+def make() -> Any: ...
+
+class Foo:
+    def __init__(self) -> None:
+        self.x = None
+
+    def f(self, c: bool) -> None:
+        if self.x is None:
+            if c:
+                self.x = make()
+            else:
+                self.x = make()
+            assert_type(self.x, Any)
+    "#,
+);
+
+testcase!(
+    test_attribute_assigned_any_in_one_branch,
+    r#"
+from typing import Any, assert_type
+
+def make() -> Any: ...
+
+class Foo:
+    x: int | None
+    y: int | None
+
+    def f(self, c: bool) -> None:
+        if self.x is None and self.y is None:
+            if c:
+                self.x = make()
+            assert_type(self.x, Any | None)
+            # An attribute that no branch assigns keeps its narrow.
+            assert_type(self.y, None)
+    "#,
+);
+
+// A merge inside a branch passes the attributes its branches assigned on to the enclosing merge.
+testcase!(
+    test_attribute_assigned_any_in_nested_branch,
+    r#"
+from typing import Any, assert_type
+
+def make() -> Any: ...
+
+class Foo:
+    x: int | None
+
+    def f(self, c: bool, d: bool) -> None:
+        if self.x is None:
+            if c:
+                if d:
+                    self.x = make()
+                self.x
+            assert_type(self.x, Any | None)
+    "#,
+);
+
+testcase!(
+    test_item_assigned_in_one_branch,
+    r#"
+from typing import Literal, assert_type
+
+def f(d: dict[str, int | None], c: bool) -> None:
+    if d["a"] is None and d["b"] is None:
+        if c:
+            d["a"] = 1
+        assert_type(d["a"], Literal[1] | None)
+        assert_type(d["b"], None)
+    "#,
+);
+
+testcase!(
+    test_attribute_assigned_any_before_break,
+    r#"
+from typing import Any, assert_type
+
+def make() -> Any: ...
+
+class Foo:
+    x: int | None
+
+    def f(self, c: bool) -> None:
+        if self.x is None:
+            for _ in range(3):
+                if c:
+                    self.x = make()
+                    break
+            assert_type(self.x, Any | None)
+    "#,
+);

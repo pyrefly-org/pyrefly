@@ -19,6 +19,7 @@ use dashmap::DashMap;
 use dupe::Dupe;
 use itertools::Itertools;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module::Module;
@@ -30,6 +31,9 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassFields;
+use pyrefly_types::display::LspDisplayMode;
+use pyrefly_types::display::TypeDisplayContext;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
@@ -56,7 +60,6 @@ use ruff_python_ast::Decorator;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprCall;
-use ruff_python_ast::ExprName;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::PySourceType;
@@ -85,10 +88,7 @@ use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyClassSynthesizedFields;
 use crate::binding::binding::KeyDecoratedFunction;
 use crate::binding::binding::KeyTParams;
-use crate::binding::bindings::Bindings;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::ErrorRenderer;
-use crate::module::module_info::ModuleInfo;
 use crate::state::load::FileContents;
 use crate::state::lsp::DefinitionMetadata;
 use crate::state::lsp::FindPreference;
@@ -97,21 +97,15 @@ use crate::state::state::State;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
 use crate::state::state::TransactionTypeEnv;
-use crate::types::display::LspDisplayMode;
-use crate::types::display::TypeDisplayContext;
-use crate::types::env::TypeEnv;
 
-mod type_table;
+pub(crate) mod type_table;
 pub use ruff_python_ast::Decorator as TypeQueryDecorator;
 pub use ruff_python_ast::Expr as TypeQueryExpr;
 pub use ruff_python_ast::Stmt as TypeQueryStmt;
 pub use ruff_python_ast::StmtClassDef as TypeQueryStmtClassDef;
 pub use ruff_python_ast::StmtFunctionDef as TypeQueryStmtFunctionDef;
-pub use type_table::IndexedTypeShapeKind;
-pub use type_table::LocatedTypeTableRef;
-pub use type_table::SerializedTypeTableEntry;
 use type_table::TypeTableBuilder;
-pub use type_table::TypeTableResponseData;
+use type_table::TypeTableResponseData;
 use type_table::located_type_table_refs;
 use type_table::type_to_indexed_shape;
 
@@ -224,7 +218,7 @@ pub struct TypeQueryTiming {
 /// emitted only for value shapes, not for class/type-position shapes.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TypeShapeTrait {
+pub(crate) enum TypeShapeTrait {
     /// A non-partial typed dict value shape.
     TypedDict,
     /// A partial typed dict value shape. This is mutually exclusive with
@@ -236,10 +230,10 @@ pub enum TypeShapeTrait {
 }
 
 /// Thin wrapper around `LinedBuffer::python_ast_range_for_expr` that accepts
-/// a `ModuleInfo` for convenience. Callers with direct access to a
+/// a `Module` for convenience. Callers with direct access to a
 /// `LinedBuffer` can call the method directly.
-pub fn python_ast_range_for_expr(
-    module_info: &ModuleInfo,
+fn python_ast_range_for_expr(
+    module_info: &Module,
     original_range: TextRange,
     expr: &Expr,
     parent_expr: Option<&Expr>,
@@ -397,7 +391,7 @@ struct CalleesWithLocation<'a> {
 }
 
 impl<'a> CalleesWithLocation<'a> {
-    pub fn new(
+    pub(crate) fn new(
         query: &'a Query,
         transaction: Transaction<'a>,
         handle: Handle,
@@ -420,17 +414,12 @@ impl<'a> CalleesWithLocation<'a> {
             let Expr::Name(name) = func else {
                 return None;
             };
-            let bindings = self.answers.bindings();
-            let bound = Key::BoundName(ShortIdentifier::expr_name(name));
-            let key = if bindings.is_valid_key(&bound) {
-                bound
-            } else {
-                Key::Definition(ShortIdentifier::expr_name(name))
-            };
-            bindings
-                .is_valid_key(&key)
-                .then(|| self.answers.get_type_at(bindings.key_to_idx(&key)))
-                .flatten()
+            let idx = self
+                .answers
+                .bindings()
+                .name_idx(ShortIdentifier::expr_name(name))?;
+            self.answers
+                .get_type_at(idx)
                 .filter(|ty| matches!(ty, Type::ClassDef(_)))
         })
     }
@@ -569,16 +558,15 @@ impl<'a> CalleesWithLocation<'a> {
         }
     }
 
-    pub fn process(&self, location: Option<PythonASTRange>) -> Vec<(PythonASTRange, Callee)> {
+    pub(crate) fn process(
+        &self,
+        location: Option<PythonASTRange>,
+    ) -> Vec<(PythonASTRange, Callee)> {
         let mut res = Vec::new();
 
         if let Some(target_location) = location {
             // Helper function to convert line/column to TextSize
-            fn line_col_to_text_size(
-                module_info: &ModuleInfo,
-                line: LineNumber,
-                col: u32,
-            ) -> TextSize {
+            fn line_col_to_text_size(module_info: &Module, line: LineNumber, col: u32) -> TextSize {
                 module_info.lined_buffer().line_index().offset(
                     SourceLocation {
                         line: OneIndexed::new(line.get() as usize).unwrap(),
@@ -1001,7 +989,7 @@ impl<'a> CalleesWithLocation<'a> {
             .sorted_by(|a, b| a.target.cmp(&b.target))
             .collect_vec()
     }
-    pub fn callee_from_type(
+    fn callee_from_type(
         &self,
         ty: &Type,
         call_target: Option<&Expr>,
@@ -1381,7 +1369,8 @@ impl Query {
         })
     }
 
-    pub fn get_type_table_in_file_with_timing(
+    #[cfg(test)]
+    pub(crate) fn get_type_table_in_file_with_timing(
         &self,
         name: ModuleName,
         path: ModulePath,
@@ -1477,7 +1466,7 @@ impl Query {
             e: &Expr,
             parent: Option<&Expr>,
             range: TextRange,
-            module_info: &ModuleInfo,
+            module_info: &Module,
             res: &mut Vec<(PythonASTRange, T)>,
             transform: &F,
             type_shape_context: &TypeShapeContext,
@@ -1500,22 +1489,10 @@ impl Query {
                 timing.located_count += 1;
             }
         }
-        fn try_find_key_for_name(name: &ExprName, bindings: &Bindings) -> Option<Key> {
-            let key = Key::BoundName(ShortIdentifier::expr_name(name));
-            if bindings.is_valid_key(&key) {
-                Some(key)
-            } else if let key = Key::Definition(ShortIdentifier::expr_name(name))
-                && bindings.is_valid_key(&key)
-            {
-                Some(key)
-            } else {
-                None
-            }
-        }
         fn f<T, F>(
             x: &Expr,
             parent: Option<&Expr>,
-            module_info: &ModuleInfo,
+            module_info: &Module,
             answers: &Answers,
             res: &mut Vec<(PythonASTRange, T)>,
             transform: &F,
@@ -1528,8 +1505,8 @@ impl Query {
             let bindings = answers.bindings();
             let range = x.range();
             if let Expr::Name(name) = x
-                && let Some(key) = try_find_key_for_name(name, bindings)
-                && let Some(ty) = answers.get_type_at(bindings.key_to_idx(&key))
+                && let Some(idx) = bindings.name_idx(ShortIdentifier::expr_name(name))
+                && let Some(ty) = answers.get_type_at(idx)
             {
                 add_type(
                     &ty,

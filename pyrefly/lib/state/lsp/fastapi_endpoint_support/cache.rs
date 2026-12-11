@@ -24,9 +24,9 @@ use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 
-use super::EndpointDecoratorSpec;
-use super::association_summary::SourceBindings;
-use super::endpoint_decorator_spec;
+use crate::state::lsp::fastapi_endpoint_support::EndpointDecoratorSpec;
+use crate::state::lsp::fastapi_endpoint_support::association_summary::SourceBindings;
+use crate::state::lsp::fastapi_endpoint_support::endpoint_decorator_spec;
 
 #[derive(Default)]
 pub(crate) struct EndpointModuleCache {
@@ -38,16 +38,16 @@ struct CacheEntry {
     summary: Arc<ModuleSummary>,
 }
 
-pub(super) struct ModuleSummary {
-    pub bindings: SourceBindings,
-    pub routes: Vec<RouteSummary>,
+pub(crate) struct ModuleSummary {
+    pub(crate) bindings: SourceBindings,
+    pub(crate) routes: Vec<RouteSummary>,
 }
 
-pub(super) struct RouteSummary {
-    pub application: TextRange,
-    pub spec: EndpointDecoratorSpec,
-    pub definition_range: TextRange,
-    pub docstring_range: Option<TextRange>,
+pub(crate) struct RouteSummary {
+    pub(crate) application: TextRange,
+    pub(crate) spec: EndpointDecoratorSpec,
+    pub(crate) definition_range: TextRange,
+    pub(crate) docstring_range: Option<TextRange>,
 }
 
 impl EndpointModuleCache {
@@ -127,7 +127,7 @@ mod tests {
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
 
-    use super::EndpointModuleCache;
+    use crate::state::lsp::fastapi_endpoint_support::cache::EndpointModuleCache;
 
     fn module(path: &str, source: &str) -> Module {
         Module::new(

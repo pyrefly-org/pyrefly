@@ -1351,6 +1351,85 @@ def f(cls: type[A]):
 );
 
 testcase!(
+    test_constructor_with_reordered_enclosing_type_parameters,
+    r#"
+from __future__ import annotations
+from typing import Self, assert_type
+
+class Pair[T, U]:
+    def __init__(self, a: T, b: U) -> None:
+        self.a = a
+        self.b = b
+
+    def swapped(self) -> Pair[U, T]:
+        return Pair[U, T](self.b, self.a)
+
+    def inferred(self) -> Pair[U, T]:
+        return Pair(self.b, self.a)
+
+    def wrong(self) -> None:
+        Pair[T, U](self.b, self.a)  # E: not assignable to parameter `a` # E: not assignable to parameter `b`
+
+    def through_type(self, ctor: type[Pair[U, T]]) -> Pair[U, T]:
+        ctor(self.a, self.b)  # E: not assignable to parameter `a` # E: not assignable to parameter `b`
+        return ctor(self.b, self.a)
+
+    def through_self(self) -> Self:
+        return type(self)(self.a, self.b)
+
+class NoInit[T, U]:
+    def swapped(self) -> NoInit[U, T]:
+        return NoInit[U, T]()
+
+assert_type(Pair[int, str](1, "s"), Pair[int, str])
+assert_type(Pair(1, "s"), Pair[int, str])
+
+class ViaNew[T, U]:
+    def __new__(cls, a: T, b: U) -> Self:
+        return super().__new__(cls)
+
+    def swapped(self, a: T, b: U) -> ViaNew[U, T]:
+        result = ViaNew[U, T](b, a)
+        assert_type(result, ViaNew[U, T])
+        return result
+
+ViaNew[int, str](1, "s", None)  # E: Expected 2 positional arguments, got 3
+
+class Factory[T, U]:
+    def __new__(cls, a: T, b: U) -> tuple[T, U]:
+        return a, b
+
+    @staticmethod
+    def swapped(a: T, b: U) -> tuple[U, T]:
+        return assert_type(Factory[U, T](b, a), tuple[U, T])
+
+"#,
+);
+
+testcase!(
+    test_member_self_with_reordered_type_arguments,
+    r#"
+from __future__ import annotations
+from typing import Self, assert_type
+
+class Receiver[T, U]:
+    def accept(self, other: Self) -> Self:
+        return other
+
+    def swapped(self, target: Receiver[U, T]) -> Receiver[U, T]:
+        return assert_type(target.accept(target), Receiver[U, T])
+
+class Box[T]:
+    def select(self, value: T) -> T:
+        return value
+
+class Outer:
+    def through_box(self, box: Box[Self]) -> Self:
+        return assert_type(box.select(self), Self)
+"#,
+);
+
+testcase!(
     test_object_new_with_generics,
     r#"
 from typing import assert_type

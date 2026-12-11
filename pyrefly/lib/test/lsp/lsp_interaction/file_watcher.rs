@@ -33,9 +33,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::test::lsp::lsp_interaction::util::get_test_files_root;
 #[cfg(unix)]
 use crate::test::python_env::TestVenv;
+use crate::test::util::get_test_files_root;
 
 fn path_to_lsp_glob(path: &Path) -> String {
     path.to_string_lossy().replace(MAIN_SEPARATOR, "/")
@@ -44,7 +44,7 @@ fn path_to_lsp_glob(path: &Path) -> String {
 /// Consume the next watched-files registration request and return its ID and glob
 /// patterns. Fails if the server sends an unregistration instead, so tests can assert
 /// that exact watchers are never unregistered.
-pub fn expect_watched_files(
+fn expect_watched_files(
     interaction: &LspInteraction,
 ) -> Result<(String, HashSet<String>), LspMessageError> {
     let params: RegistrationParams = interaction.client.expect_message(

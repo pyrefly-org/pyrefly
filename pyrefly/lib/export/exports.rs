@@ -15,6 +15,7 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::docstring::Docstring;
 use pyrefly_python::dunder;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
@@ -33,7 +34,6 @@ use crate::export::definitions::DunderAllKind;
 use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
 use crate::export::symbols::FlatSymbols;
-use crate::module::module_info::ModuleInfo;
 use crate::state::loader::FindingOrError;
 use crate::state::pytest::PytestFixtureDefinition;
 use crate::state::pytest::collect_pytest_fixture_definitions;
@@ -41,7 +41,7 @@ use crate::state::state::ModuleChanges;
 
 /// Find the exports of a given module. Beware: these APIs record dependencies between modules during lookups. Using the
 /// wrong API can lead to invalidation bugs.
-pub trait LookupExport {
+pub(crate) trait LookupExport {
     /// Check if a specific export exists in a module. Records a dependency on `name` from `module` regardless of if it exists.
     fn export_exists(&self, module: ModuleName, name: &Name) -> bool;
 
@@ -80,44 +80,41 @@ pub trait LookupExport {
     /// Check if an export is a special export. Records a dependency on `name` from `module` regardless of if it exists.
     fn is_special_export(&self, module: ModuleName, name: &Name) -> Option<SpecialExport>;
 
-    /// Get the docstring range for an export. Records a dependency on `name` from `module` regardless of if it exists.
-    fn docstring_range(&self, module: ModuleName, name: &Name) -> Option<TextRange>;
-
     /// Get where an export originates. Records a dependency on `name` from `module` regardless of if it exists.
     fn export_origin(&self, module: ModuleName, name: &Name) -> ExportOrigin;
 }
 
 /// Result of checking whether an export is `Final`, including the defining module and name
 /// found by following re-export chains.
-pub struct ExportOrigin {
+pub(crate) struct ExportOrigin {
     /// The module and name where the export is ultimately defined.
-    pub origin: (ModuleName, Name),
-    pub is_final: bool,
+    pub(crate) origin: (ModuleName, Name),
+    pub(crate) is_final: bool,
     /// Whether the export is `Final` with a declared type rather than an inferred one.
-    pub final_has_declared_type: bool,
+    pub(crate) final_has_declared_type: bool,
     /// Whether some module on the way to the export defines or imports the name inside an `if`
     /// whose tests depend on the environment, so another configuration may export another value.
-    pub defined_under_environment: bool,
+    pub(crate) defined_under_environment: bool,
     /// Whether the chain ends at a definition, rather than at an imported module, a submodule,
     /// or nothing. Only a definition can hold a value that another module chose, such as a
     /// module.
-    pub ends_at_definition: bool,
+    pub(crate) ends_at_definition: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct Export {
-    pub location: TextRange,
-    pub symbol_kind: Option<SymbolKind>,
-    pub doc_ranges: DocRanges,
-    pub deprecation: Option<Deprecation>,
+pub(crate) struct Export {
+    pub(crate) location: TextRange,
+    pub(crate) symbol_kind: Option<SymbolKind>,
+    pub(crate) doc_ranges: DocRanges,
+    pub(crate) deprecation: Option<Deprecation>,
     /// Whether the exported symbol is marked with the `Final` special form.
-    pub is_final: bool,
-    pub special_export: Option<SpecialExport>,
+    pub(crate) is_final: bool,
+    pub(crate) special_export: Option<SpecialExport>,
 }
 
 /// Where is this export defined?
 #[derive(Debug, Clone)]
-pub enum ExportLocation {
+pub(crate) enum ExportLocation {
     /// This export is defined in this module.
     ThisModule(Export),
     /// Export from another module ModuleName. If it's aliased, the old name (before the alias) is provided.
@@ -125,7 +122,7 @@ pub enum ExportLocation {
 }
 
 #[derive(Debug)]
-pub struct Exports {
+pub(crate) struct Exports {
     module_name: ModuleName,
     is_init: bool,
     /// The underlying definitions.
@@ -176,9 +173,9 @@ impl Display for Exports {
 impl Exports {
     /// When `build_symbols` is true, retain the flat table of supported source
     /// declarations used by IDE symbol features; exports are always built.
-    pub fn new(
+    pub(crate) fn new(
         x: &[Stmt],
-        module_info: &ModuleInfo,
+        module_info: &Module,
         sys_info: SysInfo,
         build_symbols: bool,
     ) -> Self {
@@ -186,6 +183,7 @@ impl Exports {
             x,
             module_info.name(),
             module_info.path().is_init(),
+            true,
             sys_info,
         );
         let mut declaration_docstrings = SmallMap::new();
@@ -238,6 +236,12 @@ impl Exports {
         self.declaration_docstrings.get(&definition_range).copied()
     }
 
+    /// The range of the name that defines `name` in this module, such as `y` in
+    /// `from m import x as y`.
+    pub(crate) fn definition_range(&self, name: &Name) -> Option<TextRange> {
+        Some(self.definitions.definitions.get(name)?.range)
+    }
+
     /// Look up a fixture import by its Python name without resolving unrelated imports.
     /// An explicit fixture name on a differently named imported function is not discoverable
     /// from this module's metadata; discovering it would require inspecting other imports.
@@ -252,12 +256,12 @@ impl Exports {
     }
 
     /// The flat symbol table, if one was built for this module.
-    pub fn symbols(&self) -> Option<&FlatSymbols> {
+    pub(crate) fn symbols(&self) -> Option<&FlatSymbols> {
         self.symbols.as_ref()
     }
 
     /// What symbols will I get if I do `from <this_module> import *`?
-    pub fn wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
+    pub(crate) fn wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
             let mut result = SmallSet::new();
             for x in &self.definitions.dunder_all.entries {
@@ -314,7 +318,7 @@ impl Exports {
     ///   Sets the wildcard flag. Only checked if the old wildcard was previously
     ///   forced (meaning some rdep depends on it); if not, no rdep can be
     ///   affected by wildcard changes.
-    pub fn changed_exports(
+    pub(crate) fn changed_exports(
         &self,
         other: &Exports,
         lookup: &dyn LookupExport,
@@ -423,12 +427,12 @@ impl Exports {
     }
 
     /// Get the docstring for this module.
-    pub fn docstring_range(&self) -> Option<TextRange> {
+    pub(crate) fn docstring_range(&self) -> Option<TextRange> {
         self.docstring_range
     }
 
     /// If `position` is inside a user-specified `__all__` string entry, return its range and name.
-    pub fn dunder_all_name_at(&self, position: TextSize) -> Option<(TextRange, Name)> {
+    pub(crate) fn dunder_all_name_at(&self, position: TextSize) -> Option<(TextRange, Name)> {
         self.dunder_all_names().find_map(|(range, name, _)| {
             range
                 .contains_inclusive(position)
@@ -437,7 +441,9 @@ impl Exports {
     }
 
     /// Return expression ranges, names, and content ranges from a user-specified `__all__`.
-    pub fn dunder_all_names(&self) -> impl Iterator<Item = (TextRange, &Name, Option<TextRange>)> {
+    pub(crate) fn dunder_all_names(
+        &self,
+    ) -> impl Iterator<Item = (TextRange, &Name, Option<TextRange>)> {
         let entries = if self.definitions.dunder_all.kind == DunderAllKind::Specified {
             self.definitions.dunder_all.entries.as_slice()
         } else {
@@ -454,27 +460,27 @@ impl Exports {
 
     /// Whether `name` is defined in this module as a `Final` whose type is declared rather than
     /// inferred, as `FinalName::has_declared_type` describes.
-    pub fn final_has_declared_type(&self, name: &Name) -> bool {
+    pub(crate) fn final_has_declared_type(&self, name: &Name) -> bool {
         self.definitions
             .final_names
             .get(name)
             .is_some_and(|final_name| final_name.has_declared_type)
     }
 
-    /// Whether `name` is bound to a module by `import x`. An `import x as name` is recorded the
-    /// same way as `from x import x as name`, so it is followed like any other import.
-    pub fn imports_module(&self, name: &Name) -> bool {
-        self.definitions
-            .definitions
-            .get(name)
-            .is_some_and(|definition| matches!(definition.style, DefinitionStyle::ImportModule(_)))
+    /// The module that `import x`, `import x.y` or `import x as name` binds to `name`.
+    pub(crate) fn imported_module(&self, name: &Name) -> Option<ModuleName> {
+        match self.definitions.definitions.get(name)?.style {
+            DefinitionStyle::ImportModule(_) => Some(ModuleName::from_name(name)),
+            DefinitionStyle::ImportModuleAs(module) => Some(module),
+            _ => None,
+        }
     }
 
     /// The names that this module, or a star import of it, may bind differently under another
     /// configuration: those it defines, imports or star-imports inside an `if` whose tests depend
     /// on the environment, including in a suite this configuration rules out, and those that the
     /// modules it star-imports may bind differently.
-    pub fn environment_wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
+    pub(crate) fn environment_wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
             let mut names = self.definitions.environment_names.clone();
             for module in &self.definitions.environment_import_all {
@@ -492,14 +498,14 @@ impl Exports {
         self.environment_wildcard.calculate(f).unwrap_or_default()
     }
 
-    pub fn is_submodule_imported_implicitly(&self, name: &Name) -> bool {
+    pub(crate) fn is_submodule_imported_implicitly(&self, name: &Name) -> bool {
         self.definitions
             .implicitly_imported_submodules
             .contains(name)
     }
 
     /// Returns the entries in a user-defined `__all__`, or `None` if `__all__` was not present.
-    pub fn explicit_dunder_all_names(&self) -> Option<&SmallSet<Name>> {
+    pub(crate) fn explicit_dunder_all_names(&self) -> Option<&SmallSet<Name>> {
         self.explicit_dunder_all_names.as_ref()
     }
 
@@ -527,7 +533,7 @@ impl Exports {
     }
 
     // Returns statically known entries in an unresolvable `__all__`.
-    pub fn get_partially_known_dunder_all(definitions: &Definitions) -> SmallSet<Name> {
+    pub(crate) fn get_partially_known_dunder_all(definitions: &Definitions) -> SmallSet<Name> {
         let mut names = SmallSet::new();
 
         if !matches!(definitions.dunder_all.kind, DunderAllKind::Unresolvable(_)) {
@@ -552,7 +558,10 @@ impl Exports {
     /// Returns entries in `__all__` that don't exist in the module's definitions.
     /// Only validates explicitly user-defined `__all__` entries, not synthesized ones.
     /// Returns a vector of (range, name) tuples for invalid entries.
-    pub fn invalid_dunder_all_entries(&self, lookup: &dyn LookupExport) -> Vec<(TextRange, Name)> {
+    pub(crate) fn invalid_dunder_all_entries(
+        &self,
+        lookup: &dyn LookupExport,
+    ) -> Vec<(TextRange, Name)> {
         // Only validate if __all__ was explicitly defined and resolvable
         if self.definitions.dunder_all.kind != DunderAllKind::Specified {
             return Vec::new();
@@ -594,7 +603,7 @@ impl Exports {
         invalid
     }
 
-    pub fn exports(&self, lookup: &dyn LookupExport) -> Arc<SmallMap<Name, ExportLocation>> {
+    pub(crate) fn exports(&self, lookup: &dyn LookupExport) -> Arc<SmallMap<Name, ExportLocation>> {
         let f = || {
             let mut result: SmallMap<Name, ExportLocation> = SmallMap::new();
             for (name, definition) in self.definitions.definitions.iter_hashed() {
@@ -628,7 +637,7 @@ impl Exports {
                     // The final location is this module in several edge cases that can occur analyzing invalid code:
                     // - An invalid import
                     // - A variable defined only by a `del` statement but never initialized
-                    // - A mutable capture at the top-level
+                    // - A `nonlocal` statement at the top-level
                     DefinitionStyle::ImportInvalidRelative
                     | DefinitionStyle::Delete
                     | DefinitionStyle::MutableCapture(..) => ExportLocation::ThisModule(Export {
@@ -649,6 +658,11 @@ impl Exports {
                     }),
                     DefinitionStyle::ImportAs(from, name) => {
                         ExportLocation::OtherModule(*from, Some(name.clone()))
+                    }
+                    // Like `import x`, this leads to the name of the module inside the module.
+                    // Code that resolves the module itself uses `imported_module`.
+                    DefinitionStyle::ImportModuleAs(from) => {
+                        ExportLocation::OtherModule(*from, Some(Name::new(from.as_str())))
                     }
                     DefinitionStyle::ImportAsEq(from)
                     | DefinitionStyle::Import(from)
@@ -691,7 +705,7 @@ impl Exports {
     }
 
     /// Returns true if `name` appears in the statically known part of an explicit `__all__`.
-    pub fn is_dunder_all_export(&self, name: &Name) -> bool {
+    pub(crate) fn is_dunder_all_export(&self, name: &Name) -> bool {
         self.partially_known_dunder_all.contains(name)
             || self
                 .explicit_dunder_all_names
@@ -700,7 +714,11 @@ impl Exports {
     }
 
     /// Get an export whose bound name is private in this module's namespace.
-    pub fn private_export(&self, name: &Name, lookup: &dyn LookupExport) -> Option<ExportLocation> {
+    pub(crate) fn private_export(
+        &self,
+        name: &Name,
+        lookup: &dyn LookupExport,
+    ) -> Option<ExportLocation> {
         if !(Ast::is_protected_attr(name) || Ast::is_mangled_attr(name))
             || self.is_dunder_all_export(name)
             || (self.definitions.dunder_all.kind == DunderAllKind::Specified
@@ -711,7 +729,7 @@ impl Exports {
         self.exports(lookup).get(name).cloned()
     }
 
-    pub fn is_explicit_reexport(&self, name: &Name) -> bool {
+    pub(crate) fn is_explicit_reexport(&self, name: &Name) -> bool {
         self.definitions
             .definitions
             .get(name)
@@ -724,7 +742,7 @@ impl Exports {
     /// Per the typing spec such names are not part of the module's public interface.
     /// Names defined locally, redundantly aliased (`as` same-name), or introduced
     /// via a wildcard import are not implicit re-exports.
-    pub fn is_implicit_reexport(&self, name: &Name) -> bool {
+    pub(crate) fn is_implicit_reexport(&self, name: &Name) -> bool {
         if self.is_dunder_all_export(name) {
             return false;
         }
@@ -737,13 +755,13 @@ impl Exports {
                 DefinitionStyle::Import(from) | DefinitionStyle::ImportAs(from, _) => {
                     !(self.is_init && *from == self.module_name)
                 }
-                DefinitionStyle::ImportModule(_) => true,
+                DefinitionStyle::ImportModule(_) | DefinitionStyle::ImportModuleAs(_) => true,
                 _ => false,
             })
     }
 
     /// Returns the range of the unresolvable `__all__` RHS, if applicable.
-    pub fn unresolvable_dunder_all_range(&self) -> Option<TextRange> {
+    pub(crate) fn unresolvable_dunder_all_range(&self) -> Option<TextRange> {
         match self.definitions.dunder_all.kind {
             DunderAllKind::Unresolvable(range) => Some(range),
             _ => None,
@@ -809,10 +827,6 @@ mod tests {
             self.get(&module)?.private_export(name, self)
         }
 
-        fn docstring_range(&self, _module: ModuleName, _name: &Name) -> Option<TextRange> {
-            None
-        }
-
         fn is_special_export(&self, _module: ModuleName, _name: &Name) -> Option<SpecialExport> {
             None
         }
@@ -839,7 +853,7 @@ mod tests {
         } else {
             "foo.py"
         }));
-        let module_info = ModuleInfo::new(
+        let module_info = Module::new(
             ModuleName::from_str("foo"),
             path,
             Arc::new(contents.to_owned()),
@@ -855,7 +869,7 @@ mod tests {
     #[test]
     fn test_build_symbols_gate() {
         let ast = Ast::parse("class C:\n  def method(self): pass\n", PySourceType::Python).0;
-        let module_info = ModuleInfo::new(
+        let module_info = Module::new(
             ModuleName::from_str("foo"),
             ModulePath::filesystem(PathBuf::from("foo.py")),
             Arc::new("class C:\n  def method(self): pass\n".to_owned()),

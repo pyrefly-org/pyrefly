@@ -40,7 +40,7 @@ static LITERAL_BYTES_MAX_SIZE: usize = 4096;
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct Literal {
     pub value: Lit,
-    pub style: LitStyle,
+    pub(crate) style: LitStyle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -281,7 +281,7 @@ impl Lit {
 
     /// Writes the escaped string representation directly to a formatter.
     /// This avoids allocating intermediate strings for each character.
-    pub fn write_escaped(
+    fn write_escaped(
         &self,
         f: &mut impl fmt::Write,
         use_single_quotes_for_string: bool,

@@ -38,6 +38,7 @@ use pyrefly_types::callable::Required;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::display::LspDisplayMode;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDefId;
 use pyrefly_types::type_var::Variance;
 use pyrefly_types::types::Type;
@@ -82,39 +83,38 @@ use crate::state::lsp::IdentifierWithContext;
 use crate::state::lsp::attribute_symbol_kind_from_type;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
-use crate::types::env::TypeEnv;
 
 /// Matches Sphinx cross-references like `:meth:`target``, `:class:`MyClass``, etc.
 /// The role name is captured but ignored — all roles resolve uniformly.
 static SPHINX_REFERENCE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r":([a-zA-Z0-9_-]+):`([^`]+)`").expect("invalid regex"));
 
-pub struct HoverValue {
-    pub kind: Option<SymbolKind>,
-    pub name: Option<String>,
-    pub type_: Type,
-    pub range: Option<Range>,
-    pub docstring: Option<Docstring>,
-    pub parameter_docs: Vec<(String, String)>,
-    pub property_accessors: Option<String>,
-    pub type_sources: Vec<String>,
-    pub display: Option<String>,
-    pub show_go_to_links: bool,
+struct HoverValue {
+    pub(crate) kind: Option<SymbolKind>,
+    pub(crate) name: Option<String>,
+    pub(crate) type_: Type,
+    pub(crate) range: Option<Range>,
+    pub(crate) docstring: Option<Docstring>,
+    pub(crate) parameter_docs: Vec<(String, String)>,
+    pub(crate) property_accessors: Option<String>,
+    pub(crate) type_sources: Vec<String>,
+    pub(crate) display: Option<String>,
+    pub(crate) show_go_to_links: bool,
 }
 
 /// Hover contents and whether another verbosity request can reveal more detail.
 ///
 /// Hover verbosity currently has two states: named nested unions or fully expanded unions.
-pub struct HoverResult {
-    pub hover: Hover,
-    pub can_increase_verbosity: bool,
+pub(crate) struct HoverResult {
+    pub(crate) hover: Hover,
+    pub(crate) can_increase_verbosity: bool,
 }
 
 /// Display knobs for a hover request. `verbosity_level > 0` expands named nested unions.
 #[derive(Debug, Clone, Copy)]
-pub struct HoverOptions {
-    pub show_go_to_links: bool,
-    pub verbosity_level: usize,
+pub(crate) struct HoverOptions {
+    pub(crate) show_go_to_links: bool,
+    pub(crate) verbosity_level: usize,
 }
 
 /// Hover qualifies the module of a value's type, but not of a signature, where a
@@ -254,7 +254,7 @@ impl HoverValue {
         Some(url.to_string())
     }
 
-    pub fn format(&self, transaction: &Transaction, handle: &Handle) -> Hover {
+    pub(crate) fn format(&self, transaction: &Transaction, handle: &Handle) -> Hover {
         let type_env = transaction.type_env(handle);
         let docstring_formatted = match &self.docstring {
             Some(docstring) => {
@@ -565,8 +565,7 @@ fn docstring_for_class_object_type(
         },
         _ => return None,
     };
-    let definition_handle =
-        transaction.imported_handle(handle, qname.module_name(), qname.module_path().dupe());
+    let definition_handle = transaction.imported_handle(handle, qname.module().key());
     let module = transaction.get_module_info(&definition_handle)?;
     // Exported classes retain their docstring range after their AST is evicted.
     let range = if let Some(ExportLocation::ThisModule(export)) =
@@ -1499,8 +1498,7 @@ pub(crate) fn func_def_doc_ranges(
 ) -> Option<(DocRanges, Module)> {
     let env = transaction.type_env(handle);
     let qname = &func_id.def(&env).qname;
-    let definition_handle =
-        transaction.imported_handle(handle, qname.module_name(), qname.module_path().dupe());
+    let definition_handle = transaction.imported_handle(handle, qname.module().key());
     let module = transaction.get_module_info(&definition_handle)?;
     let ast = transaction.get_ast_or_parse_module(handle, &module);
     let function = Ast::locate_node(ast.as_ref(), qname.range().start())
@@ -1622,7 +1620,7 @@ fn inherited_method_docstring(
     })
 }
 
-pub fn get_hover(
+pub(crate) fn get_hover(
     transaction: &Transaction<'_>,
     handle: &Handle,
     position: TextSize,
@@ -1671,7 +1669,7 @@ fn resolve_property_accessors(
 }
 
 /// Build hover contents and report whether the compact type display can be expanded.
-pub fn get_hover_with_verbosity(
+pub(crate) fn get_hover_with_verbosity(
     transaction: &Transaction<'_>,
     handle: &Handle,
     position: TextSize,

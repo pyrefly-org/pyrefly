@@ -6,16 +6,14 @@
  */
 
 use pyrefly_build::handle::Handle;
-pub use pyrefly_glean_schema::report::glean::facts;
-pub use pyrefly_glean_schema::report::glean::schema;
 
 use crate::state::state::Transaction;
 
-pub mod convert;
+pub(crate) mod convert;
 
-pub use convert::GleanNaming;
+use convert::GleanNaming;
 
-pub fn glean(
+pub(crate) fn glean(
     transaction: &Transaction,
     handle: &Handle,
     ownership: bool,
@@ -395,7 +393,8 @@ class Colour(StrEnum):
 
 #[test]
 fn ownership_test() {
-    use crate::report::glean::facts::GleanEntry;
+    use pyrefly_glean_schema::report::glean::facts::GleanEntry;
+
     use crate::state::require::Require;
     use crate::test::util::mk_multi_file_state_assert_no_errors;
 

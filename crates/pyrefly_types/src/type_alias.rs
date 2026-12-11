@@ -57,7 +57,7 @@ pub enum TypeAliasStyle {
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct TypeAlias {
     pub name: Box<Name>,
-    /// The expression type retains explicit class specialization for value access.
+    /// The expression type retains runtime alias information for value access.
     ty: Box<Type>,
     pub style: TypeAliasStyle,
 }
@@ -89,6 +89,7 @@ impl TypeAlias {
     pub fn as_type(&self) -> Type {
         match self.ty.as_ref() {
             Type::SpecializedClassDef(cls) => Type::type_of(Type::ClassType(cls.clone())),
+            Type::LiteralAlias(inner) => Type::type_of((**inner).clone()),
             ty => ty.clone(),
         }
     }
@@ -102,7 +103,7 @@ impl TypeAlias {
         &mut self.ty
     }
 
-    pub fn fmt_with_type<O: TypeOutput>(
+    pub(crate) fn fmt_with_type<O: TypeOutput>(
         &self,
         output: &mut O,
         write_type: &impl Fn(&Type, &mut O) -> fmt::Result,
@@ -172,10 +173,9 @@ impl TypeAliasIndex {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub enum TypeAliasData {
-    /// A recursive reference to a type alias. E.g., when resolving `type X = int | list[X]`,
-    /// the `X` in `list[X]` is represented as a `Ref`. This does not store the actual value of the
-    /// alias (i.e., the type of the `int | list[X]` expression). The value has to be looked up
-    /// using the module and type alias index.
+    /// A reference to the raw alias body, identified by its module and index.
+    /// References survive expansion when recursive (e.g. `X` in `type X = int | list[X]`)
+    /// or when retaining a compact boundary in a validated fixed-tuple graph.
     Ref(TypeAliasRef),
     /// The value of a type alias - e.g., for `type X = int | list[X]`, this stores
     /// `type[int | list[X]]`.
@@ -218,7 +218,7 @@ impl TypeAliasDef {
 
 /// Type aliases order as classes and functions do: by name, then by module, then by path in the
 /// module (see `cmp_defs`). Neither positions nor hashes are compared.
-pub fn cmp_type_aliases(
+pub(crate) fn cmp_type_aliases(
     env: &dyn TypeEnv,
     x: (ModuleKey, TypeAliasIndex),
     y: (ModuleKey, TypeAliasIndex),
@@ -248,6 +248,8 @@ pub struct TypeAliasRef {
     /// specialize this `Forall` with `[str, V]`, we end up with
     /// `Type::TypeAlias(TypeAliasData::Ref(name=X, args=[str, V]))`.
     pub args: Option<TArgs>,
+    /// A reference retained from a validated acyclic fixed-tuple graph.
+    pub compact_tuple: bool,
     pub module_name: ModuleName,
     pub module_path: ModulePath,
     pub index: TypeAliasIndex,
@@ -263,6 +265,7 @@ impl TypeOrd for TypeAliasRef {
             (other.module_key(), other.index),
         )
         .then_with(|| self.args.type_cmp(&other.args, ctx))
+        .then_with(|| self.compact_tuple.cmp(&other.compact_tuple))
     }
 }
 

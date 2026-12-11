@@ -72,7 +72,7 @@ impl IntTuple {
     /// Materialize gradual dimensions and rank in place (see `Int::materialize`).
     /// The `Unpacked` middle is a `Type` and is materialized by the generic
     /// `Type::materialize` traversal that recurses into it.
-    pub fn materialize(&mut self) {
+    pub(crate) fn materialize(&mut self) {
         match &mut self.0 {
             IntTupleRepr::Concrete(dims) => dims.iter_mut().for_each(Int::materialize),
             gradual @ IntTupleRepr::Gradual => {
@@ -470,31 +470,10 @@ impl IntTuple {
         )
     }
 
-    pub fn rank(&self) -> usize {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) => dims.len(),
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => {
-                // For unpacked shapes, rank is unknown at parse time
-                // This should not be called for variadic shapes
-                panic!("Cannot determine rank of variadic tensor shape")
-            }
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         match &self.0 {
             IntTupleRepr::Concrete(dims) => dims.is_empty(),
             IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => false,
-        }
-    }
-
-    /// Get a slice of dimensions (only valid for concrete shapes)
-    pub fn dims_slice(&self) -> &[Int] {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) => dims,
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => {
-                panic!("Cannot get dims_slice for variadic tensor shape")
-            }
         }
     }
 
@@ -504,103 +483,6 @@ impl IntTuple {
             IntTupleRepr::Concrete(dims) => Some(dims),
             IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => None,
         }
-    }
-
-    /// Get a mutable reference to concrete dims (for meta-shape operations)
-    /// Panics if called on Unpacked shape
-    pub fn dims_mut(&mut self) -> &mut Vec<Int> {
-        match &mut self.0 {
-            IntTupleRepr::Concrete(dims) => dims,
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => {
-                panic!("Cannot get mutable dims for variadic tensor shape")
-            }
-        }
-    }
-
-    /// Get dims as a Vec for concrete shapes, panics for unpacked
-    /// This is used by meta-shape code that doesn't support variadic shapes yet
-    pub fn dims(&self) -> &Vec<Int> {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) => dims,
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => {
-                panic!("Meta-shape operations do not yet support variadic tensor shapes")
-            }
-        }
-    }
-
-    /// Check if all dimensions are literal (concrete integers)
-    /// Returns false for variadic shapes
-    pub fn all_literal(&self) -> bool {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) => dims.iter().all(|dim| matches!(dim, Int::Literal(_))),
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => false,
-        }
-    }
-
-    /// Extract literal dimension values if all are literal
-    /// Returns None for variadic shapes
-    pub fn as_literals(&self) -> Option<Vec<i64>> {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) if self.all_literal() => Some(
-                dims.iter()
-                    .map(|dim| match dim {
-                        Int::Literal(n) => *n,
-                        _ => unreachable!("all_literal checked every concrete dimension"),
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        }
-    }
-
-    /// Get a dimension by index (only for concrete shapes)
-    pub fn get_dim(&self, index: usize) -> Type {
-        match &self.0 {
-            IntTupleRepr::Concrete(dims) => dim_to_type(dims.get(index).unwrap()),
-            IntTupleRepr::Gradual | IntTupleRepr::Unpacked { .. } => {
-                panic!("Cannot get dimension by index for variadic tensor shape")
-            }
-        }
-    }
-
-    /// Normalize a dimension index to handle negative indices
-    ///
-    /// Negative indices count from the end: -1 is the last dimension, -2 is second-to-last, etc.
-    /// Returns an error if the index is out of range.
-    pub fn normalize_dim(&self, dim: i64) -> Result<usize, ShapeError> {
-        // Check for variadic shape first - cannot normalize dims for unpacked shapes
-        if !matches!(self.0, IntTupleRepr::Concrete(_)) {
-            return Err(ShapeError::InvalidDimension {
-                value: dim,
-                reason: "Cannot normalize dimension index for variadic tensor shape".to_owned(),
-            });
-        }
-
-        let rank = self.rank() as i64;
-
-        if rank == 0 {
-            return Err(ShapeError::InvalidDimension {
-                value: dim,
-                reason: "Cannot normalize dimension for scalar tensor (rank 0)".to_owned(),
-            });
-        }
-
-        let normalized = if dim < 0 { rank + dim } else { dim };
-
-        if normalized < 0 || normalized >= rank {
-            return Err(ShapeError::InvalidDimension {
-                value: dim,
-                reason: format!(
-                    "Dimension {} out of range for tensor with rank {} (valid range: {} to {})",
-                    dim,
-                    rank,
-                    -rank,
-                    rank - 1
-                ),
-            });
-        }
-
-        Ok(normalized as usize)
     }
 }
 
@@ -946,29 +828,6 @@ fn unbounded_middle_element_to_dim(elt: &Type, env: &dyn TypeEnv) -> Int {
     }
 }
 
-/// Convert a projected tuple-carrier shape back to the class type argument.
-///
-/// A tuple-carrier `TypeVar` represents the whole shape tuple, so `ndarray[S,
-/// DType]` projects to `Unpacked([], S, [])` but must round-trip back to `S`,
-/// not `tuple[*S]`.
-pub fn shape_to_tuple_carrier_arg(shape: &IntTuple, env: &dyn TypeEnv) -> Type {
-    match shape.view() {
-        IntTupleView::Unpacked {
-            prefix,
-            middle,
-            suffix,
-        } => {
-            if prefix.is_empty() && suffix.is_empty() && is_tuple_carrier_shape_middle(middle, env)
-            {
-                middle.clone()
-            } else {
-                shape_to_tuple_carrier(shape)
-            }
-        }
-        _ => shape_to_tuple_carrier(shape),
-    }
-}
-
 /// Convert a tuple-carrier `Type` into an `IntTuple`.
 ///
 /// Returns `None` when the carrier is not a tuple or contains an element that is
@@ -1106,16 +965,16 @@ fn is_shapeless(shape: &IntTuple) -> bool {
 }
 
 /// Library-specific scalar and empty-axis conventions for reductions.
-pub struct AxisReductionPolicy {
-    pub empty_means_all: bool,
-    pub scalar_axis_ok: bool,
-    pub scalar_tuple_axis_ok: bool,
-    pub invalid_axis_message: &'static str,
-    pub duplicate_axis_message: &'static str,
+pub(crate) struct AxisReductionPolicy {
+    pub(crate) empty_means_all: bool,
+    pub(crate) scalar_axis_ok: bool,
+    pub(crate) scalar_tuple_axis_ok: bool,
+    pub(crate) invalid_axis_message: &'static str,
+    pub(crate) duplicate_axis_message: &'static str,
 }
 
 /// Compute an axis reduction, retaining fixed dimensions around a symbolic-rank middle.
-pub fn reduce_axis_shape(
+pub(crate) fn reduce_axis_shape(
     shape: &IntTuple,
     axes: Option<&[i64]>,
     keepdims: bool,
@@ -1245,7 +1104,7 @@ pub fn reduce_axis_shape(
 ///    - unpacked + unpacked → if same TypeVarTuple with no extra suffix, broadcast prefixes;
 ///      if either is gradual, shapeless; otherwise error
 /// 3. Assemble result from step 2 output + broadcast suffix.
-pub fn broadcast_shapes(
+pub(crate) fn broadcast_shapes(
     a: &IntTuple,
     b: &IntTuple,
     env: &dyn TypeEnv,
@@ -1555,8 +1414,8 @@ mod tests {
     use crate::shaped_array::product_canonicalization_term_count;
     use crate::shaped_array::product_factor_is_definitely_one;
     use crate::shaped_array::shape_to_tuple_carrier;
-    use crate::shaped_array::shape_to_tuple_carrier_arg;
     use crate::shaped_array::tuple_carrier_to_shape;
+    use crate::shaped_array::type_to_dim;
     use crate::test_type_env::TestTypeEnv;
     use crate::test_type_env::test_decl;
     use crate::test_type_env::test_module_key;
@@ -1735,7 +1594,7 @@ mod tests {
         let ordinary = Type::Quantified(Box::new(fake_tparam("T", QuantifiedKind::TypeVar)));
         let invalid = Type::Int(Int::add(size(1), ordinary, env));
 
-        assert_eq!(super::type_to_dim(&invalid, env), None);
+        assert_eq!(type_to_dim(&invalid, env), None);
     }
 
     #[test]
@@ -1743,7 +1602,7 @@ mod tests {
         let env = &TestTypeEnv::new();
         let symbolic_var = Type::Int(Int::Symbolic(Box::new(Type::Var(Var::ZERO))));
         assert_eq!(
-            super::type_to_dim(&symbolic_var, env),
+            type_to_dim(&symbolic_var, env),
             Some(Int::Symbolic(Box::new(Type::Var(Var::ZERO))))
         );
 
@@ -1751,7 +1610,7 @@ mod tests {
             Type::Var(Var::ZERO),
         ))))));
         assert_eq!(
-            super::type_to_dim(&nested, env),
+            type_to_dim(&nested, env),
             Some(Int::Symbolic(Box::new(Type::Int(Int::Symbolic(Box::new(
                 Type::Var(Var::ZERO)
             ))))))
@@ -2197,13 +2056,6 @@ mod tests {
             IntTuple::from_tuple(shape.to_tuple(env), env),
             IntTuple::unpacked(vec![dim(1)], gradual_shape_middle(), vec![dim(2)], env)
         );
-        assert_eq!(
-            shape_to_tuple_carrier_arg(&shape, env),
-            shape_to_tuple_carrier(&shape)
-        );
-
-        let whole_shape = IntTuple::unpacked(Vec::new(), middle.clone(), Vec::new(), env);
-        assert_eq!(shape_to_tuple_carrier_arg(&whole_shape, env), middle);
     }
 
     #[test]
@@ -2408,12 +2260,7 @@ mod tests {
         )));
         let shape = IntTuple::unpacked(Vec::new(), carrier.clone(), Vec::new(), env);
 
-        assert_eq!(tuple_carrier_to_shape(&carrier, env), Some(shape.clone()));
-        assert_eq!(shape_to_tuple_carrier_arg(&shape, env), carrier);
-
-        let carrier = Type::Var(Var::ZERO);
-        let shape = IntTuple::unpacked(Vec::new(), carrier.clone(), Vec::new(), env);
-        assert_eq!(shape_to_tuple_carrier_arg(&shape, env), carrier);
+        assert_eq!(tuple_carrier_to_shape(&carrier, env), Some(shape));
     }
 
     #[test]

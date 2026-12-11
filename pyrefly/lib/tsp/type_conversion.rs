@@ -31,6 +31,7 @@
 //! All `Type` variants are explicitly handled; no types fall through to a
 //! generic `SynthesizedType` stub.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
@@ -61,11 +62,13 @@ use pyrefly_tsp_types::SynthesizedDeclaration;
 use pyrefly_tsp_types::Type as TspType;
 use pyrefly_tsp_types::TypeFlags;
 use pyrefly_tsp_types::TypeKind;
+use pyrefly_tsp_types::TypeReferenceType;
 use pyrefly_tsp_types::UnionType;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType as PyreflyClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::literal::Lit;
@@ -74,6 +77,8 @@ use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::sentinel::Sentinel;
+#[cfg(test)]
+use pyrefly_types::test_type_env::TestTypeEnv;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_alias::TypeAliasRef;
@@ -83,11 +88,10 @@ use pyrefly_types::types::Type as PyreflyType;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 
+use crate::alt::alias_expansion::CompactTupleIndex;
+use crate::alt::alias_expansion::CompactTuplePart;
 use crate::lsp::module_helpers::to_real_path;
 use crate::state::state::Transaction;
-use crate::types::env::TypeEnv;
-#[cfg(test)]
-use crate::types::test_type_env::TestTypeEnv;
 
 /// Monotonic counter used to assign unique ids to converted types.
 static NEXT_TYPE_ID: AtomicI32 = AtomicI32::new(1);
@@ -101,18 +105,18 @@ fn next_id() -> i32 {
 /// name in source. When available, the resolver reads the range from the
 /// function's row in its module's metadata, avoiding the need to store ranges
 /// on every `FuncDefId`.
-pub type FuncRangeResolver<'a> = dyn Fn(&FuncDefId) -> Option<TextRange> + 'a;
+type FuncRangeResolver<'a> = dyn Fn(&FuncDefId) -> Option<TextRange> + 'a;
 
 /// Callback that resolves a module name (e.g. `pkg.subpkg`) to a canonical
 /// filesystem path for that module (preferably package `__init__.py[i]` for
 /// packages).
-pub type ModulePathResolver<'a> = dyn Fn(&PyreflyModuleType) -> Option<PathBuf> + 'a;
+type ModulePathResolver<'a> = dyn Fn(&PyreflyModuleType) -> Option<PathBuf> + 'a;
 
 /// Callback that resolves an exported symbol (by defining module and name) to
 /// the `ModulePath` and `lsp_types::Range` of its original definition,
 /// following re-exports. Used to give real source locations to special forms,
 /// `typing` classes, and functions whose binding-table range is unavailable.
-pub type ExportLocationResolver<'a> =
+type ExportLocationResolver<'a> =
     dyn Fn(ModuleName, &Name) -> Option<(ModulePath, lsp_types::Range)> + 'a;
 
 /// The stdlib classes used to encode pyrefly types that would otherwise be
@@ -123,15 +127,15 @@ pub type ExportLocationResolver<'a> =
 /// `types` on Python 3.10+ and `_typeshed` before — and identical to writing
 /// the annotation explicitly.
 #[derive(Clone, Copy)]
-pub struct StdlibClasses<'a> {
+struct StdlibClasses<'a> {
     /// `NoneType`, encoding `None`.
-    pub none_type: &'a PyreflyClassType,
+    pub(crate) none_type: &'a PyreflyClassType,
     /// `bool`, encoding `TypeGuard`/`TypeIs` (their runtime type).
-    pub bool_type: &'a PyreflyClassType,
+    pub(crate) bool_type: &'a PyreflyClassType,
     /// `int`, encoding `Size`/`Dim` (integer tensor dimensions).
-    pub int_type: &'a PyreflyClassType,
+    pub(crate) int_type: &'a PyreflyClassType,
     /// `tuple`, encoding concrete, unbounded, and unpacked tuples.
-    pub tuple_class: &'a Class,
+    pub(crate) tuple_class: &'a Class,
 }
 
 /// Convert `ty` using the transaction and import context that produced it.
@@ -139,7 +143,7 @@ pub struct StdlibClasses<'a> {
 /// The caller must compute the type first so this transaction's stdlib is warm.
 /// Reusing the source handle's `SysInfo` keeps cross-module declarations in the
 /// same analysis context, even when the transaction holds multiple platforms.
-pub fn convert_type_in_transaction(
+pub(crate) fn convert_type_in_transaction(
     transaction: &Transaction,
     source_handle: &Handle,
     ty: &PyreflyType,
@@ -215,7 +219,7 @@ pub(crate) fn resolve_export_location(
 /// Convert a pyrefly `Type` to a TSP protocol `Type` using optional
 /// source-range and module-URI resolvers, plus the stdlib classes used to
 /// encode sentinel-like types (see [`StdlibClasses`]).
-pub fn convert_type_with_resolvers<'a>(
+fn convert_type_with_resolvers<'a>(
     env: &'a dyn TypeEnv,
     ty: &PyreflyType,
     func_range_resolver: Option<&'a FuncRangeResolver<'a>>,
@@ -229,6 +233,7 @@ pub fn convert_type_with_resolvers<'a>(
         resolve_module_path: module_path_resolver,
         resolve_export: export_location_resolver,
         stdlib,
+        compact_tuples: RefCell::new(CompactTspTuples::default()),
     }
     .convert(ty)
 }
@@ -239,7 +244,7 @@ pub fn convert_type_with_resolvers<'a>(
 /// resolver is available. Use [`convert_type_with_resolvers`] when source
 /// locations are needed.
 #[cfg(test)]
-pub fn convert_type(env: &TestTypeEnv, ty: &PyreflyType) -> TspType {
+fn convert_type(env: &TestTypeEnv, ty: &PyreflyType) -> TspType {
     let stdlib = TestStdlib::new(env);
     convert_type_with_resolvers(env, ty, None, None, None, stdlib.classes())
 }
@@ -305,6 +310,46 @@ struct TypeConverter<'a> {
     resolve_export: Option<&'a ExportLocationResolver<'a>>,
     /// Stdlib classes used to encode sentinel-like types; see [`StdlibClasses`].
     stdlib: StdlibClasses<'a>,
+    compact_tuples: RefCell<CompactTspTuples>,
+}
+
+type CompactTspSlot = (i32, TypeFlags, Option<TspClassType>);
+
+#[derive(Default)]
+struct CompactTspTuples {
+    index: CompactTupleIndex,
+    slots: Vec<CompactTspSlot>,
+}
+
+impl CompactTspTuples {
+    fn with_emit(
+        &mut self,
+        emit: impl FnOnce(&mut CompactTupleIndex, &mut Vec<CompactTspSlot>) -> Option<usize>,
+    ) -> Option<TspType> {
+        let original_len = self.slots.len();
+        if let Some(i) = emit(&mut self.index, &mut self.slots) {
+            Some(take_tsp_class_or_ref(&mut self.slots[i]))
+        } else {
+            // The walker rolled back its new keys. Discard only the slots that
+            // were not published; earlier successful slots already contain IDs.
+            self.slots.truncate(original_len);
+            None
+        }
+    }
+}
+
+fn take_tsp_class_or_ref(slot: &mut CompactTspSlot) -> TspType {
+    let (id, flags, ty) = slot;
+    match ty.take() {
+        Some(ty) => TspType::Class(ty),
+        None => TspType::Reference(TypeReferenceType {
+            id: next_id(),
+            kind: TypeKind::Typereference,
+            flags: *flags,
+            type_alias_info: None,
+            type_reference_id: *id,
+        }),
+    }
 }
 
 impl TypeConverter<'_> {
@@ -437,25 +482,14 @@ impl TypeConverter<'_> {
                         type_args
                     }
                 };
-                TspType::Class(TspClassType {
-                    declaration: Declaration::Regular(make_class_declaration(
-                        self.env,
-                        self.stdlib.tuple_class,
-                    )),
-                    flags: TypeFlags::INSTANCE,
-                    id: next_id(),
-                    kind: TypeKind::Class,
-                    literal_value: None,
-                    type_alias_info: None,
-                    type_args: Some(type_args),
-                })
+                TspType::Class(self.tuple_class(type_args))
             }
 
             // --- type[X] wrapper ---
             // `type[X]` is the class object (instantiable), not an instance,
             // whatever TSP shape `X` converted to: a `Class` for `type[C]`, a
             // `Var` for `type[T]`, a `Union` for `type[A | B]`, etc.
-            PyreflyType::Type(inner) => {
+            PyreflyType::Type(inner) | PyreflyType::LiteralAlias(inner) => {
                 map_type_flags(self.convert(inner), |_| TypeFlags::INSTANTIABLE)
             }
 
@@ -645,8 +679,49 @@ impl TypeConverter<'_> {
     fn convert_type_alias_data(&self, ta: &TypeAliasData) -> TspType {
         match ta {
             TypeAliasData::Value(alias) => self.convert(&alias.as_type()),
+            TypeAliasData::Ref(r) if r.compact_tuple => self
+                .convert_compact_tuple(r)
+                .unwrap_or_else(|| self.alias_ref_class(r)),
             TypeAliasData::Ref(r) => self.alias_ref_class(r),
         }
+    }
+
+    fn tuple_class(&self, types: Vec<TspType>) -> TspClassType {
+        TspClassType {
+            declaration: Declaration::Regular(make_class_declaration(
+                self.env,
+                self.stdlib.tuple_class,
+            )),
+            flags: TypeFlags::INSTANCE,
+            id: next_id(),
+            kind: TypeKind::Class,
+            literal_value: None,
+            type_alias_info: None,
+            type_args: Some(types),
+        }
+    }
+
+    fn convert_compact_tuple(&self, alias: &TypeAliasRef) -> Option<TspType> {
+        self.compact_tuples.borrow_mut().with_emit(|index, slots| {
+            index.emit(self.env, alias, |part| {
+                let class = match part {
+                    CompactTuplePart::Tuple(args) => self.tuple_class(
+                        args.into_iter()
+                            .map(|i| take_tsp_class_or_ref(&mut slots[i]))
+                            .collect(),
+                    ),
+                    CompactTuplePart::Leaf(leaf) => {
+                        let TspType::Class(class) = self.convert(leaf) else {
+                            unreachable!("compact tuple leaves are represented by TSP class types")
+                        };
+                        class
+                    }
+                };
+                let index = slots.len();
+                slots.push((class.id, class.flags, Some(class)));
+                index
+            })
+        })
     }
 
     /// Build a TSP `ClassType` for a type-alias reference, resolving its
@@ -1230,6 +1305,26 @@ mod tests {
     use ruff_python_ast::Identifier;
 
     use super::*;
+
+    #[test]
+    fn failed_compact_tuple_conversion_preserves_published_type_ids() {
+        let mut cache = CompactTspTuples::default();
+        // This slot retains the ID after its class was written to the response.
+        cache.slots.push((37, TypeFlags::INSTANCE, None));
+        assert!(
+            cache
+                .with_emit(|_, slots| {
+                    slots.push((38, TypeFlags::INSTANCE, None));
+                    None
+                })
+                .is_none()
+        );
+        assert_eq!(cache.slots.len(), 1);
+        let Some(TspType::Reference(reference)) = cache.with_emit(|_, _| Some(0)) else {
+            panic!("expected a reference to the already-published type");
+        };
+        assert_eq!(reference.type_reference_id, 37);
+    }
 
     /// Build a `Quantified` (solver-internal TypeVar placeholder) anchored at
     /// `module`, whose origin `origin` gives a declaration in `module`. Used by
@@ -1986,6 +2081,7 @@ mod tests {
         let env = TestTypeEnv::new();
         let make_ref = || TypeAliasRef {
             name: Name::new_static("MyAlias"),
+            compact_tuple: false,
             args: None,
             module_name: ModuleName::from_str("mymod"),
             module_path: ModulePath::filesystem(PathBuf::from("/repo/mymod.py")),

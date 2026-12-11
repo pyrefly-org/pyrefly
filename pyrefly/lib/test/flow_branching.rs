@@ -681,7 +681,7 @@ def f(cond):
         if cond():
             break
         x = "hello world"
-    assert_type(x, Literal["hello world"] | int | None)
+    assert_type(x, Literal["hello world"] | int)
     "#,
 );
 
@@ -891,6 +891,22 @@ def write_in_branch(x: int | None, y: int | None, flag: bool):
         x = None
     if x is None:
         assert_type(y, int | None)
+"#,
+);
+
+// The path past an `if`/`elif` chain without `else` is the one on which every test is false, so it
+// ends where the relation rules out the last test's negation along with the earlier ones.
+testcase!(
+    test_none_relations_exhaust_if_elif_chain,
+    r#"
+def f(a=None, b=None):
+    if a is None and b is None:
+        raise ValueError()
+    if a is not None:
+        x = 1
+    elif b is not None:
+        x = 2
+    print(x)
 "#,
 );
 
@@ -3723,8 +3739,53 @@ def f() -> None:
     "#,
 );
 
-// The walrus assignment should propagate to the base flow so the
-// merge does not falsely report "may be uninitialized".
+// The fall-through past an `if`/`elif` chain without `else` runs where every test was false,
+// so it keeps the value a later test assigned, narrowed by that test's negation.
+testcase!(
+    test_walrus_in_elif_without_else,
+    r#"
+from typing import Literal, assert_type
+
+def g() -> int | None: ...
+
+def falls_through(a: int) -> None:
+    x = ""
+    if a == 0:
+        pass
+    elif (x := g()) is not None:
+        pass
+    assert_type(x, Literal[""] | int | None)
+
+def every_clause_returns(a: int) -> None:
+    x = ""
+    if a == 0:
+        return
+    elif (x := g()) is not None:
+        return
+    assert_type(x, None)
+    "#,
+);
+
+// A value a `while` test assigns is the starting guess of a later loop's phi.
+testcase!(
+    test_walrus_in_while_test_seeds_later_loop,
+    r#"
+from typing import assert_type
+
+def f() -> int: ...
+
+def g(xs: list[int]) -> None:
+    x = ""
+    while (x := f()) + 1:
+        pass
+    for i in xs:
+        x = x + i
+    assert_type(x, int)
+    "#,
+);
+
+// The walrus assignment holds on the path past the `elif` test, which is the only path that
+// reaches the `print`.
 testcase!(
     test_walrus_in_elif_targeting_declared_local,
     r#"
@@ -3873,7 +3934,6 @@ def main() -> None:
 );
 
 testcase!(
-    bug = "walrus in while overwrites pre-bound type instead of narrowing; yields str | int",
     test_walrus_in_while_pre_bound_type_precision,
     r#"
 from typing import assert_type
@@ -3885,7 +3945,90 @@ def main() -> None:
     x = ""
     while (x := f_int()) > 0:
         break
-    assert_type(x, int)  # E: assert_type(Literal[''] | int, int) failed
+    assert_type(x, int)
+    "#,
+);
+
+// A walrus in a later clause's test or in a loop's test initializes a name that was declared or
+// deleted before the statement only on the paths that run the test: the path past the `elif`
+// test but not the clause before it, and every path out of the loop.
+testcase!(
+    test_walrus_in_test_initializes_unset_name_on_its_paths,
+    r#"
+def g() -> int: ...
+
+def elif_declared(a: int) -> None:
+    x: int
+    if a == 0:
+        pass
+    elif (x := g()) > 0:
+        pass
+    print(x)  # E: `x` may be uninitialized
+
+def elif_deleted(a: int) -> None:
+    x = 1
+    del x
+    if a == 0:
+        pass
+    elif (x := g()) > 0:
+        pass
+    print(x)  # E: `x` may be uninitialized
+
+def while_declared(c: bool) -> None:
+    x: int
+    while (x := g()) > 0:
+        if c:
+            break
+    print(x)
+
+def while_deleted() -> None:
+    x = 1
+    del x
+    while (x := g()) > 0:
+        pass
+    print(x)
+    "#,
+);
+
+// The path out of the loop is the test's false path, on which the walrus left a falsy value,
+// and a `break` leaves with the truthy one.
+testcase!(
+    test_walrus_in_while_exit_type,
+    r#"
+from typing import assert_type
+
+class Node:
+    next: "Node | None"
+
+def f(start: Node, done: bool) -> None:
+    node = start
+    while node := node.next:
+        if done:
+            break
+    assert_type(node, Node | None)
+    "#,
+);
+
+// A later clause's test runs on the path where the tests before it were false, so what it
+// assigns holds in the clauses after it and on the way out, even for a name assigned before.
+testcase!(
+    test_walrus_in_elif_reassigns,
+    r#"
+from typing import Literal, assert_type
+
+def g() -> int | None: ...
+
+def f(a: int) -> None:
+    x = ""
+    if a == 0:
+        assert_type(x, Literal[""])
+    elif (x := g()) is not None:
+        assert_type(x, int)
+    elif a == 2:
+        assert_type(x, None)
+    else:
+        assert_type(x, None)
+    assert_type(x, Literal[""] | int | None)
     "#,
 );
 
@@ -4734,7 +4877,7 @@ def f(flag: bool, values: list[int]) -> None:
         return
     else:
         fail()
-    print(x)  # E: This code is unreachable
+    print(x)  # E: This code is unreachable  # E: `x` may be uninitialized
 
 def returns() -> None:
     pass
@@ -7405,4 +7548,30 @@ from compat import T
 def f(x: T) -> T:
     return x
     "#,
+);
+
+testcase!(
+    test_if_elif_walrus_reassign_not_exhaustive,
+    r#"
+def g() -> int: ...
+def foo(v: int) -> bool: ...
+def f(x: int | str) -> int:  # E: Function declared to return `int`, but one or more paths are missing an explicit `return`
+    if isinstance(x, int):
+        return 1
+    elif foo(x := g()):
+        return 2
+"#,
+);
+
+// The negation of the test that assigns a name still narrows its new value.
+testcase!(
+    test_if_elif_walrus_reassign_exhaustive_by_its_own_test,
+    r#"
+def g() -> int: ...
+def f(x: int | str) -> int:
+    if isinstance(x, int):
+        return 1
+    elif isinstance(x := g(), int):
+        return 2
+"#,
 );

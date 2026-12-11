@@ -15,6 +15,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::ops::Deref;
 use std::ops::DerefMut;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -29,19 +30,39 @@ use crossbeam_utils::CachePadded;
 use dupe::Dupe;
 use dupe::OptionDupedExt;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::base::RecursionLimitConfig;
+use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_graph::index::Idx;
+use pyrefly_python::module::Module;
 use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassDef;
+use pyrefly_types::class::ClassDefId;
+use pyrefly_types::class::ClassFields;
 use pyrefly_types::declaration::DeclarationId;
 use pyrefly_types::declaration::DeclarationRow;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::equality::TypeEq;
+use pyrefly_types::equality::TypeEqCtx;
+use pyrefly_types::function::FuncDef;
+use pyrefly_types::function::FuncDefId;
+use pyrefly_types::heap::TypeHeap;
+use pyrefly_types::stdlib::Stdlib;
 use pyrefly_types::type_alias::TypeAliasDef;
 use pyrefly_types::type_alias::TypeAliasIndex;
+use pyrefly_types::types::Forall;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::uniques::UniqueFactory;
 use pyrefly_util::visit::VisitMut;
+use ruff_python_ast::Expr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -49,6 +70,7 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use vec1::Vec1;
 
+use crate::alt::alias_expansion::TupleAliasCost;
 use crate::alt::answers_solver::AnswerScope;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::answers_solver::CalcId;
@@ -62,6 +84,7 @@ use crate::alt::class::class_field::DataclassMember;
 use crate::alt::traits::Solve;
 use crate::binding::binding::AnyIdx;
 use crate::binding::binding::Exported;
+use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::Keyed;
@@ -71,14 +94,11 @@ use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::table::TableKeyed;
-use crate::config::base::RecursionLimitConfig;
-use crate::config::error::ErrorDisplayConfig;
 use crate::dispatch_anyidx;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
 use crate::export::exports::LookupExport;
-use crate::module::module_info::ModuleInfo;
 use crate::report::cinderx::CinderxSolutions;
 use crate::report::pysa::PysaSolutions;
 use crate::solver::solver::Solver;
@@ -91,22 +111,6 @@ use crate::table;
 use crate::table_for_each;
 use crate::table_mut_for_each;
 use crate::table_try_for_each;
-use crate::types::callable::Callable;
-use crate::types::class::Class;
-use crate::types::class::ClassDef;
-use crate::types::class::ClassDefId;
-use crate::types::class::ClassFields;
-use crate::types::env::TypeEnv;
-use crate::types::equality::TypeEq;
-use crate::types::equality::TypeEqCtx;
-use crate::types::function::FuncDef;
-use crate::types::function::FuncDefId;
-use crate::types::heap::TypeHeap;
-use crate::types::stdlib::Stdlib;
-use crate::types::types::Forall;
-use crate::types::types::Forallable;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 /// The index stores reference edges that cannot be recovered by scanning the current module's AST.
 /// This includes references to external definitions and implicit constructor-protocol references.
@@ -127,10 +131,11 @@ pub struct Index {
     /// The call-site range spells the class name, not the definition's own name, so these are
     /// gated behind `ReferenceOptions::include_constructor_call_sites`.
     pub constructor_references: SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
-    /// Literal slot occurrences, including attributes declared in this module.
-    pub slot_references: SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
-    /// Constructor keywords that refer to class fields, including fields defined in this module.
-    pub keyword_argument_references: SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
+    /// String literals that name attributes, including attributes declared in this module.
+    pub(crate) string_literal_references: SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
+    /// Constructor and class pattern keywords that refer to attributes, including attributes
+    /// defined in this module.
+    pub(crate) keyword_argument_references: SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
     /// A map from (child method range) to a list of parent method definitions (ModulePath, parent method).
     /// This is used to find reimplementations when doing find-references on parent methods.
     pub parent_methods_map: SmallMap<TextRange, Vec<(ModulePath, IndexedAttribute)>>,
@@ -140,15 +145,15 @@ pub struct Index {
 #[derive(Debug, Clone)]
 pub struct IndexedAttributeReference {
     /// The attribute that the reference resolves to.
-    pub attribute: IndexedAttribute,
+    pub(crate) attribute: IndexedAttribute,
     /// The range of the reference in the current module.
-    pub range: TextRange,
+    pub(crate) range: TextRange,
     /// The receiver's class, if the access may dispatch to an override of the attribute in a
     /// subclass of that class. This holds only for an access through a receiver whose class
     /// resolves the name to this attribute, and that is not statically bound as `super().f` and
-    /// `Base.f` are. Slot names, constructor keywords and constructor calls do not access the
+    /// `Base.f` are. String literals, constructor keywords and constructor calls do not access the
     /// attribute through a receiver.
-    pub dispatch_receiver: Option<Class>,
+    pub(crate) dispatch_receiver: Option<Class>,
 }
 
 /// An attribute definition, identified by its class and name. The index does not store the
@@ -156,13 +161,13 @@ pub struct IndexedAttributeReference {
 /// stored range can go stale. The range is looked up in the current class metadata instead.
 #[derive(Debug, Clone)]
 pub struct IndexedAttribute {
-    pub cls: ClassDefId,
-    pub name: Name,
+    pub(crate) cls: ClassDefId,
+    pub(crate) name: Name,
 }
 
 impl IndexedAttribute {
     /// The current declaration range of this attribute, read from the metadata of its module.
-    pub fn current_range(&self, metadata: &BindingsMetadata) -> Option<TextRange> {
+    pub(crate) fn current_range(&self, metadata: &BindingsMetadata) -> Option<TextRange> {
         metadata
             .get_class_checked(self.cls)?
             .fields
@@ -172,16 +177,19 @@ impl IndexedAttribute {
 
 /// How the source text at a reference range relates to the attribute it resolves to.
 #[derive(Debug, Clone, Copy)]
-pub enum AttributeReferenceKind {
+pub(crate) enum AttributeReferenceKind {
     /// The reference spells the attribute's own name, as in `x.attr`.
     Textual,
     /// The reference is a call site that reaches the attribute implicitly through the
     /// constructor protocol, as in `Foo()` reaching `Foo.__init__`. Only class construction
     /// is recorded this way; calling an instance through its `__call__` is not.
     ConstructorCall,
-    /// A literal name in the owning class's `__slots__` binding.
-    Slot,
-    /// A keyword argument to a synthesized initializer that refers to a class field.
+    /// A string literal that names the attribute: an entry in the owning class's `__slots__`
+    /// binding, or a key of a TypedDict whose field the attribute is.
+    StringLiteral,
+    /// A keyword that names an attribute without spelling `x.attr`: a keyword argument to a
+    /// synthesized `__init__` or `__new__` that refers to a class field, or a keyword in a class
+    /// pattern, as in `case Foo(attr=1)`.
     KeywordArgument,
 }
 
@@ -215,7 +223,7 @@ pub(crate) enum TraceReceiver {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverloadTrace {
+pub(crate) struct OverloadTrace {
     pub(crate) callable: Callable,
     tparams: Option<Arc<TParams>>,
     pub(crate) receiver: TraceReceiver,
@@ -249,7 +257,7 @@ impl OverloadTrace {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OverloadedCallee {
+pub(crate) enum OverloadedCallee {
     Resolved {
         callable: OverloadTrace,
     },
@@ -348,7 +356,7 @@ impl VisitMut<Type> for OverloadedCallee {
 }
 
 #[derive(Debug, Default)]
-pub struct Traces {
+struct Traces {
     types: SmallMap<TextRange, Arc<Type>>,
     /// A map from (range of callee, overload information)
     overloaded_callees: SmallMap<TextRange, OverloadedCallee>,
@@ -379,11 +387,11 @@ impl Traces {
 /// Accumulates trace events during a single calculation.
 /// Published to `Traces` only when the calculation result is committed.
 #[derive(Debug, Default, Clone)]
-pub struct TraceSideEffects {
-    pub types: SmallMap<TextRange, Arc<Type>>,
-    pub overloaded_callees: SmallMap<TextRange, OverloadedCallee>,
-    pub invoked_properties: SmallMap<TextRange, Arc<Type>>,
-    pub expected_types: SmallMap<TextRange, Arc<Type>>,
+pub(crate) struct TraceSideEffects {
+    pub(crate) types: SmallMap<TextRange, Arc<Type>>,
+    pub(crate) overloaded_callees: SmallMap<TextRange, OverloadedCallee>,
+    pub(crate) invoked_properties: SmallMap<TextRange, Arc<Type>>,
+    pub(crate) expected_types: SmallMap<TextRange, Arc<Type>>,
 }
 
 impl VisitMut<Type> for TraceSideEffects {
@@ -441,7 +449,7 @@ impl TraceSideEffects {
 ///
 /// We never issue contains queries on these maps.
 #[derive(Debug)]
-pub struct Answers {
+pub(crate) struct Answers {
     bindings: Bindings,
     solver: Solver,
     table: AnswerTable,
@@ -457,6 +465,8 @@ pub struct Answers {
     /// lambda's owner, for reading by other solves. See `AnswersSolver::resolve_lambda_param_type`.
     /// On cache lines of its own, like the solver's locks.
     lambda_param_types: CachePadded<Mutex<SmallMap<LambdaParamId, Type>>>,
+    /// Validated costs refer only to published raw rows in this exact module and answer epoch.
+    tuple_alias_costs: Mutex<SmallMap<TypeAliasIndex, TupleAliasCost>>,
 }
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -471,14 +481,14 @@ struct AlignedAnswer<T>(T);
 
 /// An answer allocation owned by its result table.
 #[doc(hidden)]
-pub struct AnswerBox<T>(Box<AlignedAnswer<T>>);
+pub(crate) struct AnswerBox<T>(Box<AlignedAnswer<T>>);
 
 /// An answer whose key type has been erased, mirroring `std::any::Any`.
 ///
 /// Construction names the key that produced the answer, while downcasts name
 /// its answer type. How answers are allocated stays private to this module.
 #[doc(hidden)]
-pub struct AnyAnswer(Box<dyn Any + Send + Sync>);
+pub(crate) struct AnyAnswer(Box<dyn Any + Send + Sync>);
 
 impl Debug for AnyAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -545,7 +555,7 @@ impl<T: Display> Display for AnswerBox<T> {
 /// The tags are independent, so a pending alias carries both. No caller reserves
 /// an alias today, but the slot supports it because a tag combination that costs
 /// nothing to handle is cheaper than a rule that every caller has to remember.
-pub struct AnswerSlot<T: Send> {
+pub(crate) struct AnswerSlot<T: Send> {
     ptr: AtomicPtr<AlignedAnswer<T>>,
     _owner: PhantomData<AnswerBox<T>>,
 }
@@ -883,7 +893,7 @@ impl<T: Send> Debug for AnswerSlot<T> {
 /// answer reads its entry, and an entry across a line boundary costs a second line per lookup.
 #[derive(Debug)]
 #[repr(align(32))]
-pub struct AnswerEntry<K: Keyed>(Vec<AnswerSlot<K::Answer>>);
+pub(crate) struct AnswerEntry<K: Keyed>(Vec<AnswerSlot<K::Answer>>);
 
 // An entry fills its aligned slot exactly, so entries in sequence never cross a cache line.
 const _: () = assert!(size_of::<AnswerEntry<Key>>() == 32);
@@ -915,7 +925,7 @@ impl<K: Keyed> AnswerEntry<K> {
 
 table!(
     #[derive(Debug, Default)]
-    pub struct AnswerTable(pub AnswerEntry)
+    pub(crate) struct AnswerTable(pub AnswerEntry)
 );
 
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for Answers {
@@ -955,7 +965,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Answers {
 }
 
 #[derive(Debug)]
-pub struct SolutionsEntry<K: Keyed>(SmallMap<K, AnswerSlot<K::Answer>>);
+pub(crate) struct SolutionsEntry<K: Keyed>(SmallMap<K, AnswerSlot<K::Answer>>);
 
 impl<K: Keyed> Default for SolutionsEntry<K> {
     fn default() -> Self {
@@ -995,11 +1005,11 @@ impl<K: Keyed> SolutionsEntry<K> {
 table!(
     // Only the exported keys are stored in the solutions table.
     #[derive(Default, Debug)]
-    pub struct SolutionsTable(pub SolutionsEntry)
+    pub(crate) struct SolutionsTable(pub SolutionsEntry)
 );
 
 #[derive(Debug)]
-pub(crate) struct SolutionsData {
+struct SolutionsData {
     table: SolutionsTable,
 }
 
@@ -1039,7 +1049,7 @@ impl SolutionsData {
 
 #[derive(Debug, Clone)]
 pub struct Solutions {
-    module_info: ModuleInfo,
+    module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
     solve_errors: ModuleDiagnostics,
@@ -1061,7 +1071,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Solutions {
             _entry: &SolutionsEntry<K>,
             solutions: &Solutions,
             f: &mut fmt::Formatter<'_>,
-            ctx: &ModuleInfo,
+            ctx: &Module,
             env: &dyn TypeEnv,
         ) -> fmt::Result
         where
@@ -1080,12 +1090,14 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Solutions {
     }
 }
 
-pub struct SolutionsDifference<'a> {
-    key: (&'a dyn DisplayWith<ModuleInfo>, &'a dyn Debug),
+#[cfg(test)]
+pub(crate) struct SolutionsDifference<'a> {
+    key: (&'a dyn DisplayWith<Module>, &'a dyn Debug),
     lhs: Option<(&'a dyn for<'e> DisplayWith<dyn TypeEnv + 'e>, &'a dyn Debug)>,
     rhs: Option<(&'a dyn for<'e> DisplayWith<dyn TypeEnv + 'e>, &'a dyn Debug)>,
 }
 
+#[cfg(test)]
 impl Debug for SolutionsDifference<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SolutionsDifference")
@@ -1096,6 +1108,7 @@ impl Debug for SolutionsDifference<'_> {
     }
 }
 
+#[cfg(test)]
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for SolutionsDifference<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, env: &(dyn TypeEnv + 'e)) -> fmt::Result {
         let missing =
@@ -1107,11 +1120,11 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for SolutionsDifference<'_> {
                 }
             };
 
-        // The key has type DisplayWith<ModuleInfo>.
-        // We don't know if the key originates on the LHS or RHS, so we don't know which is the appropriate ModuleInfo.
+        // The key has type DisplayWith<Module>.
+        // We don't know if the key originates on the LHS or RHS, so we don't know which is the appropriate Module.
         // However, we do know it is exported, and exported things can't rely on locations, so regardless
-        // of the ModuleInfo, it should display the same. Therefore, we fake one up.
-        let fake_module_info = ModuleInfo::new(
+        // of the Module, it should display the same. Therefore, we fake one up.
+        let fake_module_info = Module::new(
             ModuleName::from_str("Fake.Module.For.SolutionsDifference.Display"),
             ModulePath::memory(PathBuf::new()),
             Default::default(),
@@ -1144,15 +1157,15 @@ impl Solutions {
         self.data.table.get::<K>().answer_slots()
     }
 
-    pub fn metadata(&self) -> &Arc<BindingsMetadata> {
+    pub(crate) fn metadata(&self) -> &Arc<BindingsMetadata> {
         &self.metadata
     }
 
-    pub fn parse_errors(&self) -> &ModuleDiagnostics {
+    pub(crate) fn parse_errors(&self) -> &ModuleDiagnostics {
         &self.parse_errors
     }
 
-    pub fn binding_errors(&self) -> &ModuleDiagnostics {
+    pub(crate) fn binding_errors(&self) -> &ModuleDiagnostics {
         &self.binding_errors
     }
 
@@ -1160,35 +1173,38 @@ impl Solutions {
         &self.solve_errors
     }
 
-    pub fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
+    pub(crate) fn module_ranges(&self) -> Option<&Arc<ModuleRanges>> {
         self.module_ranges.as_ref()
     }
 
     /// Access per-module pysa data, if pysa reporting was enabled.
-    pub fn pysa_solutions(&self) -> Option<&Arc<PysaSolutions>> {
+    pub(crate) fn pysa_solutions(&self) -> Option<&Arc<PysaSolutions>> {
         self.pysa_solutions.as_ref()
     }
 
     /// Access per-module cinderx data, if cinderx reporting was enabled.
-    pub fn cinderx_solutions(&self) -> Option<&Arc<CinderxSolutions>> {
+    pub(crate) fn cinderx_solutions(&self) -> Option<&Arc<CinderxSolutions>> {
         self.cinderx_solutions.as_ref()
     }
 
-    pub fn get<K: Exported>(&self, key: &K) -> &<K as Keyed>::Answer
+    pub(crate) fn get<K: Exported>(&self, key: &K) -> &<K as Keyed>::Answer
     where
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         self.get_hashed(Hashed::new(key))
     }
 
-    pub fn get_hashed_opt<K: Exported>(&self, key: Hashed<&K>) -> Option<&<K as Keyed>::Answer>
+    pub(crate) fn get_hashed_opt<K: Exported>(
+        &self,
+        key: Hashed<&K>,
+    ) -> Option<&<K as Keyed>::Answer>
     where
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         Some(self.solution_slot_hashed(key)?.get())
     }
 
-    pub fn get_hashed<K: Exported>(&self, key: Hashed<&K>) -> &<K as Keyed>::Answer
+    pub(crate) fn get_hashed<K: Exported>(&self, key: Hashed<&K>) -> &<K as Keyed>::Answer
     where
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
@@ -1204,6 +1220,7 @@ impl Solutions {
 
     /// Helper to create a difference for a key only in rhs.
     #[inline]
+    #[cfg(test)]
     fn make_only_in_rhs<'a, K: Keyed>(k: &'a K, v: &'a K::Answer) -> SolutionsDifference<'a> {
         SolutionsDifference {
             key: (k, k),
@@ -1214,6 +1231,7 @@ impl Solutions {
 
     /// Helper to create a difference for a key only in lhs.
     #[inline]
+    #[cfg(test)]
     fn make_only_in_lhs<'a, K: Keyed>(k: &'a K, v: &'a K::Answer) -> SolutionsDifference<'a> {
         SolutionsDifference {
             key: (k, k),
@@ -1224,6 +1242,7 @@ impl Solutions {
 
     /// Helper to create a difference for differing values.
     #[inline]
+    #[cfg(test)]
     fn make_value_differs<'a, K: Keyed>(
         k: &'a K,
         v1: &'a K::Answer,
@@ -1237,7 +1256,11 @@ impl Solutions {
     }
 
     /// Find the first key that differs between two solutions, with the two values.
-    pub fn first_difference<'a>(&'a self, other: &'a Self) -> Option<SolutionsDifference<'a>> {
+    #[cfg(test)]
+    pub(crate) fn first_difference<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> Option<SolutionsDifference<'a>> {
         fn f<'a, K: Keyed>(
             x: &'a SolutionsEntry<K>,
             y: &'a Solutions,
@@ -1295,7 +1318,7 @@ impl Solutions {
     /// For each exported key, records the change with the correct semantics:
     /// - Added/removed keys: existence change (default NameDep for name keys).
     /// - Value changed: type/metadata change (name still exists).
-    pub fn changed_exports(&self, other: &Self, changed: &mut ModuleChanges) {
+    pub(crate) fn changed_exports(&self, other: &Self, changed: &mut ModuleChanges) {
         fn check_table<K: Keyed>(
             x: &SolutionsEntry<K>,
             y: &Solutions,
@@ -1354,7 +1377,11 @@ impl Solutions {
     ///
     /// If a calculation in old answers was never forced, we skip it — nothing
     /// could have depended on it, so there's no change to propagate.
-    pub fn changed_exports_vs_answers(&self, old_answers: &Answers, changed: &mut ModuleChanges) {
+    pub(crate) fn changed_exports_vs_answers(
+        &self,
+        old_answers: &Answers,
+        changed: &mut ModuleChanges,
+    ) {
         fn check_table_vs_answers<K: Keyed>(
             new_solutions: &SolutionsEntry<K>,
             old_answers: &Answers,
@@ -1409,7 +1436,7 @@ impl Solutions {
 
 /// The module that a cross-module lookup reads from.
 #[derive(Debug, Clone, Copy, Dupe)]
-pub enum LookupModule {
+pub(crate) enum LookupModule {
     /// The module that this name resolves to when imported from the current module.
     Import(ModuleName),
     /// The module loaded from exactly this name and path. Lookups compare the key with
@@ -1418,7 +1445,7 @@ pub enum LookupModule {
 }
 
 impl LookupModule {
-    pub fn name(self) -> ModuleName {
+    pub(crate) fn name(self) -> ModuleName {
         match self {
             Self::Import(name) => name,
             Self::Exact(key) => key.name(),
@@ -1426,12 +1453,15 @@ impl LookupModule {
     }
 }
 
-pub trait LookupAnswer: Sized {
+pub(crate) trait LookupAnswer: Sized {
     /// The module and Python environment used by this lookup.
     fn handle(&self) -> &Handle;
 
     /// Return the configured Django model modules that can currently be resolved.
     fn django_model_modules(&self) -> Vec<ModuleKey>;
+
+    /// Return the configured Django settings module and track configuration changes.
+    fn django_settings_module(&self) -> Option<ModuleName>;
 
     /// Resolved diagnostic policy of the module being solved, not its importer.
     fn error_display_config(&self) -> Arc<ErrorDisplayConfig>;
@@ -1520,9 +1550,9 @@ pub trait LookupAnswer: Sized {
     /// Look up the definition data of a class of another module: its row in the module's
     /// binding metadata, or the module's placeholder row if the `ClassDefId` is stale.
     ///
-    /// Implementations must register a dependency on the class's definition facts
-    /// (`ModuleDep::ClassDef`), and must return the same row for a class every time, so that an
-    /// order computed from rows stays consistent while one solver uses it.
+    /// Implementations must register a dependency on the class's definition facts, and must
+    /// return the same row for a class every time, so that an order computed from rows stays
+    /// consistent while one solver uses it.
     fn get_class_def(&self, cls: &Class) -> &ClassDef;
 
     /// Look up the synthesized field `name` of a class of another module.
@@ -1550,7 +1580,7 @@ pub trait LookupAnswer: Sized {
 }
 
 impl Answers {
-    pub fn new(
+    pub(crate) fn new(
         bindings: Bindings,
         solver: Solver,
         enable_index: bool,
@@ -1592,7 +1622,16 @@ impl Answers {
             index,
             trace,
             lambda_param_types: CachePadded::new(Mutex::new(SmallMap::new())),
+            tuple_alias_costs: Mutex::new(SmallMap::new()),
         }
+    }
+
+    pub(crate) fn tuple_alias_cost(&self, index: TypeAliasIndex) -> Option<TupleAliasCost> {
+        self.tuple_alias_costs.lock().get(&index).copied()
+    }
+
+    pub(crate) fn record_tuple_alias_cost(&self, index: TypeAliasIndex, cost: TupleAliasCost) {
+        self.tuple_alias_costs.lock().insert(index, cost);
     }
 
     pub(crate) fn publish_lambda_param_type(&self, id: LambdaParamId, ty: Type) {
@@ -1603,11 +1642,11 @@ impl Answers {
         self.lambda_param_types.lock().get(&id).cloned()
     }
 
-    pub fn table(&self) -> &AnswerTable {
+    pub(crate) fn table(&self) -> &AnswerTable {
         &self.table
     }
 
-    pub fn bindings(&self) -> &Bindings {
+    pub(crate) fn bindings(&self) -> &Bindings {
         &self.bindings
     }
 
@@ -1731,11 +1770,11 @@ impl Answers {
         unsafe { self.answer_slot(idx).rollback_reserved_if_pending() }
     }
 
-    pub fn heap(&self) -> &TypeHeap {
+    pub(crate) fn heap(&self) -> &TypeHeap {
         &self.solver.heap
     }
 
-    pub fn solve<Ans: LookupAnswer>(
+    pub(crate) fn solve<Ans: LookupAnswer>(
         self: &Arc<Self>,
         exports: &dyn LookupExport,
         answers: &Ans,
@@ -1812,7 +1851,7 @@ impl Answers {
                         &answers_solver.instantiate(class),
                         &entry.name.id,
                         entry.name.range,
-                        AttributeReferenceKind::Slot,
+                        AttributeReferenceKind::StringLiteral,
                     );
                 }
             }
@@ -1822,8 +1861,9 @@ impl Answers {
             // Retain export occurrences so unopened reverse dependencies need no AST or answers.
             for entry in bindings.dunder_all_entries() {
                 if let Some(key) = bindings.dunder_all_binding(&entry.id)
-                    && let Some(IntermediateDefinition::NamedImport(_, module, name, None)) =
-                        key_to_intermediate_definition(bindings, key)
+                    && let Some(IntermediateDefinition::NamedImport(_, module, name, alias)) =
+                        key_to_intermediate_definition(bindings, bindings.key_to_idx(key))
+                    && !matches!(alias, ImportAlias::Renamed(_))
                 {
                     index
                         .externally_defined_variable_references
@@ -1832,11 +1872,25 @@ impl Answers {
                         .push(entry.range);
                 }
             }
-            // Index bindings with external definitions.
-            for idx in bindings.keys::<Key>() {
-                let key = bindings.idx_to_key(idx);
+            // Index bindings with external definitions: the keys of the main table, at their
+            // ranges, and the reads, at theirs. A key computed for reads is indexed by them.
+            let references = bindings
+                .keys::<Key>()
+                .filter(|idx| {
+                    !matches!(
+                        bindings.idx_to_key(*idx),
+                        Key::ComputedRead(_) | Key::PromotedRead(_)
+                    )
+                })
+                .map(|idx| (idx, bindings.idx_to_key(idx).range()))
+                .chain(
+                    bindings
+                        .reads()
+                        .map(|(read, entry)| (entry.target, read.range())),
+                );
+            for (idx, reference_range) in references {
                 let (imported_module_name, imported_name) =
-                    match key_to_intermediate_definition(bindings, key) {
+                    match key_to_intermediate_definition(bindings, idx) {
                         None => continue,
                         Some(IntermediateDefinition::Local(_)) => continue,
                         Some(IntermediateDefinition::Module(..)) => continue,
@@ -1844,22 +1898,23 @@ impl Answers {
                             _import_key,
                             module_name,
                             name,
-                            original_name_range,
+                            alias,
                         )) => {
-                            if let Some(original_name_range) = original_name_range {
+                            if let Some(original_name_range) = alias.original_name_range() {
                                 index
                                     .renamed_imports
-                                    .entry((module_name, name))
+                                    .entry((module_name, name.clone()))
                                     .or_default()
                                     .push(original_name_range);
-                                continue;
-                            } else {
-                                (module_name, name)
                             }
+                            // The uses of `y` in `from m import x as y` do not refer to `m.x`.
+                            if matches!(alias, ImportAlias::Renamed(_)) {
+                                continue;
+                            }
+                            (module_name, name)
                         }
                     };
 
-                let reference_range = bindings.idx_to_key(idx).range();
                 // Docstring types are not found by AST scans, so they are not indexed either.
                 if bindings.in_docstring_type(reference_range) {
                     continue;
@@ -1897,7 +1952,7 @@ impl Answers {
         }
     }
 
-    pub fn solve_exported_key<'ctx, 'answer, Ans: LookupAnswer, K: Solve<Ans> + Exported>(
+    pub(crate) fn solve_exported_key<'ctx, 'answer, Ans: LookupAnswer, K: Solve<Ans> + Exported>(
         self: &'answer Arc<Self>,
         exports: &'ctx dyn LookupExport,
         answers: &'ctx Ans,
@@ -1954,7 +2009,7 @@ impl Answers {
     /// Target-side entry point for cross-module iterative driving. The answer
     /// is stored in SCC iteration state on the shared `CalcStack` (via
     /// `thread_state`), so the `get_idx` result is discarded.
-    pub fn solve_idx_erased<Ans: LookupAnswer>(
+    pub(crate) fn solve_idx_erased<Ans: LookupAnswer>(
         self: &Arc<Self>,
         any_idx: &AnyIdx,
         answers: &Ans,
@@ -1982,12 +2037,12 @@ impl Answers {
     }
 
     /// Reserve a result slot for SCC batch publication.
-    pub fn reserve_preliminary(&self, any_idx: &AnyIdx, answer: AnyAnswer) -> bool {
+    pub(crate) fn reserve_preliminary(&self, any_idx: &AnyIdx, answer: AnyAnswer) -> bool {
         dispatch_anyidx!(any_idx, self, reserve_typed, answer)
     }
 
     /// Publish a slot previously reserved by an SCC batch.
-    pub fn publish_reserved_preliminary<Ans: LookupAnswer>(
+    pub(crate) fn publish_reserved_preliminary<Ans: LookupAnswer>(
         &self,
         reserved: &mut ReservedSlot<'_, '_, '_, Ans>,
         errors: Option<ErrorCollector>,
@@ -1999,7 +2054,7 @@ impl Answers {
     }
 
     /// Roll back a slot reserved by an SCC batch if it is still pending.
-    pub fn rollback_reserved_if_pending_preliminary<Ans: LookupAnswer>(
+    pub(crate) fn rollback_reserved_if_pending_preliminary<Ans: LookupAnswer>(
         &self,
         reserved: &mut ReservedSlot<'_, '_, '_, Ans>,
     ) -> bool {
@@ -2051,7 +2106,7 @@ impl Answers {
         unsafe { self.rollback_reserved_if_pending(idx) }
     }
 
-    pub fn solver(&self) -> &Solver {
+    pub(crate) fn solver(&self) -> &Solver {
         &self.solver
     }
 
@@ -2062,13 +2117,13 @@ impl Answers {
 
     /// Merge accumulated trace side effects into the persisted trace store.
     /// No-op if tracing is not enabled.
-    pub(crate) fn merge_trace_side_effects(&self, side_effects: TraceSideEffects) {
+    fn merge_trace_side_effects(&self, side_effects: TraceSideEffects) {
         if let Some(trace_store) = &self.trace {
             trace_store.lock().merge(side_effects);
         }
     }
 
-    pub fn get_type_at(&self, idx: Idx<Key>) -> Option<Type> {
+    pub(crate) fn get_type_at(&self, idx: Idx<Key>) -> Option<Type> {
         Some(self.get_idx(idx)?.ty().clone())
     }
 
@@ -2082,26 +2137,26 @@ impl Answers {
         field.has_explicit_annotation().then(|| field.ty())
     }
 
-    pub fn get_annotation_type_at(&self, idx: Idx<KeyAnnotation>) -> Option<Type> {
+    pub(crate) fn get_annotation_type_at(&self, idx: Idx<KeyAnnotation>) -> Option<Type> {
         self.get_idx(idx)?.annotation.ty.clone()
     }
 
-    pub fn get_type_trace(&self, range: TextRange) -> Option<Type> {
+    pub(crate) fn get_type_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         Some(lock.types.get(&range)?.as_ref().clone())
     }
 
-    pub fn get_expected_type_trace(&self, range: TextRange) -> Option<Type> {
+    pub(crate) fn get_expected_type_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         Some(lock.expected_types.get(&range)?.as_ref().clone())
     }
 
-    pub fn try_get_getter_for_range(&self, range: TextRange) -> Option<Type> {
+    pub(crate) fn try_get_getter_for_range(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         Some(lock.invoked_properties.get(&range)?.as_ref().clone())
     }
 
-    pub fn get_chosen_overload_trace(&self, range: TextRange) -> Option<Type> {
+    pub(crate) fn get_chosen_overload_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         lock.overloaded_callees.get(&range)?.chosen_type()
     }
@@ -2124,7 +2179,7 @@ impl Answers {
     }
 
     /// Returns all the overload, and the index of a chosen one
-    pub fn get_all_overload_trace(
+    pub(crate) fn get_all_overload_trace(
         &self,
         range: TextRange,
     ) -> Option<(Vec<OverloadTrace>, Option<usize>)> {
@@ -2132,7 +2187,7 @@ impl Answers {
         Some(lock.overloaded_callees.get(&range)?.signatures())
     }
 
-    pub fn add_parent_method_mapping(
+    pub(crate) fn add_parent_method_mapping(
         &self,
         child_range: TextRange,
         parent_module: ModulePath,
@@ -2150,11 +2205,11 @@ impl Answers {
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
-    pub fn solver(&self) -> &Solver {
+    pub(crate) fn solver(&self) -> &Solver {
         &self.current().solver
     }
 
-    pub fn record_resolved_trace(&self, loc: TextRange, ty: &Type) {
+    pub(crate) fn record_resolved_trace(&self, loc: TextRange, ty: &Type) {
         if self.current().trace.is_some()
             && let Some(callable) = ty.clone().to_callable()
         {
@@ -2193,7 +2248,54 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn record_attribute_definition_index(
+    /// Records a string literal `key` of a subscript or a dict display, whose value has type `ty`,
+    /// as a reference to the field that it names in each declared TypedDict in `ty`.
+    pub(crate) fn record_typed_dict_key_index(&self, ty: &Type, key: &Expr) {
+        if self.current().index.is_none() {
+            return;
+        }
+        // The reference is the text inside the quotes, which only a single-part literal has.
+        let Expr::StringLiteral(key) = key else {
+            return;
+        };
+        let Some(key) = key.as_single_part_string() else {
+            return;
+        };
+        self.map_over_union(ty, |ty| {
+            if let Type::ClassType(cls) | Type::PartialTypedDict(cls) = ty
+                && self.is_typed_dict_class(cls.class_object())
+            {
+                self.record_attribute_definition_index(
+                    &Type::ClassDef(cls.class_object().dupe()),
+                    &Name::new(key.as_str()),
+                    key.content_range(),
+                    AttributeReferenceKind::StringLiteral,
+                );
+            }
+        });
+    }
+
+    /// Whether a synthesized `__init__` or `__new__` of `cls` takes the field `name` as a keyword
+    /// of the same name. It takes every field, except a dataclass field that `__init__` leaves
+    /// out or renames.
+    pub(crate) fn synthesized_constructor_takes_field(&self, cls: &Class, name: &Name) -> bool {
+        let metadata = self.get_metadata_for_class(cls);
+        let Some(dataclass) = metadata.dataclass_metadata() else {
+            return true;
+        };
+        dataclass.fields.contains_key(name)
+            && matches!(
+                self.get_dataclass_member(cls, name),
+                DataclassMember::Field(_, flags) | DataclassMember::InitVar(_, flags)
+                    if flags.init_by_name && (flags.init || metadata.is_pydantic_model())
+            )
+            && !matches!(
+                self.attrs_init_param_name(cls, name, dataclass),
+                AttrsInitName::Renamed(_)
+            )
+    }
+
+    pub(crate) fn record_attribute_definition_index(
         &self,
         base: &Type,
         attribute_name: &Name,
@@ -2206,23 +2308,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(index) = &self.current().index {
             if let (AttributeReferenceKind::KeywordArgument, Type::ClassDef(cls)) =
                 (reference_kind, base)
+                && !self.synthesized_constructor_takes_field(cls, attribute_name)
             {
-                let metadata = self.get_metadata_for_class(cls);
-                let is_field_parameter = metadata.dataclass_metadata().is_some_and(|dataclass| {
-                    dataclass.fields.contains_key(attribute_name)
-                        && matches!(
-                            self.get_dataclass_member(cls, attribute_name),
-                            DataclassMember::Field(_, flags) | DataclassMember::InitVar(_, flags)
-                                if flags.init_by_name && (flags.init || metadata.is_pydantic_model())
-                        )
-                        && !matches!(
-                            self.attrs_init_param_name(cls, attribute_name, dataclass),
-                            AttrsInitName::Renamed(_)
-                        )
-                });
-                if !is_field_parameter {
-                    return;
-                }
+                return;
             }
             for (
                 AttrInfo {
@@ -2244,7 +2332,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } => {
                         let mut index = index.lock();
                         let references = match reference_kind {
-                            AttributeReferenceKind::Slot => &mut index.slot_references,
+                            AttributeReferenceKind::StringLiteral => {
+                                &mut index.string_literal_references
+                            }
                             AttributeReferenceKind::KeywordArgument => {
                                 &mut index.keyword_argument_references
                             }
@@ -2303,14 +2393,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn record_property_getter(&self, loc: TextRange, getter_ty: &Type) {
+    pub(crate) fn record_property_getter(&self, loc: TextRange, getter_ty: &Type) {
         if self.current().trace.is_some() && !loc.is_empty() {
             self.trace_state()
                 .record_property_getter_trace(loc, Arc::new(getter_ty.clone()));
         }
     }
 
-    pub fn record_type_trace(&self, loc: TextRange, ty: &Type) {
+    pub(crate) fn record_type_trace(&self, loc: TextRange, ty: &Type) {
         if self.current().trace.is_some() && !loc.is_empty() {
             self.trace_state()
                 .record_type_trace(loc, Arc::new(ty.clone()));
@@ -2326,17 +2416,17 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use pyrefly_config::error::ErrorConfig;
+    use pyrefly_config::error::ErrorDisplayConfig;
+    use pyrefly_config::error_kind::ErrorKind;
     use pyrefly_python::ignore::Tool;
     use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
     use ruff_text_size::TextSize;
 
     use super::*;
-    use crate::config::error::ErrorConfig;
-    use crate::config::error::ErrorDisplayConfig;
-    use crate::config::error_kind::ErrorKind;
 
-    fn test_module() -> ModuleInfo {
-        ModuleInfo::new(
+    fn test_module() -> Module {
+        Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(PathBuf::from("main.py")),
             Arc::new("contents".to_owned()),
@@ -2344,7 +2434,7 @@ mod tests {
     }
 
     /// A collector holding one error per offset in `starts`.
-    fn errors_at(module: &ModuleInfo, starts: &[u32]) -> ErrorCollector {
+    fn errors_at(module: &Module, starts: &[u32]) -> ErrorCollector {
         let errors = ErrorCollector::new(module.dupe(), ErrorStyle::Delayed);
         for &start in starts {
             errors
@@ -2546,7 +2636,7 @@ mod tests {
     /// caller has already reserved, and return once its compare-and-swap has
     /// failed against that reservation.
     fn spawn_writer(
-        module: &ModuleInfo,
+        module: &Module,
         destination: &Arc<ErrorCollector>,
         slot: &Arc<AnswerSlot<i32>>,
     ) -> thread::JoinHandle<(i32, bool)> {

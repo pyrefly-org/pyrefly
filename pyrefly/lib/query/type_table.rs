@@ -31,22 +31,24 @@ use pyrefly_util::lined_buffer::PythonASTRange;
 use serde::Serialize;
 use xxhash_rust::xxh64::Xxh64;
 
-use super::TypeShapeContext;
-use super::TypeShapeTrait;
-use super::literal_value_shape_name;
-use super::qname_to_string;
-use super::typed_dict_traits;
+use crate::alt::alias_expansion::CompactTupleIndex;
+use crate::alt::alias_expansion::CompactTuplePart;
+use crate::query::TypeShapeContext;
+use crate::query::TypeShapeTrait;
+use crate::query::literal_value_shape_name;
+use crate::query::qname_to_string;
+use crate::query::typed_dict_traits;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocatedTypeTableRef {
-    pub location: PythonASTRange,
+    pub(crate) location: PythonASTRange,
     #[serde(rename = "type")]
-    pub type_index: usize,
+    pub(crate) type_index: usize,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum IndexedTypeShapeKind {
+pub(crate) enum IndexedTypeShapeKind {
     Named {
         name: String,
         args: Vec<usize>,
@@ -75,8 +77,8 @@ pub enum IndexedTypeShapeKind {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct SerializedTypeTableEntry {
     #[serde(flatten)]
-    pub kind: IndexedTypeShapeKind,
-    pub hash: u64,
+    pub(crate) kind: IndexedTypeShapeKind,
+    pub(crate) hash: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -91,13 +93,15 @@ struct IndexedTypeTableEntry {
 }
 
 pub(super) struct TypeTableBuilder {
+    tuple_aliases: CompactTupleIndex,
     entries: Vec<IndexedTypeTableEntry>,
     seen: HashMap<u64, Vec<usize>>,
 }
 
 impl TypeTableBuilder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            tuple_aliases: CompactTupleIndex::default(),
             entries: Vec::new(),
             seen: HashMap::new(),
         }
@@ -122,7 +126,7 @@ impl TypeTableBuilder {
         self.entries[index].hash
     }
 
-    pub(super) fn into_type_table(self) -> Vec<SerializedTypeTableEntry> {
+    pub(crate) fn into_type_table(self) -> Vec<SerializedTypeTableEntry> {
         self.entries
             .into_iter()
             .map(|entry| SerializedTypeTableEntry {
@@ -310,7 +314,7 @@ pub(super) fn type_to_indexed_shape(
         Type::PartialTypedDict(class_type) => {
             typed_dict_to_indexed_shape(context, class_type, true, table)
         }
-        Type::Type(inner) => {
+        Type::Type(inner) | Type::LiteralAlias(inner) => {
             let inner = type_to_indexed_shape(context, inner, table);
             insert_indexed_named(table, "typing.Type", vec![inner], None, Vec::new())
         }
@@ -730,6 +734,23 @@ fn alias_to_indexed_shape(
             insert_indexed_named(table, "TypeAlias", vec![name, alias_type], None, Vec::new())
         }
         TypeAliasData::Ref(alias) => {
+            if alias.compact_tuple {
+                let mut memo = std::mem::take(&mut table.tuple_aliases);
+                let index = memo.emit(&context.type_env, alias, |part| match part {
+                    CompactTuplePart::Tuple(args) => insert_indexed_named(
+                        table,
+                        "typing.Tuple",
+                        args,
+                        None,
+                        vec![TypeShapeTrait::Tuple],
+                    ),
+                    CompactTuplePart::Leaf(leaf) => type_to_indexed_shape(context, leaf, table),
+                });
+                table.tuple_aliases = memo;
+                if let Some(index) = index {
+                    return index;
+                }
+            }
             let args = alias
                 .args
                 .as_ref()

@@ -19,6 +19,7 @@ use lsp_types::Hover;
 use lsp_types::Uri;
 use protobuf::Message as _;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::docstring::Docstring;
@@ -28,6 +29,7 @@ use pyrefly_python::module_path::ModulePathDetails;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::globals::ImplicitGlobal;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_util::absolutize::Absolutize;
 use pyrefly_util::fs_anyhow;
@@ -67,7 +69,6 @@ use starlark_map::small_set::SmallSet;
 use tracing::error;
 
 use crate::binding::binding::KeyClass;
-use crate::config::config::ConfigFile;
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::HoverResult;
 use crate::lsp::wasm::hover::get_hover_with_verbosity;
@@ -81,7 +82,6 @@ use crate::state::lsp::FindPreference;
 use crate::state::lsp::callee_kind_from_call;
 use crate::state::require::Require;
 use crate::state::state::Transaction;
-use crate::types::globals::ImplicitGlobal;
 
 #[cfg(test)]
 mod snapshot;
@@ -92,15 +92,15 @@ const SCHEME: &str = "scip-python";
 const MANAGER: &str = "python";
 
 #[derive(Debug, Clone)]
-pub struct Package {
-    pub name: String,
-    pub version: String,
+pub(crate) struct Package {
+    pub(crate) name: String,
+    pub(crate) version: String,
 }
 
 impl Package {
     /// The package of the project's own symbols. Explicit values come first, then `[project]`
     /// and `[tool.poetry]` in the project root's `pyproject.toml`.
-    pub fn project(
+    pub(crate) fn project(
         project_root: &Path,
         name: Option<String>,
         version: Option<String>,
@@ -131,7 +131,7 @@ impl Package {
 /// metadata, then each document in path order, then the external symbols. Documents can be
 /// built while the files are being checked, from a solutions hook, and are kept serialized
 /// until they are written.
-pub struct ScipWriter<W> {
+pub(crate) struct ScipWriter<W> {
     writer: Mutex<W>,
     handles: SmallSet<Handle>,
     documents: Mutex<Vec<(String, Vec<u8>)>>,
@@ -145,7 +145,7 @@ pub struct ScipWriter<W> {
 }
 
 impl<W: Write + Send> ScipWriter<W> {
-    pub fn new(
+    pub(crate) fn new(
         mut writer: W,
         handles: &[Handle],
         project_root: &Path,
@@ -192,7 +192,7 @@ impl<W: Write + Send> ScipWriter<W> {
     }
 
     /// Writes documents from the solutions hook and releases their answers afterwards.
-    pub fn start<'a>(self, transaction: &mut Transaction<'a>) -> Arc<Self>
+    pub(crate) fn start<'a>(self, transaction: &mut Transaction<'a>) -> Arc<Self>
     where
         W: 'a,
     {
@@ -224,7 +224,7 @@ impl<W: Write + Send> ScipWriter<W> {
     }
 
     /// Builds the document of `handle`, if it is one of the indexed files.
-    pub fn write_document(&self, transaction: &Transaction, handle: &Handle) -> anyhow::Result<()> {
+    fn write_document(&self, transaction: &Transaction, handle: &Handle) -> anyhow::Result<()> {
         if !self.handles.contains(handle) {
             return Ok(());
         }
@@ -242,7 +242,7 @@ impl<W: Write + Send> ScipWriter<W> {
     }
 
     /// Detaches the solutions hook, then writes the documents and the external symbols.
-    pub fn finish(self: Arc<Self>, transaction: &mut Transaction) -> anyhow::Result<W> {
+    pub(crate) fn finish(self: Arc<Self>, transaction: &mut Transaction) -> anyhow::Result<W> {
         transaction.set_solutions_hook(None);
         transaction.set_evict_answers_after_scip_hook(false);
         let scip = Arc::into_inner(self).expect("the solutions hook holds the only other copy");

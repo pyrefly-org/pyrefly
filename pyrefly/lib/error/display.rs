@@ -6,17 +6,17 @@
  */
 
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_types::display::TypeDisplayContext;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FunctionKind;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckKind;
-use crate::types::display::TypeDisplayContext;
-use crate::types::env::TypeEnv;
-use crate::types::types::Type;
 
 impl ErrorContext {
-    pub fn format(&self, env: &dyn TypeEnv) -> String {
+    pub(crate) fn format(&self, env: &dyn TypeEnv) -> String {
         match self {
             Self::BadContextManager(cm) => {
                 format!("Cannot use `{}` as a context manager", cm.display_with(env))
@@ -70,7 +70,7 @@ impl ErrorContext {
 impl TypeCheckKind {
     /// Note: `got` and `want` should be processed through `AnswersSolver::for_display` before calling this function
     /// otherwise printed type representations may be non-deterministic due to unsolved vars
-    pub fn format_error(
+    pub(crate) fn format_error(
         &self,
         env: &dyn TypeEnv,
         got: &Type,
@@ -317,7 +317,7 @@ impl TypeCheckKind {
     }
 }
 
-pub fn function_suffix(
+pub(crate) fn function_suffix(
     env: &dyn TypeEnv,
     func_kind: Option<&FunctionKind>,
     current_module: ModuleName,

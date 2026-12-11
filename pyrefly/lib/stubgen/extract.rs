@@ -23,6 +23,7 @@ use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::Params;
 use pyrefly_types::callable::Required;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::types::Type;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
@@ -49,19 +50,18 @@ use crate::export::definitions::Definitions;
 use crate::export::definitions::DunderAllEntry;
 use crate::export::definitions::DunderAllKind;
 use crate::state::state::Transaction;
-use crate::types::env::TypeEnv;
 
 /// A single module's stub content, in source order.
-pub struct ModuleStub {
-    pub items: Vec<StubItem>,
+pub(crate) struct ModuleStub {
+    pub(crate) items: Vec<StubItem>,
     /// Whether any item uses `Incomplete` (so we know whether to
     /// emit `from _typeshed import Incomplete`).
-    pub uses_incomplete: bool,
+    pub(crate) uses_incomplete: bool,
     /// Names used by generated annotations that must be imported from `typing`.
-    pub typing_imports: BTreeSet<&'static str>,
+    pub(crate) typing_imports: BTreeSet<&'static str>,
 }
 
-pub enum StubItem {
+pub(crate) enum StubItem {
     Import(StubImport),
     Function(StubFunction),
     Class(StubClass),
@@ -69,56 +69,56 @@ pub enum StubItem {
     TypeAlias(StubTypeAlias),
 }
 
-pub struct StubImport {
-    pub text: String,
-    pub is_future: bool,
+pub(crate) struct StubImport {
+    pub(crate) text: String,
+    pub(crate) is_future: bool,
 }
 
-pub struct StubFunction {
-    pub name: String,
-    pub is_async: bool,
-    pub type_params: Option<String>,
-    pub decorators: Vec<String>,
-    pub params: Vec<StubParam>,
-    pub return_type: Option<String>,
-    pub docstring: Option<String>,
+pub(crate) struct StubFunction {
+    pub(crate) name: String,
+    pub(crate) is_async: bool,
+    pub(crate) type_params: Option<String>,
+    pub(crate) decorators: Vec<String>,
+    pub(crate) params: Vec<StubParam>,
+    pub(crate) return_type: Option<String>,
+    pub(crate) docstring: Option<String>,
 }
 
-pub struct StubParam {
-    pub prefix: &'static str,
-    pub name: String,
-    pub annotation: Option<String>,
-    pub default: Option<String>,
+pub(crate) struct StubParam {
+    pub(crate) prefix: &'static str,
+    pub(crate) name: String,
+    pub(crate) annotation: Option<String>,
+    pub(crate) default: Option<String>,
 }
 
-pub struct StubClass {
-    pub name: String,
-    pub type_params: Option<String>,
-    pub bases: String,
-    pub decorators: Vec<String>,
-    pub body: Vec<StubItem>,
-    pub docstring: Option<String>,
+pub(crate) struct StubClass {
+    pub(crate) name: String,
+    pub(crate) type_params: Option<String>,
+    pub(crate) bases: String,
+    pub(crate) decorators: Vec<String>,
+    pub(crate) body: Vec<StubItem>,
+    pub(crate) docstring: Option<String>,
 }
 
-pub struct StubVariable {
-    pub name: String,
-    pub annotation: Option<String>,
-    pub value: Option<String>,
+pub(crate) struct StubVariable {
+    pub(crate) name: String,
+    pub(crate) annotation: Option<String>,
+    pub(crate) value: Option<String>,
 }
 
-pub struct StubTypeAlias {
+pub(crate) struct StubTypeAlias {
     /// e.g. `type Vector = list[float]`.
-    pub text: String,
+    pub(crate) text: String,
 }
 
 /// Configuration for stub extraction.
-pub struct ExtractConfig {
-    pub include_private: bool,
-    pub include_docstrings: bool,
+pub(crate) struct ExtractConfig {
+    pub(crate) include_private: bool,
+    pub(crate) include_docstrings: bool,
 }
 
 /// Extract a `ModuleStub` from a type-checked module.
-pub fn extract_module_stub(
+pub(crate) fn extract_module_stub(
     transaction: &Transaction,
     handle: &Handle,
     config: &ExtractConfig,
@@ -962,13 +962,19 @@ fn extract_assign_name(
         .and_then(|idx| ctx.answers.get_type_at(idx))
         .and_then(|ty| format_type(&ty, ctx));
 
+    // Keep assignments without inferred types when no literal value is available.
+    if annotation.is_none() && value.is_none() {
+        ctx.uses_incomplete = true;
+        annotation = Some("Incomplete".to_owned());
+    }
+
     // A bare assignment in a class body is an implicit class variable.
     if in_class && let Some(ann) = &annotation {
         ctx.typing_imports.insert("ClassVar");
         annotation = Some(format!("ClassVar[{ann}]"));
     }
 
-    (annotation.is_some() || value.is_some()).then(|| StubVariable {
+    Some(StubVariable {
         name: name.to_owned(),
         annotation,
         value,
@@ -1018,6 +1024,7 @@ fn resolve_dunder_all(body: &[Stmt], module_info: &Module) -> Option<HashSet<Nam
         body,
         module_info.name(),
         module_info.path().is_init(),
+        true,
         SysInfo::default(),
     );
     if !matches!(defs.dunder_all.kind, DunderAllKind::Specified) {
@@ -1152,5 +1159,63 @@ fn expr_source_text(module_info: &Module, range: TextRange) -> String {
         format!("({text})")
     } else {
         text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stubgen::emit::emit_stub;
+    use crate::test::util::TestEnv;
+
+    #[test]
+    fn test_stubgen_assignments_without_inferred_types() {
+        let (state, handle) = TestEnv::one(
+            "main",
+            "if False:\n    COMPUTED = object()\n    LITERAL = 1\n",
+        )
+        .to_state();
+        let transaction = state.transaction();
+        let handle = handle("main");
+        let answers = transaction.get_answers(&handle).unwrap();
+        let ast = transaction.get_ast(&handle).unwrap();
+        let module_info = transaction.get_module_info(&handle).unwrap();
+        let type_env = transaction.type_env(&handle);
+        let config = ExtractConfig {
+            include_private: false,
+            include_docstrings: false,
+        };
+        let Stmt::If(if_stmt) = &ast.body[0] else {
+            panic!("Expected an if statement");
+        };
+        // The binder omits this body. Extract it directly to test missing inferred types.
+        for (in_class, expected) in [
+            (
+                false,
+                "from _typeshed import Incomplete\n\nCOMPUTED: Incomplete\nLITERAL = 1\n",
+            ),
+            (
+                true,
+                "from typing import ClassVar\nfrom _typeshed import Incomplete\n\nCOMPUTED: ClassVar[Incomplete]\nLITERAL = 1\n",
+            ),
+        ] {
+            let mut ctx = ExtractionContext {
+                answers: &answers,
+                type_env: &type_env,
+                module_info: &module_info,
+                config: &config,
+                uses_incomplete: false,
+                typing_imports: BTreeSet::new(),
+                function_map: &HashMap::new(),
+                dunder_all: &None,
+            };
+            let items = extract_stmts(&if_stmt.body, &mut ctx, in_class, false);
+            let stub = ModuleStub {
+                items,
+                uses_incomplete: ctx.uses_incomplete,
+                typing_imports: ctx.typing_imports,
+            };
+            pretty_assertions::assert_str_eq!(expected, emit_stub(&stub));
+        }
     }
 }

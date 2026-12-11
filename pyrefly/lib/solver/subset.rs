@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::iter;
@@ -15,20 +16,35 @@ use itertools::Itertools;
 use itertools::izip;
 use pyrefly_python::dunder;
 use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::PrefixParam;
+use pyrefly_types::callable::Required;
+use pyrefly_types::callable::params_are_gradual_variadic;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::ShapeError;
 use pyrefly_types::dimension::contains_var_in_type;
 use pyrefly_types::dimension::gradual_size;
 use pyrefly_types::dimension::is_gradual_size;
 use pyrefly_types::dimension::type_is_gradual_fast;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::PropertyRole;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::shaped_array::IntTupleView;
 use pyrefly_types::shaped_array::is_tuple_carrier_shape_middle;
 use pyrefly_types::shaped_array::tuple_carrier_to_shape;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_alias::TypeAliasData;
+use pyrefly_types::type_alias::TypeAliasRef;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::type_var::Variance;
 use pyrefly_types::typed_dict::ANONYMOUS_TYPED_DICT;
 use pyrefly_types::typed_dict::AnonymousTypedDictInner;
 use pyrefly_types::typed_dict::ExtraItem;
@@ -37,9 +53,12 @@ use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::BoundMethod;
 use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::Forall;
+use pyrefly_types::types::Forallable;
 use pyrefly_types::types::Overload;
 use pyrefly_types::types::OverloadType;
+use pyrefly_types::types::Type;
 use pyrefly_types::types::UnpackKind;
+use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::visit::Visit;
@@ -48,10 +67,13 @@ use ruff_text_size::TextRange;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
+use crate::alt::alias_expansion::is_fixed_tuple_leaf;
+use crate::alt::alias_expansion::mark_compact_tuple_refs;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallValue;
 use crate::alt::expr::TypeOrExpr;
+use crate::alt::solve::AliasExpansionBudget;
 use crate::alt::types::class_metadata::ProtocolMetadata;
 use crate::solver::shape::has_int_tuple_bound;
 use crate::solver::shape::type_as_intvar_solution;
@@ -67,23 +89,6 @@ use crate::solver::solver::SubsetCacheEntry;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::SubsetWithSnapshotResult;
 use crate::solver::solver::TypedDictSubsetError;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Params;
-use crate::types::callable::PrefixParam;
-use crate::types::callable::Required;
-use crate::types::callable::params_are_gradual_variadic;
-use crate::types::class::ClassType;
-use crate::types::env::TypeEnv;
-use crate::types::function::PropertyRole;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::tuple::Tuple;
-use crate::types::type_alias::TypeAliasData;
-use crate::types::type_var::Restriction;
-use crate::types::type_var::Variance;
-use crate::types::types::Forallable;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
 /// Extract a `TypeAliasData` reference from a `Type` that wraps one,
 /// either directly as `Type::TypeAlias` or inside `Type::Forall`.
@@ -1386,6 +1391,88 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         )
     }
 
+    /// Compare compact, closed tuple graphs without spending solver stack depth on each
+    /// alias edge. A pair of borrowed bodies is visited once within this comparison;
+    /// no provisional result or solver assumption is stored in the shared subset cache.
+    fn is_subset_compact_tuple(
+        &mut self,
+        got: &Type,
+        want: &Type,
+    ) -> Option<Result<(), SubsetError>> {
+        fn alias_ref(ty: &Type) -> Option<&TypeAliasRef> {
+            match ty {
+                Type::UntypedAlias(data) if let TypeAliasData::Ref(r) = data.as_ref() => Some(r),
+                _ => None,
+            }
+        }
+        if !(alias_ref(got)?.compact_tuple && alias_ref(want)?.compact_tuple) {
+            return None;
+        }
+        const MAX_PENDING_PAIRS: usize = 32_768;
+        let order = self.type_order;
+        let mut remaining = MAX_PENDING_PAIRS;
+        let mut pending = vec![(got, want)];
+        let mut seen = SmallSet::new();
+        let mut leaves = Vec::new();
+        while let Some((mut got, mut want)) = pending.pop() {
+            if let Some(r) = alias_ref(got) {
+                got = order.raw_monomorphic_alias_body(r)?;
+            }
+            if let Some(r) = alias_ref(want) {
+                want = order.raw_monomorphic_alias_body(r)?;
+            }
+            if !seen.insert((ptr::from_ref(got), ptr::from_ref(want))) {
+                continue;
+            }
+            match (got, want) {
+                (Type::Tuple(Tuple::Concrete(got)), Type::Tuple(Tuple::Concrete(want))) => {
+                    if got.len() != want.len() {
+                        return Some(Err(SubsetError::Other));
+                    }
+                    let Some(left) = remaining.checked_sub(got.len()) else {
+                        return Some(Err(SubsetError::TypeAliasComparisonLimit));
+                    };
+                    remaining = left;
+                    pending.extend(got.iter().zip(want.iter()).rev());
+                }
+                // Use the regular relation for leaves and for tuple-versus-class checks.
+                // No unresolved inference variable is part of either graph.
+                (_, _)
+                    if [got, want].into_iter().all(|ty| {
+                        is_fixed_tuple_leaf(ty) || matches!(ty, Type::Tuple(Tuple::Concrete(_)))
+                    }) =>
+                {
+                    leaves.push((got, want));
+                }
+                _ => return None,
+            }
+        }
+        // A tuple paired with a nominal or protocol type must go through the
+        // usual relation. Restore the provenance of its edges before it leaves
+        // the borrowed walk, so types reached by __getitem__ are still compact.
+        fn prepare<'a>(
+            copies: &mut AliasExpansionBudget,
+            ty: &'a Type,
+        ) -> Result<Cow<'a, Type>, SubsetError> {
+            if matches!(ty, Type::Tuple(Tuple::Concrete(_))) {
+                copies
+                    .charge(ty, 0)
+                    .map_err(|_| SubsetError::TypeAliasComparisonLimit)?;
+                let mut shell = ty.clone();
+                mark_compact_tuple_refs(&mut shell);
+                Ok(Cow::Owned(shell))
+            } else {
+                Ok(Cow::Borrowed(ty))
+            }
+        }
+        let mut copies = AliasExpansionBudget::new();
+        Some(all(leaves.into_iter(), |(got, want)| {
+            let got = prepare(&mut copies, got)?;
+            let want = prepare(&mut copies, want)?;
+            self.is_subset_eq(&got, &want)
+        }))
+    }
+
     fn is_subset_tuple(&mut self, got: &Tuple, want: &Tuple) -> Result<(), SubsetError> {
         match (got, want) {
             (Tuple::Concrete(lelts), Tuple::Concrete(uelts)) => {
@@ -2432,17 +2519,53 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         }
     }
 
-    /// Implementation of subset equality for Type, other than Var.
-    ///
-    /// For potentially-recursive checks (protocols and recursive type aliases),
-    /// this uses `subset_cache` to both detect cycles (coinductive reasoning) and
-    /// memoize results (preventing exponential blowup). On failure, entries added
-    /// during the failing computation are rolled back by popping the map back to
-    /// the saved size, invalidating intermediate results that may have relied on
-    /// a coinductive assumption that turned out to be false.
-    pub fn is_subset_eq_impl(&mut self, got: &Type, want: &Type) -> Result<(), SubsetError> {
+    /// A concrete arithmetic expression can be checked immediately. An unbound or
+    /// provisionally gradual expression can still become precise after later arguments.
+    fn int_comparison_needs_bounds(original: &Type, expanded: &Type) -> bool {
+        matches!(original, Type::Int(dim) if dim.has_var_arithmetic())
+            && (type_is_gradual_fast(expanded) || expanded.may_contain_placeholder_var())
+    }
+
+    /// Record a comparison that will be checked at the call boundary. A `true` result means
+    /// the caller should continue matching the rest of the argument.
+    fn defer_int_comparison(
+        &mut self,
+        got: &Type,
+        want: &Type,
+        got_expanded: &Type,
+        want_expanded: &Type,
+    ) -> bool {
+        if let Some(comparisons) = &mut self.deferred_int_comparisons
+            && !matches!(
+                self.active_call_context.argument_side(),
+                ArgumentSide::NotAnalyzingACall
+            )
+            && (Self::int_comparison_needs_bounds(got, got_expanded)
+                || Self::int_comparison_needs_bounds(want, want_expanded))
+        {
+            comparisons.push((got.clone(), want.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Check non-Var types, using the cache for coinductive protocol and alias checks.
+    /// Cached checks must not depend on pending dimension comparisons.
+    pub(crate) fn is_subset_eq_impl(&mut self, got: &Type, want: &Type) -> Result<(), SubsetError> {
+        let can_be_recursive = self.can_be_recursive(got, want);
+        if self.deferred_int_comparisons.is_some()
+            && (can_be_recursive
+                || matches!(
+                    got,
+                    Type::Intersect(_) | Type::Overload(_) | Type::Overloaded(_)
+                )
+                || matches!(want, Type::Union(_)))
+        {
+            return self.with_immediate_int_checks(|me| me.is_subset_eq_impl(got, want));
+        }
         let context_key = self.active_call_context.subset_cache_context();
-        let cache_key = if self.can_be_recursive(got, want) {
+        let cache_key = if can_be_recursive {
             // Cache keys include which argument is being matched, so argument-scoped comparisons
             // do not suppress context-sensitive side effects.
             // The vast majority of checks run under `Default` context.
@@ -2533,6 +2656,12 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             (got, Type::SpecializedClassDef(want)) => {
                 self.is_subset_eq(got, &Type::type_of(Type::ClassType(want.clone())))
             }
+            (Type::LiteralAlias(inner), want) => {
+                self.is_subset_eq(&Type::type_of((**inner).clone()), want)
+            }
+            (got, Type::LiteralAlias(inner)) => {
+                self.is_subset_eq(got, &Type::type_of((**inner).clone()))
+            }
             (got_ty, want_ty)
                 if let Some(got_alias) = as_type_alias(got_ty)
                     && let Some(want_alias) = as_type_alias(want_ty) =>
@@ -2556,6 +2685,11 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                         .as_value(self.type_order.stdlib()),
                     want,
                 )
+            }
+            (Type::UntypedAlias(_), Type::UntypedAlias(_))
+                if let Some(result) = self.is_subset_compact_tuple(got, want) =>
+            {
+                result
             }
             (Type::UntypedAlias(got_data), _) => {
                 self.is_subset_eq(&self.type_order.untype_alias(got_data), want)
@@ -2646,6 +2780,16 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 self.solver
                     .expand_with_bounds(&mut want_expanded, &self.type_order);
 
+                // A bare variable opposite the arithmetic can still participate in inference.
+                // Do not defer the binding of that variable along with the dependent comparison.
+                let is_bare_var = |dim: &Int| matches!(dim, Int::Symbolic(inner) if matches!(inner.as_ref(), Type::Var(_)));
+                if !is_bare_var(s1)
+                    && !is_bare_var(s2)
+                    && self.defer_int_comparison(got, want, &got_expanded, &want_expanded)
+                {
+                    return Ok(());
+                }
+
                 // Gradual-size fast path. This catches existing gradual leaves
                 // without allocating canonical copies on the common success path.
                 //
@@ -2708,6 +2852,9 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 let mut got_expanded = Type::Int(s.clone());
                 self.solver
                     .expand_with_bounds(&mut got_expanded, &self.type_order);
+                if self.defer_int_comparison(got, want, &got_expanded, want) {
+                    return Ok(());
+                }
                 if let Type::Int(Int::Symbolic(got_symbolic)) = &got_expanded
                     && !matches!(got_symbolic.as_ref(), Type::Int(_))
                 {
@@ -2740,6 +2887,9 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 let mut want_expanded = Type::Int(s.clone());
                 self.solver
                     .expand_with_bounds(&mut want_expanded, &self.type_order);
+                if self.defer_int_comparison(got, want, got, &want_expanded) {
+                    return Ok(());
+                }
                 if let Type::Int(Int::Symbolic(want_symbolic)) = &want_expanded
                     && !matches!(want_symbolic.as_ref(), Type::Int(_))
                 {
@@ -3084,11 +3234,6 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             {
                 Ok(())
             }
-            (Type::ClassType(cls), want @ Type::Int(_))
-                if cls.is(KnownClass::Int) && is_gradual_size(want) =>
-            {
-                Ok(())
-            }
             (Type::ClassType(cls), Type::Int(Int::Symbolic(inner)))
                 if cls.is(KnownClass::Int)
                     && matches!(inner.as_ref(), Type::Var(_) | Type::Quantified(_)) =>
@@ -3117,6 +3262,21 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     }
                     _ => Err(SubsetError::Other),
                 }
+            }
+            // A plain `int` can satisfy a gradual extent, but cannot establish a fixed size.
+            (Type::ClassType(cls), Type::Int(_)) if cls.is(KnownClass::Int) => {
+                if is_gradual_size(want) {
+                    return Ok(());
+                }
+                if self.deferred_int_comparisons.is_some() {
+                    let mut want_expanded = want.clone();
+                    self.solver
+                        .expand_with_bounds(&mut want_expanded, &self.type_order);
+                    if self.defer_int_comparison(got, want, got, &want_expanded) {
+                        return Ok(());
+                    }
+                }
+                Err(SubsetError::Other)
             }
             (Type::Kwargs(_), _) => {
                 // We know kwargs will always be a dict w/ str keys

@@ -196,6 +196,8 @@ pub enum ErrorKind {
     /// An error caused by unpacking.
     /// e.g. attempting to unpack an iterable into the wrong number of variables.
     BadUnpacking,
+    /// Broadcasting implicitly prepends singleton axes to an array of known rank.
+    BroadcastRankPromotion,
     /// A Polars DataFrame's data columns do not match the column set declared by its `schema=`.
     ColumnSchemaMismatch,
     /// A Polars DataFrame column literal has an element that does not fit the column's first-element dtype.
@@ -499,6 +501,10 @@ pub enum ErrorKind {
     RevealType,
     /// Passing a string to something that expects an iterable of strings.
     StringAsIterable,
+    /// A rank-promoting broadcast skips a leading axis that could have matched.
+    SuspiciousBroadcastRankPromotion,
+    /// The checker could not expand or compare a type alias within its work limit.
+    TypeAliasTooComplex,
     /// DEPRECATED: use [ImplicitAnyAttribute] (`implicit-any-attribute`) instead.
     /// Kept so that existing `# pyrefly: ignore[unannotated-attribute]` comments
     /// and config entries continue to work. This variant is never emitted by
@@ -655,7 +661,7 @@ impl ErrorKind {
 
     /// Returns the parent error kind, if this is a sub-kind of another error.
     /// Suppressing the parent kind also suppresses this kind.
-    pub fn parent_kind(self) -> Option<ErrorKind> {
+    pub(crate) fn parent_kind(self) -> Option<ErrorKind> {
         match self {
             ErrorKind::AssertTypeUnspellableSubtype => Some(ErrorKind::AssertType),
             ErrorKind::DirectAbstractBaseInstantiation => Some(ErrorKind::BadInstantiation),
@@ -692,7 +698,7 @@ impl ErrorKind {
 
     /// Returns the deprecated alias for this error kind, if any.
     /// The deprecated name is still accepted in suppressions and config.
-    pub fn deprecated_alias(self) -> Option<ErrorKind> {
+    pub(crate) fn deprecated_alias(self) -> Option<ErrorKind> {
         match self {
             ErrorKind::BadOverrideParamName => Some(ErrorKind::BadParamNameOverride),
             ErrorKind::IncompatibleOverloadArgument => {
@@ -720,6 +726,7 @@ impl ErrorKind {
             ErrorKind::AttributeAssignOnNever => Severity::Warn,
             ErrorKind::BadDescriptorInheritance => Severity::Warn,
             ErrorKind::BadOverrideDescriptor => Severity::Ignore,
+            ErrorKind::BroadcastRankPromotion => Severity::Ignore,
             ErrorKind::CoverageMissing => Severity::Warn,
             ErrorKind::CoveragePartial => Severity::Warn,
             ErrorKind::Deprecated => Severity::Warn,
@@ -873,6 +880,7 @@ impl ErrorKind {
                     | ErrorKind::InvalidIgnoreComment
                     | ErrorKind::OverlappingOverload
                     | ErrorKind::RedundantCast
+                    | ErrorKind::SuspiciousBroadcastRankPromotion
                     | ErrorKind::UnnecessaryTypeConversion
                     | ErrorKind::UnusedImport
                     | ErrorKind::UnusedParameter
@@ -881,7 +889,8 @@ impl ErrorKind {
     }
 
     /// Coverage kinds are emitted only by `pyrefly coverage check`.
-    pub fn is_coverage(self) -> bool {
+    #[cfg(test)]
+    fn is_coverage(self) -> bool {
         matches!(
             self,
             ErrorKind::CoverageMissing | ErrorKind::CoveragePartial

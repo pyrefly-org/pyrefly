@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use dupe::Dupe;
@@ -14,6 +15,7 @@ use itertools::Itertools;
 use pretty_assertions::assert_eq;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::module::TextRangeWithModule;
+use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
@@ -248,22 +250,135 @@ fn overridden_method_references_from_unsaved_file() {
     );
 }
 
-/// Applies the reference edits used by rename to a source file, its stub, and a consumer.
-///
-/// The rename starts in `lib.py` unless `shadowing_source` is given. In that case, the rename
-/// starts in `shadow/lib.py`, a module that is also named `lib` but that imports never resolve to.
+/// Renames `name` from each whole-word occurrence of it in `files`, as `textDocument/rename`
+/// does, and groups the occurrences by the edits that they make. Each file is a path relative to
+/// the import root and its code. As in the editor, the file of the occurrence is checked and the
+/// other files are only indexed. An occurrence is marked if prepare rename does not offer its
+/// range, and a group shows each line that its rename changes.
+fn rename_from_each_occurrence(files: &[(&str, &str)], name: &str) -> String {
+    let root = TempDir::new().unwrap();
+    let mut env = TestEnv::new()
+        .with_site_package_paths(vec![root.path().join("site-packages")])
+        .with_default_require_level(Require::Indexing)
+        .with_run_require(Require::Indexing);
+    let mut handles = Vec::new();
+    for (file, _) in files {
+        let path = root.path().join(file);
+        let module = file.strip_prefix("site-packages/").unwrap_or(file);
+        let module = module.split_once('.').unwrap().0.replace('/', ".");
+        let module = module.strip_suffix(".__init__").unwrap_or(&module);
+        handles.push(Handle::new(
+            ModuleName::from_str(module),
+            ModulePath::filesystem(path.clone()),
+            env.sys_info(),
+        ));
+        env.add_real_path(module, path);
+    }
+    for (file, code) in files {
+        let path = root.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, code).unwrap();
+    }
+    let (state, _) = env.to_state();
+    let relative_path = |path: &Path| {
+        path.strip_prefix(root.path())
+            .unwrap()
+            .components()
+            .map(|component| component.as_os_str().to_str().unwrap())
+            .join("/")
+    };
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for ((file, code), handle) in files.iter().zip(&handles) {
+        let mut transaction = state.transaction();
+        transaction.run(&[handle.dupe()], Require::Everything, None);
+        for (position, _) in code.match_indices(name) {
+            if is_word(code[..position].chars().next_back())
+                || is_word(code[position + name.len()..].chars().next())
+            {
+                continue;
+            }
+            let line = code[..position].matches('\n').count() + 1;
+            let column = position - code[..position].rfind('\n').map_or(0, |i| i + 1) + 1;
+            let range = TextRange::at(
+                TextSize::try_from(position).unwrap(),
+                TextSize::try_from(name.len()).unwrap(),
+            );
+            let occurrence = if transaction.prepare_rename(handle, range.start()) == Some(range) {
+                format!("{file}:{line}:{column}")
+            } else {
+                format!("{file}:{line}:{column} (prepare rename refused)")
+            };
+            let definitions = transaction.find_definition(
+                handle,
+                range.start(),
+                FindPreference {
+                    import_behavior: ImportBehavior::StopAtRenamedImports,
+                    resolve_call_dunders: false,
+                    ..Default::default()
+                },
+            );
+            let edits = match definitions {
+                Err(_) => "No definition\n".to_owned(),
+                Ok(definitions) => {
+                    let definition = definitions.first();
+                    transaction
+                        .find_global_references_from_definition(
+                            *handle.sys_info(),
+                            definition.metadata.clone(),
+                            TextRangeWithModule::new(
+                                definition.module.clone(),
+                                definition.definition_range,
+                            ),
+                            ReferenceOptions::textual_only(true),
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(|(module, ranges)| {
+                            let path = relative_path(module.path().as_path());
+                            let mut code = module.contents().as_str().to_owned();
+                            for range in ranges.into_iter().rev() {
+                                code.replace_range(Range::<usize>::from(range), "renamed");
+                            }
+                            code.lines()
+                                .zip(module.contents().lines())
+                                .enumerate()
+                                .filter(|(_, (renamed, original))| renamed != original)
+                                .map(|(i, (renamed, _))| format!("{path}:{}: {renamed}\n", i + 1))
+                                .collect::<String>()
+                        })
+                        .sorted()
+                        .collect::<String>()
+                }
+            };
+            match groups.iter_mut().find(|(group, _)| *group == edits) {
+                Some((_, occurrences)) => occurrences.push(occurrence),
+                None => groups.push((edits, vec![occurrence])),
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(edits, occurrences)| format!("From {}:\n{edits}", occurrences.join(", ")))
+        .join("\n")
+}
+
+/// Applies the reference edits used by rename to a source file `lib.py`, its stub `lib.pyi`, and a
+/// consumer `consumer.py`. The rename starts at `position` in the file `start`, which is one of
+/// them or `shadow/lib.py`: a copy of the source in a module that is also named `lib` but that
+/// imports never resolve to.
 fn rename_paired_symbol(
     source: &str,
     stub: &str,
     consumer: &str,
-    shadowing_source: Option<&str>,
+    start: &str,
     position: usize,
 ) -> Vec<(String, String)> {
     replace_paired_references(
         source,
         stub,
         consumer,
-        shadowing_source,
+        start,
         position,
         ReferenceOptions::textual_only(true),
     )
@@ -275,7 +390,7 @@ fn replace_paired_references(
     source: &str,
     stub: &str,
     consumer: &str,
-    shadowing_source: Option<&str>,
+    start: &str,
     position: usize,
     options: ReferenceOptions,
 ) -> Vec<(String, String)> {
@@ -290,21 +405,18 @@ fn replace_paired_references(
         fs::write(&path, code).unwrap();
         env.add_real_path(name, path);
     }
-    let renamed_path = match shadowing_source {
-        Some(code) => {
-            let path = root.path().join("shadow").join("lib.py");
-            fs::create_dir(path.parent().unwrap()).unwrap();
-            fs::write(&path, code).unwrap();
-            path
-        }
-        None => root.path().join("lib.py"),
-    };
+    fs::create_dir(root.path().join("shadow")).unwrap();
+    fs::write(root.path().join("shadow").join("lib.py"), source).unwrap();
     let (state, handle) = env.to_state();
-    let stub_handle = handle("lib");
+    let module_handle = handle(if start == "consumer.py" {
+        "consumer"
+    } else {
+        "lib"
+    });
     let source_handle = Handle::new(
-        stub_handle.module(),
-        ModulePath::filesystem(renamed_path),
-        *stub_handle.sys_info(),
+        module_handle.module(),
+        ModulePath::filesystem(root.path().join(start)),
+        *module_handle.sys_info(),
     );
     let mut transaction = state.transaction();
     transaction.run(&[source_handle.dupe()], Require::Everything, None);
@@ -349,60 +461,353 @@ fn replace_paired_references(
     result
 }
 
+/// Rename must give the same edits from every occurrence of a symbol or a parameter that a source
+/// file and its stub both declare.
+// Bug: a rename that starts in the stub, or in a consumer whose import resolves to the stub, does
+// not rename the source.
 #[test]
-fn test_rename_source_updates_stub_and_consumers() {
-    for (source, stub, consumer, name) in [
-        (
-            "def item() -> int:\n    return 1\n",
-            "def item() -> int: ...\n",
-            "from lib import item\nitem()\n",
-            "item",
-        ),
-        (
-            "class Item:\n    pass\n",
-            "class Item: ...\n",
-            "from lib import Item\nx: Item = Item()\n",
-            "Item",
-        ),
-        (
-            "item = 1\n",
-            "item: int\n",
-            "from lib import item\nx = item\n",
-            "item",
-        ),
-        (
-            "item: int = 1\n",
-            "item: int\n",
-            "from lib import item\nx = item\n",
-            "item",
-        ),
-        (
-            "class Item:\n    def item(self) -> int:\n        return 1\n",
-            "class Item:\n    def item(self) -> int: ...\n",
-            "from lib import Item\nItem().item()\n",
-            "item",
-        ),
-        (
-            "class Item:\n    item: int = 1\n",
-            "class Item:\n    item: int\n",
-            "from lib import Item\nx = Item.item\n",
-            "item",
-        ),
-        (
-            "class Outer:\n    class Item:\n        pass\n",
-            "class Outer:\n    class Item: ...\n",
-            "from lib import Outer\nx: Outer.Item = Outer.Item()\n",
-            "Item",
-        ),
-    ] {
-        assert_eq!(
-            rename_paired_symbol(source, stub, consumer, None, source.find(name).unwrap()),
-            vec![
-                ("consumer.py".to_owned(), consumer.replace(name, "renamed")),
-                ("lib.py".to_owned(), source.replace(name, "renamed")),
-                ("lib.pyi".to_owned(), stub.replace(name, "renamed")),
+fn test_rename_paired_symbol_from_every_occurrence() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "def item() -> int:\n    return 1\n"),
+                ("lib.pyi", "def item() -> int: ...\n"),
+                (
+                    "consumer.py",
+                    "from lib import item\nimport lib\nitem()\nlib.item()\n"
+                )
             ],
-        );
+            "item"
+        ),
+        r#"From lib.py:1:5:
+consumer.py:1: from lib import renamed
+consumer.py:3: renamed()
+consumer.py:4: lib.renamed()
+lib.py:1: def renamed() -> int:
+lib.pyi:1: def renamed() -> int: ...
+
+From lib.pyi:1:5, consumer.py:1:17, consumer.py:3:1, consumer.py:4:5:
+consumer.py:1: from lib import renamed
+consumer.py:3: renamed()
+consumer.py:4: lib.renamed()
+lib.pyi:1: def renamed() -> int: ...
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "class Item:\n    pass\n"),
+                ("lib.pyi", "class Item: ...\n"),
+                (
+                    "consumer.py",
+                    "from lib import Item\nimport lib\nx: Item = Item()\ny: lib.Item = lib.Item()\n"
+                )
+            ],
+            "Item"
+        ),
+        r#"From lib.py:1:7:
+consumer.py:1: from lib import renamed
+consumer.py:3: x: renamed = renamed()
+consumer.py:4: y: lib.renamed = lib.renamed()
+lib.py:1: class renamed:
+lib.pyi:1: class renamed: ...
+
+From lib.pyi:1:7, consumer.py:1:17, consumer.py:3:4, consumer.py:3:11, consumer.py:4:8, consumer.py:4:19:
+consumer.py:1: from lib import renamed
+consumer.py:3: x: renamed = renamed()
+consumer.py:4: y: lib.renamed = lib.renamed()
+lib.pyi:1: class renamed: ...
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class Item:\n    def copy(self) -> \"Item\":\n        return Item()\n"
+                ),
+                (
+                    "lib.pyi",
+                    "class Item:\n    def copy(self) -> object: ...\n"
+                ),
+                ("consumer.py", "from lib import Item\nx: Item = Item()\n")
+            ],
+            "Item"
+        ),
+        r#"From lib.py:1:7, lib.py:2:24, lib.py:3:16:
+consumer.py:1: from lib import renamed
+consumer.py:2: x: renamed = renamed()
+lib.py:1: class renamed:
+lib.py:2:     def copy(self) -> "renamed":
+lib.py:3:         return renamed()
+lib.pyi:1: class renamed:
+
+From lib.pyi:1:7, consumer.py:1:17, consumer.py:2:4, consumer.py:2:11:
+consumer.py:1: from lib import renamed
+consumer.py:2: x: renamed = renamed()
+lib.pyi:1: class renamed:
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "item = 1\n"),
+                ("lib.pyi", "item: int\n"),
+                (
+                    "consumer.py",
+                    "from lib import item\nimport lib\nx = item\ny = lib.item\n"
+                )
+            ],
+            "item"
+        ),
+        r#"From lib.py:1:1:
+consumer.py:1: from lib import renamed
+consumer.py:3: x = renamed
+consumer.py:4: y = lib.renamed
+lib.py:1: renamed = 1
+lib.pyi:1: renamed: int
+
+From lib.pyi:1:1, consumer.py:1:17, consumer.py:3:5, consumer.py:4:9:
+consumer.py:1: from lib import renamed
+consumer.py:3: x = renamed
+consumer.py:4: y = lib.renamed
+lib.pyi:1: renamed: int
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "item: int = 1\n"),
+                ("lib.pyi", "item: int\n"),
+                (
+                    "consumer.py",
+                    "from lib import item\nimport lib\nx = item\ny = lib.item\n"
+                )
+            ],
+            "item"
+        ),
+        r#"From lib.py:1:1:
+consumer.py:1: from lib import renamed
+consumer.py:3: x = renamed
+consumer.py:4: y = lib.renamed
+lib.py:1: renamed: int = 1
+lib.pyi:1: renamed: int
+
+From lib.pyi:1:1, consumer.py:1:17, consumer.py:3:5, consumer.py:4:9:
+consumer.py:1: from lib import renamed
+consumer.py:3: x = renamed
+consumer.py:4: y = lib.renamed
+lib.pyi:1: renamed: int
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class Item:\n    def item(self) -> int:\n        return 1\n"
+                ),
+                ("lib.pyi", "class Item:\n    def item(self) -> int: ...\n"),
+                (
+                    "consumer.py",
+                    "from lib import Item\nimport lib\nItem().item()\nlib.Item().item()\n"
+                )
+            ],
+            "item"
+        ),
+        r#"From lib.py:2:9:
+consumer.py:3: Item().renamed()
+consumer.py:4: lib.Item().renamed()
+lib.py:2:     def renamed(self) -> int:
+lib.pyi:2:     def renamed(self) -> int: ...
+
+From lib.pyi:2:9, consumer.py:3:8, consumer.py:4:12:
+consumer.py:3: Item().renamed()
+consumer.py:4: lib.Item().renamed()
+lib.pyi:2:     def renamed(self) -> int: ...
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "class Item:\n    item: int = 1\n"),
+                ("lib.pyi", "class Item:\n    item: int\n"),
+                (
+                    "consumer.py",
+                    "from lib import Item\nimport lib\nx = Item.item\ny = lib.Item.item\n"
+                )
+            ],
+            "item"
+        ),
+        r#"From lib.py:2:5:
+consumer.py:3: x = Item.renamed
+consumer.py:4: y = lib.Item.renamed
+lib.py:2:     renamed: int = 1
+lib.pyi:2:     renamed: int
+
+From lib.pyi:2:5, consumer.py:3:10, consumer.py:4:14:
+consumer.py:3: x = Item.renamed
+consumer.py:4: y = lib.Item.renamed
+lib.pyi:2:     renamed: int
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "class Outer:\n    class Item:\n        pass\n"),
+                ("lib.pyi", "class Outer:\n    class Item: ...\n"),
+                (
+                    "consumer.py",
+                    "from lib import Outer\nimport lib\nx: Outer.Item = lib.Outer.Item()\n"
+                )
+            ],
+            "Item"
+        ),
+        r#"From lib.py:2:11:
+consumer.py:3: x: Outer.renamed = lib.Outer.renamed()
+lib.py:2:     class renamed:
+lib.pyi:2:     class renamed: ...
+
+From lib.pyi:2:11, consumer.py:3:10, consumer.py:3:27:
+consumer.py:3: x: Outer.renamed = lib.Outer.renamed()
+lib.pyi:2:     class renamed: ...
+"#,
+    );
+    // Bug: the source parameter is not paired with the stub parameter. A rename from the source
+    // renames only the source. A rename from the stub, or from a keyword argument in a consumer
+    // whose import resolves to the stub, misses the source.
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "def f(x):\n    return x\n"),
+                ("lib.pyi", "def f(x: int) -> None: ...\n"),
+                ("consumer.py", "from lib import f\nf(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:1:7, lib.py:2:12:
+lib.py:1: def f(renamed):
+lib.py:2:     return renamed
+
+From lib.pyi:1:7, consumer.py:2:3:
+consumer.py:2: f(renamed=1)
+lib.pyi:1: def f(renamed: int) -> None: ...
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class C:\n    def m(self, x):\n        return x\n"
+                ),
+                (
+                    "lib.pyi",
+                    "class C:\n    def m(self, x: int) -> None: ...\n"
+                ),
+                ("consumer.py", "from lib import C\nC().m(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:17, lib.py:3:16:
+lib.py:2:     def m(self, renamed):
+lib.py:3:         return renamed
+
+From lib.pyi:2:17, consumer.py:2:7:
+consumer.py:2: C().m(renamed=1)
+lib.pyi:2:     def m(self, renamed: int) -> None: ...
+"#,
+    );
+    // Bug: the first stub overload does not declare `x`. The source parameter is not paired with
+    // `x` in the second overload, and the keyword argument has no definition.
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "def f(x=None):\n    return x\n"),
+                (
+                    "lib.pyi",
+                    "from typing import overload\n@overload\ndef f() -> None: ...\n@overload\ndef f(x: int) -> None: ...\n"
+                ),
+                ("consumer.py", "from lib import f\nf(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:1:7, lib.py:2:12:
+lib.py:1: def f(renamed=None):
+lib.py:2:     return renamed
+
+From lib.pyi:5:7:
+lib.pyi:5: def f(renamed: int) -> None: ...
+
+From consumer.py:2:3 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+/// Rename may not edit a source in site-packages, so a rename from its stub in the project or from
+/// a consumer edits only the project files, and a rename from the source is refused.
+#[test]
+fn test_rename_paired_symbol_with_third_party_source() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("site-packages/lib.py", "def item():\n    return 1\n"),
+                ("lib.pyi", "def item() -> int: ...\n"),
+                ("consumer.py", "from lib import item\nitem()\n")
+            ],
+            "item"
+        ),
+        r#"From site-packages/lib.py:1:5 (prepare rename refused):
+consumer.py:1: from lib import renamed
+consumer.py:2: renamed()
+lib.pyi:1: def renamed() -> int: ...
+site-packages/lib.py:1: def renamed():
+
+From lib.pyi:1:5, consumer.py:1:17, consumer.py:2:1:
+consumer.py:1: from lib import renamed
+consumer.py:2: renamed()
+lib.pyi:1: def renamed() -> int: ...
+"#,
+    );
+}
+
+/// Find references from every occurrence of a symbol that a source file and its stub both declare
+/// lists the source declaration.
+// Bug: from the stub or from a consumer, find references lists the stub declaration instead.
+#[test]
+fn test_references_paired_symbol_from_every_occurrence() {
+    let source = "def item() -> int:\n    return 1\n";
+    let stub = "def item() -> int: ...\n";
+    let consumer = "from lib import item\nitem()\n";
+    let find_references = ReferenceOptions {
+        include_interface_declaration: false,
+        include_overridden_references: true,
+        ..ReferenceOptions::all(true)
+    };
+    for (start, code) in [
+        ("lib.py", source),
+        ("lib.pyi", stub),
+        ("consumer.py", consumer),
+    ] {
+        let declaration = if start == "lib.py" {
+            ("lib.py".to_owned(), source.replace("item", "renamed"))
+        } else {
+            ("lib.pyi".to_owned(), stub.replace("item", "renamed"))
+        };
+        for (position, _) in code.match_indices("item") {
+            assert_eq!(
+                replace_paired_references(source, stub, consumer, start, position, find_references),
+                vec![
+                    (
+                        "consumer.py".to_owned(),
+                        consumer.replace("item", "renamed")
+                    ),
+                    declaration.clone(),
+                ],
+                "{start} at {position}",
+            );
+        }
     }
 }
 
@@ -419,7 +824,7 @@ fn test_references_repeated_live_conditional_stub() {
             source,
             stub,
             consumer,
-            None,
+            "lib.py",
             source.find("f(").unwrap(),
             options,
         );
@@ -462,7 +867,7 @@ fn test_references_ignore_docstring_types_in_other_modules() {
                 source,
                 stub,
                 consumer,
-                None,
+                "lib.py",
                 source.find("Item").unwrap(),
                 options,
             );
@@ -487,7 +892,7 @@ fn test_references_ignore_docstring_types_in_the_same_module() {
             source,
             "class Item: ...\n",
             "x = 1\n",
-            None,
+            "lib.py",
             source.find("Item").unwrap(),
             options,
         );
@@ -539,7 +944,7 @@ fn test_rename_local_symbols_does_not_change_stub_or_consumers() {
             let mut expected = source[..start].to_owned();
             expected.push_str(&source[start..].replace("item", "renamed"));
             assert_eq!(
-                rename_paired_symbol(&source, stub, consumer, None, start),
+                rename_paired_symbol(&source, stub, consumer, "lib.py", start),
                 vec![("lib.py".to_owned(), expected)],
             );
         }
@@ -558,7 +963,7 @@ fn test_rename_shadowed_source_does_not_change_stub_or_consumers() {
             source,
             stub,
             consumer,
-            Some(source),
+            "shadow/lib.py",
             source.find("item").unwrap()
         ),
         vec![(
@@ -737,7 +1142,7 @@ fn test_rename_dunder_all_updates_source_stub_and_consumers() {
     let consumer = "from lib import foo\n__all__ = ['foo']\nfoo\n";
     let position = source.find("'foo'").unwrap() + 1;
     assert_eq!(
-        rename_paired_symbol(source, stub, consumer, None, position),
+        rename_paired_symbol(source, stub, consumer, "lib.py", position),
         vec![
             ("consumer.py".to_owned(), consumer.replace("foo", "renamed")),
             ("lib.py".to_owned(), source.replace("foo", "renamed")),
@@ -825,7 +1230,7 @@ fn test_rename_dunder_slots_updates_source_stub_and_consumers() {
     let consumer = "from lib import C\nC().foo\n";
     let position = source.find("'foo'").unwrap() + 1;
     assert_eq!(
-        rename_paired_symbol(source, stub, consumer, None, position),
+        rename_paired_symbol(source, stub, consumer, "lib.py", position),
         vec![
             ("consumer.py".to_owned(), consumer.replace("foo", "renamed")),
             ("lib.py".to_owned(), source.replace("foo", "renamed")),
@@ -1141,6 +1546,155 @@ Rename locations:
     );
 }
 
+/// Rename of an overload parameter makes the same edits from every occurrence: the parameter in
+/// each overload, the implementation and its body, and keyword arguments in every module.
+#[test]
+fn test_rename_overload_parameter() {
+    let function = r#"from typing import overload
+@overload
+def f(x: int) -> int: ...
+@overload
+def f(x: str) -> str: ...
+def f(x): return x
+f(x=1)
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", function),
+                ("main.py", "from lib import f\nf(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:3:7, lib.py:5:7, lib.py:6:7, lib.py:6:18, lib.py:7:3, main.py:2:3:
+lib.py:3: def f(renamed: int) -> int: ...
+lib.py:5: def f(renamed: str) -> str: ...
+lib.py:6: def f(renamed): return renamed
+lib.py:7: f(renamed=1)
+main.py:2: f(renamed=1)
+"#,
+    );
+    let method = r#"from typing import overload
+class C:
+    @overload
+    def m(self, x: int) -> int: ...
+    @overload
+    def m(self, x: str) -> str: ...
+    def m(self, x): return x
+C().m(x=1)
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", method),
+                ("main.py", "from lib import C\nC().m(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:4:17, lib.py:6:17, lib.py:7:17, lib.py:7:28, lib.py:8:7, main.py:2:7:
+lib.py:4:     def m(self, renamed: int) -> int: ...
+lib.py:6:     def m(self, renamed: str) -> str: ...
+lib.py:7:     def m(self, renamed): return renamed
+lib.py:8: C().m(renamed=1)
+main.py:2: C().m(renamed=1)
+"#,
+    );
+}
+
+// Bug: the keyword in `main.py` reads only the first overload, which does not declare `x`, so it
+// finds no definition.
+#[test]
+fn test_rename_overload_parameter_missing_from_first_overload() {
+    let function = r#"from typing import overload
+@overload
+def f() -> None: ...
+@overload
+def f(x: int) -> int: ...
+def f(x: int | None = None) -> int | None: return x
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", function),
+                ("main.py", "from lib import f\nf(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:5:7, lib.py:6:7, lib.py:6:51:
+lib.py:5: def f(renamed: int) -> int: ...
+lib.py:6: def f(renamed: int | None = None) -> int | None: return renamed
+
+From main.py:2:3 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+/// The handlers of a `singledispatch` function share a name but not an overload chain, so each
+/// keeps its own parameters.
+#[test]
+fn test_rename_singledispatch_handler_parameter() {
+    let code = r#"from functools import singledispatch
+@singledispatch
+def f(arg: object) -> None: ...
+@f.register
+def _(arg: int) -> None: ...
+@f.register
+def _(arg: str) -> None: ...
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", code)], "arg"),
+        r#"From main.py:3:7:
+main.py:3: def f(renamed: object) -> None: ...
+
+From main.py:5:7:
+main.py:5: def _(renamed: int) -> None: ...
+
+From main.py:7:7:
+main.py:7: def _(renamed: str) -> None: ...
+"#,
+    );
+}
+
+/// A property getter and its setter share a name but not an overload chain, so each keeps its
+/// own `self`.
+#[test]
+fn test_rename_property_accessor_parameter() {
+    let code = r#"class C:
+    @property
+    def x(self) -> int: return 0
+    @x.setter
+    def x(self, value: int) -> None: ...
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", code)], "self"),
+        r#"From main.py:3:11:
+main.py:3:     def x(renamed) -> int: return 0
+
+From main.py:5:11:
+main.py:5:     def x(renamed, value: int) -> None: ...
+"#,
+    );
+}
+
+/// A lambda parameter is not a parameter of the function that contains the lambda.
+#[test]
+fn test_rename_lambda_parameter_inside_function() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("main.py", "def f(x):\n    g = lambda x: x\n    return x\n")],
+            "x"
+        ),
+        r#"From main.py:1:7, main.py:3:12:
+main.py:1: def f(renamed):
+main.py:3:     return renamed
+
+From main.py:2:16, main.py:2:19:
+main.py:2:     g = lambda renamed: renamed
+"#,
+    );
+}
+
 /// Find-references reports `Foo()` as a reference to `Foo.__init__`, but that range spells the
 /// class name. Rename must skip it, or renaming `__init__` would rewrite the constructor call.
 #[test]
@@ -1200,68 +1754,168 @@ fn test_rename_reassigned_class_field() {
 
 #[test]
 fn test_rename_reassigned_export() {
-    for source in [
-        "value = 1\nvalue = 2\n",
-        "flag = True\nif flag:\n    value = 1\nelse:\n    value = 2\n",
-    ] {
-        for consumer in [
-            "from lib import value\nprint(value)\n",
-            "from lib import value as alias\nprint(alias)\n",
-            "import lib\nprint(lib.value)\n",
-        ] {
-            let mut env = TestEnv::new().with_default_require_level(Require::Everything);
-            env.add("lib", source);
-            env.add("consumer", consumer);
-            let (state, handle) = env.to_state();
-            let lib_handle = handle("lib");
-            let consumer_handle = handle("consumer");
-            let mut transaction = state.transaction();
-            transaction.run(
-                &[lib_handle.dupe(), consumer_handle.dupe()],
-                Require::Everything,
-                None,
-            );
-            for (position, _) in source.match_indices("value") {
-                let definition = transaction
-                    .find_definition(
-                        &lib_handle,
-                        TextSize::try_from(position).unwrap(),
-                        FindPreference::default(),
-                    )
-                    .unwrap()
-                    .first()
-                    .clone();
-                let references = transaction
-                    .find_global_references_from_definition(
-                        *lib_handle.sys_info(),
-                        definition.metadata,
-                        TextRangeWithModule::new(definition.module, definition.definition_range),
-                        ReferenceOptions::textual_only(true),
-                    )
-                    .unwrap();
-                let mut renamed_lib = source.to_owned();
-                let mut renamed_consumer = consumer.to_owned();
-                for (module, ranges) in references {
-                    let text = if module.path() == lib_handle.path() {
-                        &mut renamed_lib
-                    } else {
-                        assert_eq!(module.path(), consumer_handle.path());
-                        &mut renamed_consumer
-                    };
-                    for range in ranges.into_iter().rev() {
-                        text.replace_range(Range::<usize>::from(range), "renamed");
-                    }
-                }
-                assert_eq!(
-                    (
-                        source.replace("value", "renamed"),
-                        consumer.replace("value", "renamed")
-                    ),
-                    (renamed_lib, renamed_consumer)
-                );
-            }
-        }
+    let consumers = [
+        ("a.py", "from lib import value\nprint(value)\n"),
+        ("b.py", "from lib import value as alias\nprint(alias)\n"),
+        ("c.py", "import lib\nprint(lib.value)\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                [("lib.py", "value = 1\nvalue = 2\n")].as_slice(),
+                &consumers
+            ]
+            .concat(),
+            "value"
+        ),
+        r#"From lib.py:1:1, lib.py:2:1, a.py:1:17, a.py:2:7, b.py:1:17, c.py:2:11:
+a.py:1: from lib import renamed
+a.py:2: print(renamed)
+b.py:1: from lib import renamed as alias
+c.py:2: print(lib.renamed)
+lib.py:1: renamed = 1
+lib.py:2: renamed = 2
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                [(
+                    "lib.py",
+                    "flag = True\nif flag:\n    value = 1\nelse:\n    value = 2\n"
+                )]
+                .as_slice(),
+                &consumers
+            ]
+            .concat(),
+            "value"
+        ),
+        r#"From lib.py:3:5, lib.py:5:5, a.py:1:17, a.py:2:7, b.py:1:17, c.py:2:11:
+a.py:1: from lib import renamed
+a.py:2: print(renamed)
+b.py:1: from lib import renamed as alias
+c.py:2: print(lib.renamed)
+lib.py:3:     renamed = 1
+lib.py:5:     renamed = 2
+"#,
+    );
+}
+
+#[test]
+fn test_rename_module_attribute_updates_module_uses() {
+    let lib = "def target(): pass\nx = target()\ndef g():\n    return target()\n";
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("lib.py", lib), ("main.py", "import lib\nlib.target()\n")],
+            "target"
+        ),
+        r#"From lib.py:1:5, lib.py:2:5, lib.py:4:12, main.py:2:5:
+lib.py:1: def renamed(): pass
+lib.py:2: x = renamed()
+lib.py:4:     return renamed()
+main.py:2: lib.renamed()
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", lib),
+                ("main.py", "import lib as L\nL.target()\n")
+            ],
+            "target"
+        ),
+        r#"From lib.py:1:5, lib.py:2:5, lib.py:4:12, main.py:2:3:
+lib.py:1: def renamed(): pass
+lib.py:2: x = renamed()
+lib.py:4:     return renamed()
+main.py:2: L.renamed()
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/mod.py", lib),
+                ("main.py", "from pkg import mod\nmod.target()\n")
+            ],
+            "target"
+        ),
+        r#"From pkg/mod.py:1:5, pkg/mod.py:2:5, pkg/mod.py:4:12, main.py:2:5:
+main.py:2: mod.renamed()
+pkg/mod.py:1: def renamed(): pass
+pkg/mod.py:2: x = renamed()
+pkg/mod.py:4:     return renamed()
+"#,
+    );
+}
+
+/// A local variable in `lib` with the name of the module attribute is another symbol.
+#[test]
+fn test_rename_module_attribute_keeps_shadowing_local() {
+    let lib = "def target(): pass\ndef g():\n    target = 1\n    return target\n";
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("lib.py", lib), ("main.py", "import lib\nlib.target()\n")],
+            "target"
+        ),
+        r#"From lib.py:1:5, main.py:2:5:
+lib.py:1: def renamed(): pass
+main.py:2: lib.renamed()
+
+From lib.py:3:5, lib.py:4:12:
+lib.py:3:     renamed = 1
+lib.py:4:     return renamed
+"#,
+    );
+}
+
+/// Find references from a module attribute, from the module that imports it.
+#[test]
+fn test_references_from_module_attribute() {
+    let root = TempDir::new().unwrap();
+    let lib = "def target(): pass\nx = target()\n";
+    let main = "import lib\nlib.target()\n";
+    let mut env = TestEnv::new().with_default_require_level(Require::Everything);
+    for (module, code) in [("lib", lib), ("main", main)] {
+        let path = root.path().join(format!("{module}.py"));
+        fs::write(&path, code).unwrap();
+        env.add_real_path(module, path);
     }
+    let (state, handle) = env.to_state();
+    let main_handle = handle("main");
+    let mut transaction = state.transaction();
+    let definition = transaction
+        .find_definition(
+            &main_handle,
+            TextSize::try_from(main.rfind("target").unwrap()).unwrap(),
+            FindPreference::default(),
+        )
+        .unwrap()
+        .first()
+        .clone();
+    let references = transaction
+        .find_global_references_from_definition(
+            *main_handle.sys_info(),
+            definition.metadata,
+            TextRangeWithModule::new(definition.module, definition.definition_range),
+            ReferenceOptions::all(true),
+        )
+        .unwrap();
+    let mut lines = references
+        .iter()
+        .flat_map(|(module, ranges)| {
+            ranges.iter().map(|range| {
+                let line = module
+                    .code_at(TextRange::up_to(range.start()))
+                    .matches('\n')
+                    .count()
+                    + 1;
+                format!("{}:{line}", module.name())
+            })
+        })
+        .collect::<Vec<_>>();
+    lines.sort();
+    assert_eq!(lines, ["lib:1", "lib:2", "main:2"]);
 }
 
 #[test]
@@ -1320,6 +1974,196 @@ def f(has_weights: bool, arr_out: list[list[float]]) -> None:
             );
         }
     }
+}
+
+// Bug: rename should rename `helper` in both suites. The binder does not bind the inactive suite,
+// so renaming from it renames only the definition there, or nothing for an assignment, and
+// renaming from elsewhere misses it.
+#[test]
+fn test_rename_inactive_suite_definition() {
+    let consumer = "from lib import helper\nprint(helper)\n";
+    let lib = "import sys\nif sys.platform == \"win32\":\n    def helper(): pass\nelse:\n    def helper(): pass\nprint(helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", consumer)], "helper"),
+        r#"From lib.py:3:9:
+lib.py:3:     def renamed(): pass
+
+From lib.py:5:9, lib.py:6:7, main.py:1:17, main.py:2:7:
+lib.py:5:     def renamed(): pass
+lib.py:6: print(renamed)
+main.py:1: from lib import renamed
+main.py:2: print(renamed)
+"#,
+    );
+    let lib = "import sys\nif sys.platform == \"win32\":\n    helper = 1\nelse:\n    helper = 2\nprint(helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", consumer)], "helper"),
+        r#"From lib.py:3:5 (prepare rename refused):
+No definition
+
+From lib.py:5:5, lib.py:6:7, main.py:1:17, main.py:2:7:
+lib.py:5:     renamed = 2
+lib.py:6: print(renamed)
+main.py:1: from lib import renamed
+main.py:2: print(renamed)
+"#,
+    );
+    let lib = "import sys\nclass C:\n    if sys.platform == \"win32\":\n        helper = 1\n    else:\n        helper = 2\nprint(C.helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", lib),
+                ("main.py", "from lib import C\nprint(C.helper)\n")
+            ],
+            "helper"
+        ),
+        r#"From lib.py:4:9 (prepare rename refused):
+No definition
+
+From lib.py:6:9, lib.py:7:9, main.py:2:9:
+lib.py:6:         renamed = 2
+lib.py:7: print(C.renamed)
+main.py:2: print(C.renamed)
+"#,
+    );
+    // A walrus target in a comprehension binds the name in the scope of the suite.
+    let lib = "import sys\nif sys.platform == \"win32\":\n    xs = [helper := x for x in []]\nelse:\n    helper = 2\nprint(helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", consumer)], "helper"),
+        r#"From lib.py:3:11 (prepare rename refused):
+No definition
+
+From lib.py:5:5, lib.py:6:7, main.py:1:17, main.py:2:7:
+lib.py:5:     renamed = 2
+lib.py:6: print(renamed)
+main.py:1: from lib import renamed
+main.py:2: print(renamed)
+"#,
+    );
+}
+
+/// An inactive suite binds names in its own scope, not in nested scopes such as a comprehension,
+/// and also through imports, `except` clauses and match captures.
+// Bug: the names in the inactive suite are not renamed with the module's `helper`.
+#[test]
+fn test_rename_inactive_suite_respects_scope() {
+    let source = r#"import sys
+helper = 0
+def f():
+    if sys.platform == "win32":
+        helper = 1
+        print(helper)
+    else:
+        helper = 2
+    print(helper)
+if sys.platform == "win32":
+    from os import sep as helper
+    try:
+        pass
+    except Exception as helper:
+        pass
+    match 1:
+        case helper:
+            pass
+    xs = [helper for helper in []]
+print(helper)
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "helper"),
+        r#"From main.py:2:1, main.py:20:7:
+main.py:2: renamed = 0
+main.py:20: print(renamed)
+
+From main.py:5:9 (prepare rename refused), main.py:6:15 (prepare rename refused), main.py:11:27 (prepare rename refused), main.py:19:11 (prepare rename refused), main.py:19:22 (prepare rename refused):
+No definition
+
+From main.py:8:9, main.py:9:11:
+main.py:8:         renamed = 2
+main.py:9:     print(renamed)
+
+From main.py:14:25:
+main.py:14:     except Exception as renamed:
+
+From main.py:17:14:
+main.py:17:         case renamed:
+"#,
+    );
+}
+
+// Bug: an `else` suite after a branch whose test is statically true is inactive too, but it is not
+// renamed with the active suite.
+#[test]
+fn test_rename_inactive_suite_after_active_branch() {
+    let consumer = "from lib import helper\nprint(helper)\n";
+    let lib = "import sys\nif sys.platform != \"win32\":\n    def helper(): pass\nelse:\n    def helper(): pass\nprint(helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", consumer)], "helper"),
+        r#"From lib.py:3:9, lib.py:6:7, main.py:1:17, main.py:2:7:
+lib.py:3:     def renamed(): pass
+lib.py:6: print(renamed)
+main.py:1: from lib import renamed
+main.py:2: print(renamed)
+
+From lib.py:5:9:
+lib.py:5:     def renamed(): pass
+"#,
+    );
+    let lib = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    def helper() -> None: ...\nelse:\n    def helper(): pass\nprint(helper)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", consumer)], "helper"),
+        r#"From lib.py:3:9, lib.py:6:7, main.py:1:17, main.py:2:7:
+lib.py:3:     def renamed() -> None: ...
+lib.py:6: print(renamed)
+main.py:1: from lib import renamed
+main.py:2: print(renamed)
+
+From lib.py:5:9:
+lib.py:5:     def renamed(): pass
+"#,
+    );
+}
+
+// Bug: the reads in the inactive suites find no definition, so rename skips them.
+/// An inactive suite reads names from enclosing scopes, and from the parts of a nested function,
+/// class or comprehension that run in its own scope.
+#[test]
+fn test_rename_inactive_suite_reads() {
+    let source = r#"import sys
+helper = 0
+def f():
+    if sys.platform == "win32":
+        print(helper)
+if sys.platform == "win32":
+    @helper
+    def g(x: helper = helper) -> helper: ...
+    class C(helper): ...
+    xs = [y for y in helper]
+"#;
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "helper"),
+        r#"From main.py:2:1:
+main.py:2: renamed = 0
+
+From main.py:5:15 (prepare rename refused), main.py:7:6 (prepare rename refused), main.py:8:14 (prepare rename refused), main.py:8:23 (prepare rename refused), main.py:8:34 (prepare rename refused), main.py:9:13 (prepare rename refused), main.py:10:22 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+// Bug: the read of `x` in the inactive suite finds no definition, so rename skips it.
+#[test]
+fn test_rename_parameter_read_in_inactive_suite() {
+    let source = "import sys\ndef f(x):\n    if sys.platform == \"win32\":\n        print(x)\n    return x\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "x"),
+        r#"From main.py:2:7, main.py:5:12:
+main.py:2: def f(renamed):
+main.py:5:     return renamed
+
+From main.py:4:15 (prepare rename refused):
+No definition
+"#,
+    );
 }
 
 #[test]
@@ -1451,7 +2295,7 @@ fn test_rename_setattr_paired_field() {
     let stub = "class A:\n    x: int\n";
     let consumer = "from lib import A\nA().x\n";
     assert_eq!(
-        rename_paired_symbol(source, stub, consumer, None, source.find("x:").unwrap()),
+        rename_paired_symbol(source, stub, consumer, "lib.py", source.find("x:").unwrap()),
         vec![
             ("consumer.py".to_owned(), consumer.replace(".x", ".renamed")),
             ("lib.py".to_owned(), source.replace("x", "renamed")),
@@ -1571,5 +2415,818 @@ Rename locations:
 "#
         .trim(),
         report.trim(),
+    );
+}
+
+#[test]
+fn test_rename_method_in_compound_statement_of_class_body() {
+    let lib = r#"flag = bool()
+class C:
+    if flag:
+        def meth(self): pass
+class D:
+    try:
+        pass
+    except ImportError:
+        def meth(self): pass
+class E:
+    if flag:
+        try:
+            def meth(self): pass
+        finally:
+            pass
+C().meth()
+D().meth()
+E().meth()
+"#;
+    let main = "from lib import C, D, E\nC().meth()\nD().meth()\nE().meth()\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", main)], "meth"),
+        r#"From lib.py:4:13, lib.py:16:5, main.py:2:5:
+lib.py:4:         def renamed(self): pass
+lib.py:16: C().renamed()
+main.py:2: C().renamed()
+
+From lib.py:9:13, lib.py:17:5, main.py:3:5:
+lib.py:9:         def renamed(self): pass
+lib.py:17: D().renamed()
+main.py:3: D().renamed()
+
+From lib.py:13:17, lib.py:18:5, main.py:4:5:
+lib.py:13:             def renamed(self): pass
+lib.py:18: E().renamed()
+main.py:4: E().renamed()
+"#,
+    );
+}
+
+#[test]
+fn test_rename_method_in_else_of_class_body() {
+    let lib = r#"flag = bool()
+class C:
+    if flag:
+        pass
+    else:
+        def meth(self): pass
+C().meth()
+"#;
+    let main = "from lib import C\nC().meth()\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", main)], "meth"),
+        r#"From lib.py:6:13, lib.py:7:5, main.py:2:5:
+lib.py:6:         def renamed(self): pass
+lib.py:7: C().renamed()
+main.py:2: C().renamed()
+"#,
+    );
+}
+
+// A function in a compound statement of a function body is local to that function, even when the
+// function is a method.
+#[test]
+fn test_rename_function_in_compound_statement_outside_class_body() {
+    let lib = r#"flag = bool()
+if flag:
+    def meth(): pass
+class C:
+    def outer(self):
+        if flag:
+            def meth(): pass
+            meth()
+    def meth(self): pass
+meth()
+C().meth()
+"#;
+    let main = "from lib import C\nC().meth()\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", main)], "meth"),
+        r#"From lib.py:3:9, lib.py:10:1:
+lib.py:3:     def renamed(): pass
+lib.py:10: renamed()
+
+From lib.py:7:17, lib.py:8:13:
+lib.py:7:             def renamed(): pass
+lib.py:8:             renamed()
+
+From lib.py:9:9, lib.py:11:5, main.py:2:5:
+lib.py:9:     def renamed(self): pass
+lib.py:11: C().renamed()
+main.py:2: C().renamed()
+"#,
+    );
+}
+
+/// The original name in `from lib import f as g` refers to `lib.f`, as `f` in `from lib import f`
+/// does. The alias `g` is a separate name.
+#[test]
+fn test_rename_original_name_of_import_alias() {
+    let files = [
+        ("lib.py", "def f(): pass\n"),
+        ("main.py", "from lib import f as g\ng()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "f"),
+        r#"From lib.py:1:5, main.py:1:17:
+lib.py:1: def renamed(): pass
+main.py:1: from lib import renamed as g
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "g"),
+        r#"From main.py:1:22, main.py:2:1:
+main.py:1: from lib import f as renamed
+main.py:2: renamed()
+"#,
+    );
+}
+
+/// `from lib import f as g` in `mid` defines a new name `g`, so `from mid import g` refers to
+/// `mid.g`, not to `lib.f`.
+#[test]
+fn test_rename_through_import_alias_reexport() {
+    let files = [
+        ("lib.py", "def f(): pass\n"),
+        ("mid.py", "from lib import f as g\n"),
+        ("main.py", "from mid import g\ng()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "f"),
+        r#"From lib.py:1:5, mid.py:1:17:
+lib.py:1: def renamed(): pass
+mid.py:1: from lib import renamed as g
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "g"),
+        r#"From mid.py:1:22, main.py:1:17, main.py:2:1:
+main.py:1: from mid import renamed
+main.py:2: renamed()
+mid.py:1: from lib import f as renamed
+"#,
+    );
+}
+
+/// A same-name alias, as in the stub re-export idiom `from .impl import f as f`, does not rename
+/// anything, so it is the same symbol as `impl.f`.
+#[test]
+fn test_rename_same_name_import_alias() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("pkg/__init__.pyi", "from .impl import f as f\n"),
+                ("pkg/impl.py", "def f(): pass\n"),
+                ("main.py", "from pkg import f\nf()\n"),
+            ],
+            "f"
+        ),
+        r#"From pkg/__init__.pyi:1:19, pkg/__init__.pyi:1:24, pkg/impl.py:1:5, main.py:1:17, main.py:2:1:
+main.py:1: from pkg import renamed
+main.py:2: renamed()
+pkg/__init__.pyi:1: from .impl import renamed as renamed
+pkg/impl.py:1: def renamed(): pass
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                ("lib.py", "def f(): pass\n"),
+                ("main.py", "from lib import f as f\nf()\n"),
+            ],
+            "f"
+        ),
+        r#"From lib.py:1:5, main.py:1:17, main.py:1:22, main.py:2:1:
+lib.py:1: def renamed(): pass
+main.py:1: from lib import renamed as renamed
+main.py:2: renamed()
+"#,
+    );
+}
+
+/// Each alias in a chain of renamed re-exports is its own name.
+#[test]
+fn test_rename_chained_import_aliases() {
+    let files = [
+        ("lib.py", "def f(): pass\n"),
+        ("mid.py", "from lib import f as g\n"),
+        ("mid2.py", "from mid import g as h\n"),
+        ("main.py", "from mid2 import h\nh()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "f"),
+        r#"From lib.py:1:5, mid.py:1:17:
+lib.py:1: def renamed(): pass
+mid.py:1: from lib import renamed as g
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "g"),
+        r#"From mid.py:1:22, mid2.py:1:17:
+mid.py:1: from lib import f as renamed
+mid2.py:1: from mid import renamed as h
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "h"),
+        r#"From mid2.py:1:22, main.py:1:18, main.py:2:1:
+main.py:1: from mid2 import renamed
+main.py:2: renamed()
+mid2.py:1: from mid import g as renamed
+"#,
+    );
+}
+
+/// A same-name alias is the imported symbol, so `__all__` names it with the symbol.
+#[test]
+fn test_rename_same_name_import_alias_in_dunder_all() {
+    let files = [
+        (
+            "pkg/__init__.py",
+            "from .impl import f as f\n__all__ = [\"f\"]\n",
+        ),
+        ("pkg/impl.py", "def f(): pass\n"),
+        ("main.py", "from pkg import f\nf()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "f"),
+        r#"From pkg/__init__.py:1:19, pkg/__init__.py:1:24, pkg/__init__.py:2:13, pkg/impl.py:1:5, main.py:1:17, main.py:2:1:
+main.py:1: from pkg import renamed
+main.py:2: renamed()
+pkg/__init__.py:1: from .impl import renamed as renamed
+pkg/__init__.py:2: __all__ = ["renamed"]
+pkg/impl.py:1: def renamed(): pass
+"#,
+    );
+}
+
+/// A star import and a module attribute reach the alias in `mid`, not `lib.f`.
+#[test]
+fn test_rename_import_alias_reexport_through_star_import_and_module_attribute() {
+    let files = [
+        ("lib.py", "def f(): pass\n"),
+        ("mid.py", "from lib import f as g\n"),
+        ("star.py", "from mid import *\ng()\n"),
+        ("attr.py", "import mid\nmid.g()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "f"),
+        r#"From lib.py:1:5, mid.py:1:17:
+lib.py:1: def renamed(): pass
+mid.py:1: from lib import renamed as g
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "g"),
+        r#"From mid.py:1:22, star.py:2:1, attr.py:2:5:
+attr.py:2: mid.renamed()
+mid.py:1: from lib import f as renamed
+star.py:2: renamed()
+"#,
+    );
+}
+
+/// `import lib as alias` in `mid` defines a new name `alias`, which `main` imports.
+#[test]
+fn test_rename_module_alias_reexport() {
+    let files = [
+        ("lib.py", "def f(): pass\n"),
+        ("mid.py", "import lib as alias\n"),
+        ("main.py", "from mid import alias\nalias.f()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "alias"),
+        r#"From mid.py:1:15, main.py:1:17, main.py:2:1:
+main.py:1: from mid import renamed
+main.py:2: renamed.f()
+mid.py:1: import lib as renamed
+"#,
+    );
+}
+
+/// In `from pkg import sub as s`, `sub` is the submodule and `s` is a new name.
+// Bug: from `sub`, rename inserts the new name at the start of `pkg/sub.py`, as it does from `sub`
+// in `from pkg import sub`. A module rename is a file rename, which rename does not do.
+#[test]
+fn test_rename_renamed_submodule_import() {
+    let files = [
+        ("pkg/__init__.py", ""),
+        ("pkg/sub.py", "def f(): pass\n"),
+        ("main.py", "from pkg import sub as s\ns.f()\n"),
+    ];
+    assert_eq!(
+        rename_from_each_occurrence(&files, "sub"),
+        r#"From main.py:1:17:
+pkg/sub.py:1: renameddef f(): pass
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(&files, "s"),
+        r#"From main.py:1:24, main.py:2:1:
+main.py:1: from pkg import sub as renamed
+main.py:2: renamed.f()
+"#,
+    );
+}
+
+// The key of `b` is not a TypedDict key, so rename keeps it.
+#[test]
+fn test_rename_typed_dict_field() {
+    let lib = "from typing import TypedDict\nclass A(TypedDict):\n    x: int\n";
+    let main = "from lib import A\na: A = {\"x\": 1}\na[\"x\"]\na[\"x\"] = 2\nA(x=1)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", main)], "x"),
+        r#"From lib.py:3:5, main.py:2:10, main.py:3:4, main.py:4:4, main.py:5:3:
+lib.py:3:     renamed: int
+main.py:2: a: A = {"renamed": 1}
+main.py:3: a["renamed"]
+main.py:4: a["renamed"] = 2
+main.py:5: A(renamed=1)
+"#,
+    );
+    let one_file =
+        format!("{lib}a: A = {{\"x\": 1}}\na[\"x\"]\na[\"x\"] = 2\nA(x=1)\nb = {{\"x\": 1}}\n");
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", &one_file)], "x"),
+        r#"From main.py:3:5, main.py:4:10, main.py:5:4, main.py:6:4, main.py:7:3:
+main.py:3:     renamed: int
+main.py:4: a: A = {"renamed": 1}
+main.py:5: a["renamed"]
+main.py:6: a["renamed"] = 2
+main.py:7: A(renamed=1)
+
+From main.py:8:7 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+/// A field of a functional TypedDict is declared by a quoted string, so renaming it from a key
+/// would replace the quotes in the declaration.
+#[test]
+fn test_prepare_rename_refuses_functional_typed_dict_key() {
+    let source = "from typing import TypedDict\nA = TypedDict(\"A\", {\"x\": int})\na: A = {\"x\": 1}\na[\"x\"]\n";
+    let (state, handle) = TestEnv::one("main", source).to_state();
+    let handle = handle("main");
+    let mut transaction = state.transaction();
+    transaction.run(&[handle.dupe()], Require::Everything, None);
+    for (position, _) in source.match_indices("\"x\"") {
+        let position = TextSize::try_from(position + 1).unwrap();
+        assert_eq!(transaction.prepare_rename(&handle, position), None);
+    }
+}
+
+/// The call selects the overload whose TypedDict accepts the dict display, so its key names only
+/// that TypedDict's field.
+#[test]
+fn test_rename_typed_dict_key_in_overloaded_call() {
+    let lib = r#"from typing import TypedDict, overload
+class A(TypedDict):
+    x: int
+class B(TypedDict):
+    x: str
+@overload
+def f(a: A) -> None: ...
+@overload
+def f(a: B) -> None: ...
+def f(a: A | B) -> None: ...
+"#;
+    let main = "from lib import f\nf({\"x\": \"s\"})\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("lib.py", lib), ("main.py", main)], "x"),
+        r#"From lib.py:3:5:
+lib.py:3:     renamed: int
+
+From lib.py:5:5, main.py:2:5:
+lib.py:5:     renamed: str
+main.py:2: f({"renamed": "s"})
+"#,
+    );
+}
+
+#[test]
+fn test_rename_constructor_parameter_updates_keyword_arguments() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class A:\n    def __init__(self, x: int) -> None: ...\n"
+                ),
+                ("main.py", "from lib import A\nA(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:24, main.py:2:3:
+lib.py:2:     def __init__(self, renamed: int) -> None: ...
+main.py:2: A(renamed=1)
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class A:\n    def __new__(cls, x: int):\n        return super().__new__(cls)\n"
+                ),
+                ("main.py", "from lib import A\nA(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:22, main.py:2:3:
+lib.py:2:     def __new__(cls, renamed: int):
+main.py:2: A(renamed=1)
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class Base:\n    def __init__(self, x: int) -> None: ...\nclass A(Base): ...\n"
+                ),
+                ("main.py", "from lib import A\nA(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:24, main.py:2:3:
+lib.py:2:     def __init__(self, renamed: int) -> None: ...
+main.py:2: A(renamed=1)
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class A:\n    def __init__(self, x: int) -> None: ...\n"
+                ),
+                (
+                    "main.py",
+                    "from lib import A\nclass B(A):\n    def __init__(self) -> None:\n        super().__init__(x=1)\n"
+                )
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:24, main.py:4:26:
+lib.py:2:     def __init__(self, renamed: int) -> None: ...
+main.py:4:         super().__init__(renamed=1)
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class A:\n    def __init__(self, x: int) -> None: ...\nA(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:24, main.py:3:3:
+main.py:2:     def __init__(self, renamed: int) -> None: ...
+main.py:3: A(renamed=1)
+"#,
+    );
+}
+
+#[test]
+fn test_rename_inherited_field_updates_keyword_arguments() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "from dataclasses import dataclass\n@dataclass\nclass Base:\n    x: int\n@dataclass\nclass A(Base):\n    y: int = 0\n"
+                ),
+                ("main.py", "from lib import A\nA(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:4:5, main.py:2:3:
+lib.py:4:     renamed: int
+main.py:2: A(renamed=1)
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "from typing import NamedTuple\nclass Base(NamedTuple):\n    x: int\nclass A(Base): ...\n"
+                ),
+                ("main.py", "from lib import A\nA(x=1).x\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:3:5, main.py:2:3, main.py:2:8:
+lib.py:3:     renamed: int
+main.py:2: A(renamed=1).renamed
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "from dataclasses import dataclass\n@dataclass\nclass Base:\n    x: int\nclass A(Base): ...\nA(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:4:5, main.py:6:3:
+main.py:4:     renamed: int
+main.py:6: A(renamed=1)
+"#,
+    );
+}
+
+/// A keyword that only `**kwargs` accepts names no declaration.
+#[test]
+fn test_rename_keyword_without_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class A:\n    x: int = 0\n    def __init__(self, **kwargs: int) -> None: ...\nA(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:5:
+main.py:2:     renamed: int = 0
+
+From main.py:4:3 (prepare rename refused):
+No definition
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("main.py", "def f(**kwargs: int) -> None: ...\nf(y=1)\n")],
+            "y"
+        ),
+        r#"From main.py:2:3 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+#[test]
+fn test_rename_attribute_updates_class_pattern_keywords() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\n"
+                ),
+                (
+                    "main.py",
+                    "from lib import A\ndef f(v: object) -> None:\n    match v:\n        case A(x=1):\n            pass\n"
+                )
+            ],
+            "x"
+        ),
+        r#"From lib.py:4:5, main.py:4:16:
+lib.py:4:     renamed: int
+main.py:4:         case A(renamed=1):
+"#,
+    );
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class A:\n    x: int = 0\ndef f(v: object) -> None:\n    match v:\n        case A(x=1):\n            pass\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:5, main.py:5:16:
+main.py:2:     renamed: int = 0
+main.py:5:         case A(renamed=1):
+"#,
+    );
+}
+
+#[test]
+fn test_rename_decorated_function_parameter_updates_keyword_arguments() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "import functools\n@functools.cache\ndef f(x: int) -> int: ...\n"
+                ),
+                ("main.py", "from lib import f\nf(x=1)\n")
+            ],
+            "x"
+        ),
+        r#"From lib.py:3:7, main.py:2:3:
+lib.py:3: def f(renamed: int) -> int: ...
+main.py:2: f(renamed=1)
+"#,
+    );
+}
+
+/// `object.__init__` takes no keyword, so `x=` names nothing.
+#[test]
+fn test_rename_keyword_to_object_constructor() {
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", "class A:\n    x: int = 0\nA(x=1)\n")], "x"),
+        r#"From main.py:2:5:
+main.py:2:     renamed: int = 0
+
+From main.py:3:3 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+/// The synthesized `__init__` leaves out a field with `init=False`, so `x=` names nothing.
+#[test]
+fn test_rename_keyword_to_dataclass_field_without_init() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "from dataclasses import dataclass, field\n@dataclass\nclass A:\n    x: int = field(init=False)\nA(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:4:5:
+main.py:4:     renamed: int = field(init=False)
+
+From main.py:5:3 (prepare rename refused):
+No definition
+"#,
+    );
+}
+
+#[test]
+fn test_rename_call_parameter_updates_instance_keyword_arguments() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class C:\n    def __call__(self, x: int) -> None: ...\nc = C()\nc(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:24, main.py:4:3:
+main.py:2:     def __call__(self, renamed: int) -> None: ...
+main.py:4: c(renamed=1)
+"#,
+    );
+}
+
+/// The call passes `x` to both `__new__` and `__init__`, so rename renames both parameters.
+#[test]
+fn test_rename_keyword_to_new_and_init() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class A:\n    def __new__(cls, x: int):\n        return super().__new__(cls)\n    def __init__(self, x: int) -> None: ...\nA(x=1)\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:22, main.py:4:24, main.py:5:3:
+main.py:2:     def __new__(cls, renamed: int):
+main.py:4:     def __init__(self, renamed: int) -> None: ...
+main.py:5: A(renamed=1)
+"#,
+    );
+}
+
+/// The subject narrows to `A`, so `B.x` keeps its name.
+#[test]
+fn test_rename_attribute_updates_class_pattern_keywords_of_one_class() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class A:\n    x: int = 0\nclass B:\n    x: int = 0\ndef f(v: A | B) -> None:\n    match v:\n        case A(x=1):\n            pass\n"
+            )],
+            "x"
+        ),
+        r#"From main.py:2:5, main.py:7:16:
+main.py:2:     renamed: int = 0
+main.py:7:         case A(renamed=1):
+
+From main.py:4:5:
+main.py:4:     renamed: int = 0
+"#,
+    );
+}
+
+#[test]
+fn test_rename_inherited_attribute_updates_class_pattern_keywords() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "lib.py",
+                    "class Base:\n    x: int = 0\nclass A(Base): ...\n"
+                ),
+                (
+                    "main.py",
+                    "from lib import A\ndef f(v: object) -> None:\n    match v:\n        case A(x=1):\n            pass\n"
+                )
+            ],
+            "x"
+        ),
+        r#"From lib.py:2:5, main.py:4:16:
+lib.py:2:     renamed: int = 0
+main.py:4:         case A(renamed=1):
+"#,
+    );
+}
+
+/// A keyword names a parameter of what the call invokes, also when that is declared in another
+/// module than the callee: the `__call__` of the wrapper that a decorator returns.
+#[test]
+fn test_rename_parameter_of_decorated_function_with_wrapper_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[
+                (
+                    "other.py",
+                    "class Wrapper:\n    def __call__(self, x: int) -> None: ...\n"
+                ),
+                (
+                    "lib.py",
+                    "from typing import Callable\nfrom other import Wrapper\ndef deco(f: Callable[..., object]) -> Wrapper: ...\n@deco\ndef f(x: int) -> None: ...\n"
+                ),
+                ("main.py", "from lib import f\nf(x=1)\n"),
+            ],
+            "x"
+        ),
+        r#"From other.py:2:24, main.py:2:3:
+main.py:2: f(renamed=1)
+other.py:2:     def __call__(self, renamed: int) -> None: ...
+
+From lib.py:5:7:
+lib.py:5: def f(renamed: int) -> None: ...
+"#,
+    );
+}
+
+#[test]
+fn test_rename_global_from_each_occurrence() {
+    let lib = "counter = 0\ndef inc():\n    global counter\n    counter += 1\n    return counter\n";
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("lib.py", lib), ("main.py", "import lib\nlib.counter\n")],
+            "counter"
+        ),
+        r#"From lib.py:1:1, lib.py:3:12, lib.py:4:5, lib.py:5:12, main.py:2:5:
+lib.py:1: renamed = 0
+lib.py:3:     global renamed
+lib.py:4:     renamed += 1
+lib.py:5:     return renamed
+main.py:2: lib.renamed
+"#,
+    );
+}
+
+#[test]
+fn test_rename_nonlocal_from_each_occurrence() {
+    let source = "def outer():\n    counter = 0\n    def inner():\n        nonlocal counter\n        counter = counter + 1\n        return counter\n    inner()\n    return counter\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "counter"),
+        r#"From main.py:2:5, main.py:4:18, main.py:5:9, main.py:5:19, main.py:6:16, main.py:8:12:
+main.py:2:     renamed = 0
+main.py:4:         nonlocal renamed
+main.py:5:         renamed = renamed + 1
+main.py:6:         return renamed
+main.py:8:     return renamed
+"#,
+    );
+}
+
+/// An assignment through `nonlocal` to a parameter of the enclosing function renames the keyword
+/// argument of a call too.
+#[test]
+fn test_rename_nonlocal_parameter_from_each_occurrence() {
+    let source = "def f(x):\n    def g():\n        nonlocal x\n        x = 2\n        return x\n    g()\n    return x\nf(x=1)\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "x"),
+        r#"From main.py:1:7, main.py:3:18, main.py:4:9, main.py:5:16, main.py:7:12, main.py:8:3:
+main.py:1: def f(renamed):
+main.py:3:         nonlocal renamed
+main.py:4:         renamed = 2
+main.py:5:         return renamed
+main.py:7:     return renamed
+main.py:8: f(renamed=1)
+"#,
+    );
+}
+
+// Bug: the names in the `global` statements find no definition, and rename from `cache = {}`
+// renames only that assignment.
+/// Each function declares `global cache`, and the module has no definition of `cache`.
+#[test]
+fn test_rename_global_without_module_definition() {
+    let source = "def init():\n    global cache\n    cache = {}\ndef get():\n    global cache\n    return cache\n";
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", source)], "cache"),
+        r#"From main.py:2:12 (prepare rename refused), main.py:5:12 (prepare rename refused), main.py:6:12 (prepare rename refused):
+No definition
+
+From main.py:3:5:
+main.py:3:     renamed = {}
+"#,
     );
 }

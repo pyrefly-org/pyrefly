@@ -9,15 +9,21 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::quantified::Quantified;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_info::TypeInfo;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::commas_iter;
@@ -32,16 +38,9 @@ use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::solve::TypeFormContext;
 use crate::binding::base_class::BaseClass;
 use crate::binding::base_class::BaseClassExpr;
-use crate::binding::binding::Key;
 use crate::binding::binding::KeyTParams;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
-use crate::types::class::Class;
-use crate::types::env::TypeEnv;
-use crate::types::quantified::Quantified;
-use crate::types::tuple::Tuple;
-use crate::types::types::Type;
 
 /// Information computed from the full base types of a class
 /// - The base types themselves
@@ -54,7 +53,7 @@ use crate::types::types::Type;
 /// The reason this is tracked separately from `ClassMetadata` is to avoid the possibility of
 /// cycles when type arguments of the base classes may depend on the class itself.
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, TypeEq, Default)]
-pub struct ClassBases {
+pub(crate) struct ClassBases {
     /// The direct base types in the base class list
     base_types: Box<[ClassType]>,
     /// The position of each base type in the class's base class list (parallel array, same length
@@ -68,7 +67,7 @@ pub struct ClassBases {
     /// case we prefer the more precise type).
     tuple_ancestor: Option<Tuple>,
     /// Is this a pydantic strict model? Part of ClassBases because computation for this involves matching base class ASTs.
-    pub has_pydantic_strict_metadata: bool,
+    pub(crate) has_pydantic_strict_metadata: bool,
 }
 
 static RECURSIVE_CLASS_BASES: LazyLock<ClassBases> = LazyLock::new(|| ClassBases {
@@ -79,21 +78,21 @@ static RECURSIVE_CLASS_BASES: LazyLock<ClassBases> = LazyLock::new(|| ClassBases
 });
 
 impl ClassBases {
-    pub fn recursive() -> &'static Self {
+    pub(crate) fn recursive() -> &'static Self {
         &RECURSIVE_CLASS_BASES
     }
 
-    pub fn tuple_ancestor(&self) -> Option<&Tuple> {
+    pub(crate) fn tuple_ancestor(&self) -> Option<&Tuple> {
         self.tuple_ancestor.as_ref()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ClassType> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ClassType> {
         self.base_types.iter()
     }
 
     /// Iterate over the base types that appear in the class's base class list, with their
     /// position in that list. `AnswersSolver::class_base_range` gives the source range.
-    pub fn iter_with_positions(&self) -> impl Iterator<Item = (&ClassType, usize)> {
+    pub(crate) fn iter_with_positions(&self) -> impl Iterator<Item = (&ClassType, usize)> {
         self.iter_all_with_positions()
             .filter_map(|(base, position)| Some((base, position?)))
     }
@@ -108,11 +107,11 @@ impl ClassBases {
             .map(|(base, position)| (base, position.map(|index| index as usize)))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.base_types.is_empty()
     }
 
-    pub fn base_type_count(&self) -> usize {
+    pub(crate) fn base_type_count(&self) -> usize {
         self.base_types.len()
     }
 }
@@ -269,11 +268,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> (TypeInfo, bool) {
         match expr {
-            BaseClassExpr::Name(x) => (
-                self.get(&Key::BoundName(ShortIdentifier::expr_name(x)))
-                    .clone(),
-                false,
-            ),
+            BaseClassExpr::Name(x) => (self.get_read(ShortIdentifier::expr_name(x)).clone(), false),
             BaseClassExpr::Attribute { value, attr, range } => {
                 let (base, has_strict) = self.base_class_expr_infer(value, false, errors);
                 (
@@ -455,7 +450,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         });
     }
 
-    pub fn class_bases_of(
+    pub(crate) fn class_bases_of(
         &self,
         cls: &Class,
         bases: &[BaseClass],

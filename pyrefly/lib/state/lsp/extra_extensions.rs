@@ -22,11 +22,11 @@ use ruff_text_size::TextSize;
 use vec1::Vec1;
 use vec1::vec1;
 
-use super::DefinitionMetadata;
-use super::FindDefinitionItemWithDocstring;
-use super::FindPreference;
 use crate::alt::answers::Answers;
 use crate::export::exports::Export;
+use crate::state::lsp::DefinitionMetadata;
+use crate::state::lsp::FindDefinitionItemWithDocstring;
+use crate::state::lsp::FindPreference;
 use crate::state::lsp::ImportBehavior;
 use crate::state::lsp::resolve_relative_module_name;
 use crate::state::state::Transaction;
@@ -34,7 +34,7 @@ use crate::state::state::Transaction;
 /// Search file content for a symbol name and return the `TextRange` of its
 /// first occurrence as a whole word. Used by go-to-definition to locate
 /// symbols in non-Python source files (e.g. thrift struct/enum names).
-pub(super) fn find_symbol_range_in_text(content: &str, symbol: &str) -> Option<TextRange> {
+fn find_symbol_range_in_text(content: &str, symbol: &str) -> Option<TextRange> {
     fn is_word_char(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }
@@ -57,7 +57,7 @@ pub(super) fn find_symbol_range_in_text(content: &str, symbol: &str) -> Option<T
 }
 
 impl Transaction<'_> {
-    pub(crate) fn config_has_extra_extensions(&self, handle: &Handle) -> bool {
+    fn config_has_extra_extensions(&self, handle: &Handle) -> bool {
         !self
             .config_finder()
             .python_file(handle.module_kind(), handle.path())
@@ -72,7 +72,7 @@ impl Transaction<'_> {
     /// This handles go-to-definition for imports from non-Python files (e.g.
     /// `.thrift`) by locating the symbol name in the source text, so the user
     /// lands on the actual definition rather than just the top of the file.
-    pub(crate) fn find_symbol_in_non_python_module(
+    fn find_symbol_in_non_python_module(
         &self,
         handle: &Handle,
         module_name: ModuleName,
@@ -255,7 +255,7 @@ impl Transaction<'_> {
         preference: FindPreference,
         module_name: ModuleName,
         dots: u32,
-        name_after_import: Identifier,
+        imported_name: &Identifier,
     ) -> Result<Vec1<FindDefinitionItemWithDocstring>, EmptyResponseReason> {
         let config_has_extra_extensions = self.config_has_extra_extensions(handle);
         // Do we want to get as close to the definition as possible?
@@ -266,7 +266,7 @@ impl Transaction<'_> {
             ImportBehavior::JumpThroughEverything,
         );
         // Is the thing we found the import statement?
-        let found_item_is_import = item.definition_range == name_after_import.range;
+        let found_item_is_import = item.definition_range == imported_name.range;
 
         let is_eligible_for_fallback =
             config_has_extra_extensions && jump_through_everything && found_item_is_import;
@@ -277,7 +277,7 @@ impl Transaction<'_> {
         if let Ok(Some(module_item)) = self.find_symbol_in_non_python_module(
             handle,
             resolved_module_name,
-            name_after_import.id.as_str(),
+            imported_name.id.as_str(),
             preference,
         ) {
             if module_item.is_python_module() {
@@ -320,7 +320,7 @@ impl Transaction<'_> {
 }
 
 impl FindDefinitionItemWithDocstring {
-    pub(crate) fn is_python_module(&self) -> bool {
+    fn is_python_module(&self) -> bool {
         self.module
             .path()
             .as_path()

@@ -1386,6 +1386,62 @@ def f(subject: object) -> None:
 }
 
 #[test]
+fn hover_lists_every_narrow_a_read_sees() {
+    // Each test narrows the name again, continuing the narrow before it, and the narrows from
+    // before a merge that leaves the name alone still hold after it.
+    let code = r#"
+def f(x: int | str | None, b: bool) -> None:
+    if x is not None:
+        if isinstance(x, int):
+            x
+#           ^
+    if x is None:
+        return
+    if b:
+        print(b)
+    if isinstance(x, str):
+        x
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+5 |             x
+                ^
+```python
+(parameter) x: int
+```
+---
+**Type source**
+- Narrowed by condition at 3:17: `x is not None`
+- Narrowed by condition at 4:12: `isinstance(x, int)`
+
+
+12 |         x
+             ^
+```python
+(parameter) x: str
+```
+---
+**Type source**
+- Narrowed by condition at 7:13: `x is not None`
+- Narrowed by condition at 11:8: `isinstance(x, str)`
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
 fn hover_bare_capture_does_not_show_subject_narrow() {
     // A `PatternCapture` is a definition boundary: hovering the capture must not
     // attribute the matched *subject's* narrow to the capture name.
@@ -3538,6 +3594,113 @@ from mymod.submod.deep import Bar
     assert!(
         report.contains("mymod.submod.deep: Module[mymod]"),
         "Expected hover to show full module name 'mymod.submod.deep', got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_import_aliases_shows_docstrings() {
+    let lib = r#""""Docstring of lib."""
+
+def f():
+    """Docstring of f."""
+"#;
+    let pkg_sub = r#""""Docstring of pkg.sub."""
+"#;
+    let mid = r#"
+from lib import f as g
+import lib as alias
+import lib
+import pkg.sub as sub
+"#;
+    let code = r#"
+from mid import g, alias, lib, sub
+import mid
+import lib as local_alias
+g()
+#^
+mid.g()
+#   ^
+local_alias.f()
+#^
+alias.f()
+#^
+lib.f()
+#^
+sub
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[
+            ("main", code),
+            ("mid", mid),
+            ("lib", lib),
+            ("pkg", ""),
+            ("pkg.sub", pkg_sub),
+        ],
+        get_test_report,
+    );
+    assert_eq!(
+        r#"# main.py
+5 | g()
+     ^
+```python
+(function) f: def f() -> None: ...
+```
+---
+Docstring of f.
+
+7 | mid.g()
+        ^
+```python
+(function) f: def f() -> None: ...
+```
+---
+Docstring of f.
+
+9 | local_alias.f()
+     ^
+```python
+(module) local_alias: Module[lib]
+```
+---
+Docstring of lib.
+
+11 | alias.f()
+      ^
+```python
+(module) alias: Module[lib]
+```
+---
+Docstring of lib.
+
+13 | lib.f()
+      ^
+```python
+(module) lib: Module[lib]
+```
+---
+Docstring of lib.
+
+15 | sub
+      ^
+```python
+(module) sub: Module[pkg.sub]
+```
+---
+Docstring of pkg.sub.
+
+
+# mid.py
+
+# lib.py
+
+# pkg.py
+
+# pkg.sub.py
+
+"#
+        .trim(),
+        report.trim()
     );
 }
 
@@ -5859,8 +6022,8 @@ The value.
 ---
 Greets.  
   
-Args:  
-&nbsp;&nbsp;&nbsp;&nbsp;name: The name.
+**Args:**  
+- **`name`**: The name.
 
 7 | alias(name="x")
            ^
@@ -5874,4 +6037,57 @@ The name.
         .trim(),
         report.trim(),
     );
+}
+
+#[test]
+fn test_hover_docstring_first_line_google_args_only() {
+    let code = r#"
+def connect(timeout: int) -> None:
+    """Args:
+        timeout: Maximum wait.
+    """
+
+connect(timeout=1)
+# ^
+connect(timeout=1)
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code)],
+        |state: &State, handle: &Handle, position: TextSize| match get_hover(
+            &state.transaction(),
+            handle,
+            position,
+            false,
+        ) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        },
+    );
+    assert!(
+        report.contains("**Args:**  \n- **`timeout`**: Maximum wait."),
+        "{report}"
+    );
+    assert!(
+        report.contains("**Parameter `timeout`**\nMaximum wait."),
+        "{report}"
+    );
+}
+
+#[test]
+fn hover_class_pattern_keyword() {
+    let code = r#"
+class A:
+    x: int = 0
+def f(v: object) -> None:
+    match v:
+        case A(x=1):
+#              ^
+            pass
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(attribute) x: int"), "got: {report}");
 }

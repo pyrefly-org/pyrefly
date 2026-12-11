@@ -13,6 +13,7 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::types::Type;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprContext;
 use ruff_python_ast::Identifier;
@@ -28,7 +29,6 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
-use crate::ModuleInfo;
 use crate::error::error::ContextManagerKind;
 use crate::error::error::Error;
 use crate::error::error::ErrorQuickFix;
@@ -36,7 +36,6 @@ use crate::state::ide::prepare_import_insertion;
 use crate::state::lsp::Transaction;
 use crate::state::lsp::quick_fixes::extract_shared::find_enclosing_function;
 use crate::state::lsp::quick_fixes::extract_shared::unique_name;
-use crate::types::types::Type;
 
 /// Replaces the deprecated iterator return annotation on a context manager.
 ///
@@ -44,7 +43,7 @@ use crate::types::types::Type;
 pub(crate) fn replace_return_code_action(
     transaction: &Transaction<'_>,
     handle: &Handle,
-    module_info: &ModuleInfo,
+    module_info: &Module,
     ast: &ModModule,
     error: &Error,
 ) -> Option<(String, Vec<(Module, TextRange, String)>)> {

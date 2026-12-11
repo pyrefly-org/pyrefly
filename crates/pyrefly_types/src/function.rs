@@ -55,7 +55,7 @@ pub struct Function {
 
 impl Function {
     /// Preserve a declared classification when rebuilding a substituted function.
-    pub fn initialize_unresolved_imports(&mut self, tparams: Option<&TParams>) {
+    pub(crate) fn initialize_unresolved_imports(&mut self, tparams: Option<&TParams>) {
         if self.metadata.flags.unresolved_imports.is_none() {
             self.metadata.flags.unresolved_imports =
                 Some(self.signature.classify_unresolved_imports(tparams));
@@ -102,7 +102,7 @@ impl FuncMetadata {
     Clone, Debug, Visit, VisitMut, TypeEq, TypeOrd, PartialEq, Eq, PartialOrd, Ord, Hash
 )]
 pub struct Deprecation {
-    pub message: Option<String>,
+    pub(crate) message: Option<String>,
 }
 
 impl Deprecation {
@@ -817,7 +817,7 @@ impl FunctionKind {
         }
     }
 
-    pub fn outer_funcs<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<Name> {
+    pub(crate) fn outer_funcs<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<Name> {
         let qname = &self.as_func_def_id()?.def(env).qname;
         qname.parent().ancestor_function_path(qname.module())
     }
@@ -870,7 +870,7 @@ mod tests {
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
 
-    use super::FunctionKind;
+    use crate::function::FunctionKind;
     use crate::test_type_env::TestTypeEnv;
     use crate::type_ord::TypeOrd;
     use crate::type_ord::TypeOrdCtx;

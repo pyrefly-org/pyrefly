@@ -7,9 +7,9 @@
 
 use std::fmt::Write;
 
+use pyrefly_config::error_kind::ErrorKind;
 use ruff_text_size::Ranged;
 
-use crate::config::error_kind::ErrorKind;
 use crate::test::util::TestEnv;
 use crate::test::util::testcase_for_macro;
 use crate::testcase;
@@ -639,6 +639,31 @@ testcase!(
     r#"
 from gen import Struct
 x = Struct().serialize()
+"#,
+);
+
+// Regression test for a stack overflow on a long chain of merges that each narrow the same name:
+// solving `x` after 1,500 `if`s that each narrow `c` and assign `x` must not exhaust the solver's
+// stack.
+fn env_deep_merge_chain_narrowing_one_name() -> TestEnv {
+    const NUM_MERGES: usize = 1500;
+
+    let mut code = String::from("def f(c: int) -> None:\n    x = 0\n");
+    for i in 0..NUM_MERGES {
+        writeln!(code, "    if c == {i}:").unwrap();
+        writeln!(code, "        x = {i}").unwrap();
+    }
+    code.push_str("    print(x)\n");
+
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    deep_merge_chain_narrowing_one_name,
+    env_deep_merge_chain_narrowing_one_name(),
+    r#"
+from gen import f
+f(0)
 "#,
 );
 

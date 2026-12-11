@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::base::ClassDecoratorBehavior;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::dimension::is_gradual_size;
 use pyrefly_types::function::FunctionKind;
@@ -19,12 +22,12 @@ use pyrefly_types::type_level_dsl::TypeShapeDslInputDomain;
 use pyrefly_types::type_var::FlagDomain;
 use pyrefly_types::type_var::FlagMember;
 use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use ruff_python_ast::name::Name;
 
 use crate::binding::binding::KeyExport;
 use crate::binding::binding::KeyTParams;
-use crate::config::base::ClassDecoratorBehavior;
 use crate::state::lsp::attribute_symbol_kind_from_type;
 use crate::state::require::Require;
 use crate::test::util::TestEnv;
@@ -32,7 +35,6 @@ use crate::test::util::get_class;
 use crate::test::util::shape_extensions_env;
 use crate::test::util::testcase_for_macro;
 use crate::testcase;
-use crate::types::types::Type;
 
 fn shape_extensions_env_with_plain_torch() -> TestEnv {
     let mut env = shape_extensions_env();
@@ -1903,6 +1905,87 @@ def test() -> None:
 def test_symbolic[N: IntVar, M: IntVar](x: Tensor[[N]], y: Tensor[[M]]) -> None:
     reveal_type(symbolic(x, y))  # E: revealed type: Tensor[[N, M]]
     reveal_type(nested())  # E: revealed type: Tensor[[2, 3]]
+"#,
+);
+
+testcase!(
+    test_broadcast_rank_promotion,
+    shape_extensions_env_with_torch()
+        .with_error(ErrorKind::BroadcastRankPromotion, Severity::Error)
+        .with_error(ErrorKind::SuspiciousBroadcastRankPromotion, Severity::Warn),
+    r#"
+from __future__ import annotations
+
+from shape_extensions import IntTuple, IntVar, broadcast, gufunc_broadcast
+from torch import Tensor
+from typing import assert_type
+
+def add[A: IntTuple, B: IntTuple](a: Tensor[A], b: Tensor[B]) -> Tensor[broadcast(A, B)]: ...
+def add_three[A: IntTuple, B: IntTuple, C: IntTuple](a: Tensor[A], b: Tensor[B], c: Tensor[C]) -> Tensor[gufunc_broadcast("(),(),()->()", tuple[A, B, C])]: ...
+def matmul[A: IntTuple, B: IntTuple](a: Tensor[A], b: Tensor[B]) -> Tensor[gufunc_broadcast("(m,k),(k,n)->(m,n)", tuple[A, B])]: ...
+
+class Array[Shape: IntTuple]:
+    def __add__[Other: IntTuple](self, other: Array[Other], /) -> Array[broadcast(Shape, Other)]: ...
+
+def operators(column: Array[[5, 1]], vector: Array[[5]]) -> None:
+    assert_type(column + vector, Array[[5, 5]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+
+def check[N: IntVar](
+    column: Tensor[[N, 1]], row: Tensor[[1, N]], vector: Tensor[[N]],
+    square: Tensor[[N, N]], scalar: Tensor[[]], unknown: Tensor[IntTuple],
+) -> None:
+    assert_type(add(column, vector), Tensor[[N, N]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+    assert_type(add(vector, column), Tensor[[N, N]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+    assert_type(add(row, vector), Tensor[[1, N]])  # E: Broadcast implicitly promotes rank 1 to rank 2
+    assert_type(add(square, vector), Tensor[[N, N]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+    assert_type(add(column, row), Tensor[[N, N]])
+    assert_type(add(vector, scalar), Tensor[[N]])
+    assert_type(add(vector, unknown), Tensor[IntTuple])
+    assert_type(add_three(column, row, vector), Tensor[[N, N]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+
+def batches(
+    a: Tensor[[5, 1, 2, 3]], b: Tensor[[5, 3, 4]], plain: Tensor[[3, 4]],
+    wide: Tensor[[3, 2, 4]], bad: Tensor[[1, 2, 3]], vector: Tensor[[4, 3]],
+) -> None:
+    assert_type(matmul(a, b), Tensor[[5, 5, 2, 4]])  # E: Broadcast implicitly promotes rank 1 to rank 2  # E: Broadcast skips a matching leading dimension
+    assert_type(matmul(a, plain), Tensor[[5, 1, 2, 4]])
+    matmul(a, bad)  # E: core dimension 'k' has conflicting extents
+    add(wide, vector)  # E: Cannot broadcast dimension
+"#,
+);
+
+testcase!(
+    test_suspicious_broadcast_rank_promotion_enabled_by_default,
+    shape_extensions_env_with_torch(),
+    r#"
+from shape_extensions import IntTuple, broadcast
+from torch import Tensor
+from typing import assert_type
+
+def add[A: IntTuple, B: IntTuple](a: Tensor[A], b: Tensor[B]) -> Tensor[broadcast(A, B)]: ...
+
+def check(column: Tensor[[5, 1]], vector: Tensor[[5]], row: Tensor[[1, 5]]) -> None:
+    assert_type(add(column, vector), Tensor[[5, 5]])  # E: Broadcast skips a matching leading dimension
+    assert_type(add(row, vector), Tensor[[1, 5]])
+    assert_type(add(column, row), Tensor[[5, 5]])
+"#,
+);
+
+testcase!(
+    test_suspicious_broadcast_rank_promotion_can_be_ignored,
+    shape_extensions_env_with_torch().with_error(
+        ErrorKind::SuspiciousBroadcastRankPromotion,
+        Severity::Ignore
+    ),
+    r#"
+from shape_extensions import IntTuple, broadcast
+from torch import Tensor
+from typing import assert_type
+
+def add[A: IntTuple, B: IntTuple](a: Tensor[A], b: Tensor[B]) -> Tensor[broadcast(A, B)]: ...
+
+def check(column: Tensor[[5, 1]], vector: Tensor[[5]]) -> None:
+    assert_type(add(column, vector), Tensor[[5, 5]])
 "#,
 );
 

@@ -237,7 +237,7 @@ impl ParamList {
     }
 
     /// Format parameters each parameter on a new line
-    pub fn fmt_with_type_with_newlines<O: TypeOutput>(
+    pub(crate) fn fmt_with_type_with_newlines<O: TypeOutput>(
         &self,
         output: &mut O,
         write_type: &impl Fn(&Type, &mut O, usize) -> fmt::Result,
@@ -351,7 +351,7 @@ impl PrefixParam {
     /// Convert to a positional-only `Param`. Per the typing spec, params in
     /// `Concatenate` are positional-only at the call site. This is also appropriate
     /// for ParamSpec forwarding where prefix params must be passed positionally.
-    pub fn into_posonly_param(self) -> Param {
+    fn into_posonly_param(self) -> Param {
         match self {
             Self::PosOnly(name, ty, required) => Param::PosOnly(name, ty, required),
             Self::Pos(name, ty, required) => Param::PosOnly(Some(name), ty, required),
@@ -504,7 +504,7 @@ impl DefaultValue {
     }
 
     /// This formats the default from its display text or recorded type.
-    pub fn fmt_default(&self, env: &dyn TypeEnv) -> String {
+    pub(crate) fn fmt_default(&self, env: &dyn TypeEnv) -> String {
         match (&self.display, &self.ty) {
             (Some(text), _) => text.clone(),
             (_, Some(Type::Literal(lit))) => lit.value.display_with(env).to_string(),
@@ -524,7 +524,7 @@ pub enum Required {
 }
 
 impl Callable {
-    pub fn fmt_with_type<O: TypeOutput>(
+    pub(crate) fn fmt_with_type<O: TypeOutput>(
         &self,
         output: &mut O,
         write_type: &impl Fn(&Type, &mut O) -> fmt::Result,
@@ -582,7 +582,7 @@ impl Callable {
 
     /// Format the function type for use in a hover tooltip. This is similar to `fmt_with_type`, but
     /// it puts args on new lines if there is more than one argument
-    pub fn fmt_with_type_with_newlines<O: TypeOutput>(
+    pub(crate) fn fmt_with_type_with_newlines<O: TypeOutput>(
         &self,
         output: &mut O,
         write_type: &impl Fn(&Type, &mut O, usize) -> fmt::Result,
@@ -686,7 +686,7 @@ impl Callable {
         }
     }
 
-    pub fn param_spec(p: Type, ret: Type) -> Self {
+    pub(crate) fn param_spec(p: Type, ret: Type) -> Self {
         Self {
             params: Params::ParamSpec(Box::default(), p),
             ret,
@@ -831,7 +831,7 @@ impl Callable {
         }
     }
 
-    pub fn is_typeguard(&self) -> bool {
+    pub(crate) fn is_typeguard(&self) -> bool {
         matches!(
             self,
             Self {
@@ -841,7 +841,7 @@ impl Callable {
         )
     }
 
-    pub fn is_typeis(&self) -> bool {
+    pub(crate) fn is_typeis(&self) -> bool {
         matches!(
             self,
             Self {
@@ -849,10 +849,6 @@ impl Callable {
                 ret: Type::TypeIs(_),
             }
         )
-    }
-
-    pub fn subst_self_type_mut(&mut self, replacement: &Type) {
-        self.visit_mut(&mut |t: &mut Type| t.subst_self_type_mut(replacement));
     }
 
     pub fn arg_counts(&self) -> ArgCounts {
@@ -895,7 +891,7 @@ impl Param {
             .map_or_else(|| "...".to_owned(), |default| default.fmt_default(env))
     }
 
-    pub fn fmt_with_type<O: TypeOutput>(
+    pub(crate) fn fmt_with_type<O: TypeOutput>(
         &self,
         output: &mut O,
         write_type: &impl Fn(&Type, &mut O) -> fmt::Result,
@@ -973,15 +969,6 @@ impl Param {
             | Param::Varargs(_, ty)
             | Param::KwOnly(_, ty, _)
             | Param::Kwargs(_, ty) => ty,
-        }
-    }
-
-    pub fn is_required(&self) -> bool {
-        match self {
-            Param::PosOnly(_, _, Required::Required)
-            | Param::Pos(_, _, Required::Required)
-            | Param::KwOnly(_, _, Required::Required) => true,
-            _ => false,
         }
     }
 

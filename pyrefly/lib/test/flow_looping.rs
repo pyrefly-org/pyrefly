@@ -650,6 +650,43 @@ assert_type(f(True, True), int)
 "#,
 );
 
+// The phi of an inner loop starts from the value entering that loop, not from the name's value
+// above the outer loop, which the outer loop's body overwrites.
+testcase!(
+    test_inner_loop_starts_from_value_entering_it,
+    r#"
+from typing import assert_type
+
+def f(xs: list[int], ys: list[str]) -> None:
+    n = 0
+    for x in xs:
+        n = "a"
+        for y in ys:
+            n = n + y
+        assert_type(n, str)
+"#,
+);
+
+// The value entering the outermost of several nested loops reaches the innermost one in the
+// solver's first iteration, so the depth of the nesting does not cost iterations.
+testcase!(
+    test_deeply_nested_loops_converge,
+    r#"
+from typing import Callable, assert_type
+
+def f(grid: list[list[list[list[int]]]], step: Callable[[int], bool]) -> None:
+    changed = True
+    while changed:
+        changed = False
+        for cube in grid:
+            for plane in cube:
+                for row in plane:
+                    for cell in row:
+                        changed = step(cell) or changed
+        assert_type(changed, bool)
+"#,
+);
+
 testcase!(
     test_augassign_in_loop_simple,
     r#"
@@ -1171,6 +1208,71 @@ fn loop_head_phis(code: &str) -> Vec<String> {
     phis.into_iter().map(|(_, phi)| phi).collect()
 }
 
+// A read in a loop sees what earlier iterations assign, whether or not an unrelated branch merge
+// came before the loop.
+testcase!(
+    test_loop_read_after_unrelated_merge_sees_loop_phi,
+    r#"
+from typing import assert_type
+
+def foo(flag: bool, xs: list[int]) -> None:
+    x = None
+    if flag:
+        print("bar")
+    for i in xs:
+        assert_type(x, int | None)
+        x = i
+"#,
+);
+
+// A narrow from before a loop holds only on its first iteration.
+testcase!(
+    test_loop_head_drops_narrow_of_reassigned_name,
+    r#"
+from typing import Literal, assert_type
+
+def make() -> int | None: ...
+
+def foo(c: bool) -> None:
+    x = make()
+    if x is not None:
+        while c:
+            assert_type(x, int | Literal["foo"])
+            x = "foo"
+"#,
+);
+
+testcase!(
+    test_loop_read_of_name_narrowed_before_loop_sees_reassignment,
+    r#"
+from typing import assert_type
+
+def lookup(s: str) -> int | None: ...
+
+def foo(x: int | None, xs: list[str]) -> None:
+    if x is None:
+        return
+    for s in xs:
+        assert_type(x, int | None)
+        x = lookup(s)
+"#,
+);
+
+// The loop-head phi of a name narrowed inside an enclosing loop starts from the narrowed value.
+testcase!(
+    test_inner_loop_phi_starts_from_narrow_in_outer_loop,
+    r#"
+from typing import assert_type
+
+def foo(rows: list[list[str]], y: str | None) -> None:
+    for row in rows:
+        if y is not None:
+            for s in row:
+                assert_type(y, str)
+                y = y + s
+"#,
+);
+
 #[test]
 fn test_loop_head_phis_only_for_names_the_loop_uses() {
     // `unused` is neither read nor changed in the loop, so it gets no phi; `read` is read but not
@@ -1258,4 +1360,474 @@ def f(xs: list[int], c: bool) -> int:
         assert_type(plain, int)
     return 0
 "#,
+);
+
+testcase!(
+    test_narrow_before_loop_only_read,
+    r#"
+from typing import assert_type
+def f(x: int | None, n: int) -> None:
+    assert x is not None
+    for _ in range(n):
+        assert_type(x, int)
+    assert_type(x, int)
+    while n:
+        assert_type(x, int)
+        n -= 1
+    assert_type(x, int)
+"#,
+);
+
+// A merge with more than 64 paths inside a cycle. `ident(u)` reads `u`'s loop phi, which reads
+// `z`'s phi at the merge of the `if` chain. `w`'s phi joins the `else` path, the merge's 71st,
+// whose termination key `ident(v)` reads `v`'s loop phi, which reads `w`'s phi again. `z`'s phi
+// has no branch on the paths without `z`, so it reads none of their termination keys.
+#[test]
+fn test_label_with_many_paths_in_a_cycle() -> anyhow::Result<()> {
+    let arms: String = (2..70)
+        .map(|i| format!("        elif c == {i}:\n            ident(v)\n"))
+        .collect();
+    let code = format!(
+        r#"
+from typing import TypeVar, assert_type
+T = TypeVar("T")
+def ident(x: T) -> T:
+    return x
+def f(cs: list[int]) -> None:
+    u = len(cs)
+    v = len(cs)
+    for c in cs:
+        ident(u)
+        if c == 0:
+            z = c
+            w = c
+            print(c)
+        elif c == 1:
+            z = c
+            w = c + 1
+            print(c)
+{arms}        else:
+            w = c + 70
+            ident(v)
+        u = z  # E: `z` may be uninitialized
+        v = w  # E: `w` may be uninitialized
+    assert_type(u, int)
+    assert_type(v, int)
+"#
+    );
+    crate::test::util::testcase_for_macro(TestEnv::new(), &code, file!(), line!())
+}
+
+// The merge after a loop joins narrows of the value at the loop's head, not of the value the
+// name had entering the loop, so it keeps what the loop assigned.
+testcase!(
+    test_loop_exit_narrows_loop_head_value,
+    r#"
+from typing import Literal, assert_type
+
+def condition() -> bool: ...
+
+def f(a: int | str) -> None:
+    x = a
+    while x != 0:
+        if condition():
+            break
+        x = b"bytes"
+    assert_type(x, int | str | Literal[b"bytes"])
+    "#,
+);
+
+// A `return` from loops inside a `try` statement leaves with the values at the loops' heads, which
+// include what later iterations assign.
+testcase!(
+    test_finally_after_leaving_nested_loops_sees_later_iterations,
+    r#"
+from typing import assert_type
+
+def f(xs: list[int], c: bool) -> None:
+    y = len(xs)
+    z = len(xs)
+    try:
+        for x in xs:
+            for _ in xs:
+                if c:
+                    return
+            y = str(x)
+        z = str(c)
+    finally:
+        assert_type(y, int | str)
+        assert_type(z, int | str)
+"#,
+);
+
+// Walrus targets in an `elif` or a `while` test, joins against an earlier point of the flow (a
+// `with` that may suppress, an `assert` message), and names a loop never mentions, read on its
+// way out.
+testcase!(
+    test_flow_regions,
+    r#"
+from contextlib import suppress
+from typing import Literal, LiteralString, assert_type
+
+def c() -> bool: ...
+def g() -> int | None: ...
+def h() -> str: ...
+
+def walrus_in_elif(a: int) -> None:
+    if a == 0:
+        x = 1
+    elif (y := g()) is not None:
+        x = y
+    elif a == 2:
+        x = 3
+    else:
+        x = 4
+    assert_type(x, int)
+    print(y)  # E: `y` may be uninitialized
+
+def walrus_in_while_with_break() -> None:
+    n = 0
+    while (m := g()) is not None:
+        if c():
+            n = None
+            break
+        n = m
+    assert_type(m, int | None)
+    assert_type(n, int | None)
+
+def with_after_loop(xs: list[str]) -> None:
+    u = g()
+    for x in xs:
+        if u is None:
+            break
+    with suppress(ValueError):
+        if u is not None:
+            u = int(h())
+    assert_type(u, int | None)
+
+def assert_message_restores(a: int | None) -> None:
+    b = 0
+    assert a is not None, (b := "message")
+    assert_type(a, int)
+    assert_type(b, Literal[0])
+
+def comprehension_walrus_in_loop(xs: list[list[int]]) -> None:
+    last = 0
+    for row in xs:
+        if c():
+            _ = [last := v for v in row]
+        else:
+            continue
+    assert_type(last, int)
+
+def unmentioned_in_nested_loops(xs: list[int]) -> None:
+    import os
+    k = os.sep
+    for x in xs:
+        for y in xs:
+            if c():
+                break
+        else:
+            continue
+        break
+    assert_type(k, LiteralString)
+"#,
+);
+
+// A name the loop neither changes nor reads keeps its narrowed entry after the loop, and the next
+// loop starts its phi from that entry.
+testcase!(
+    test_name_untouched_by_loop_keeps_its_entry_after_loop,
+    r#"
+from typing import assert_type
+
+def foo(xs: list[int], c: int | None) -> None:
+    y = c
+    if y is None:
+        return
+    for _ in xs:
+        pass
+    assert_type(y, int)
+    for _ in xs:
+        assert_type(y, int | str)
+        y = repr(c)
+        assert_type(y, str)
+    assert_type(y, int | str)
+
+def bar(xs: list[int], ys: list[int], c: int | None) -> None:
+    y = c
+    for _ in ys:
+        if y is None:
+            continue
+        for _ in xs:
+            pass
+        assert_type(y, int)
+        y = None
+    assert_type(y, int | None)
+"#,
+);
+
+// A tuple that grows on each pass through a loop widens to a tuple of unbounded length at the
+// loop's head, so that the loop's types reach a fixpoint.
+testcase!(
+    test_loop_tuple_grows_by_one,
+    r#"
+from typing import assert_type
+def f(xs: list[int]) -> None:
+    acc = (xs[0],)
+    for x in xs:
+        acc += (x,)
+    assert_type(acc, tuple[int, ...])
+"#,
+);
+
+testcase!(
+    test_loop_tuple_grows_by_two,
+    r#"
+from typing import assert_type
+def f(xs: list[int]) -> None:
+    acc = (xs[0],)
+    for x in xs:
+        acc += (x, x)
+    assert_type(acc, tuple[int, ...])
+"#,
+);
+
+testcase!(
+    test_loop_tuple_grows_by_concatenation,
+    r#"
+from typing import assert_type
+def f(xs: list[int]) -> None:
+    acc = ()
+    for x in xs:
+        acc = acc + (x,)
+    assert_type(acc, tuple[int, ...])
+"#,
+);
+
+testcase!(
+    test_loop_tuple_keeps_one_length,
+    r#"
+from typing import assert_type
+def c() -> bool: ...
+def f(xs: list[int]) -> None:
+    best = ()
+    for x in xs:
+        if c():
+            best = (x, x)
+    assert_type(best, tuple[()] | tuple[int, int])
+"#,
+);
+
+// Tuples of one length stay apart at a loop's head.
+testcase!(
+    test_loop_tuples_of_one_length,
+    r#"
+from typing import assert_type
+def c() -> bool: ...
+def f(xs: list[int], s: str) -> None:
+    pair = (s, s)
+    for x in xs:
+        if c():
+            pair = (s, x)
+        elif c():
+            pair = (x, x)
+    assert_type(pair, tuple[str, str] | tuple[str, int] | tuple[int, int])
+"#,
+);
+
+// Three lengths at a loop's head widen, even when the loop does not grow the tuple.
+testcase!(
+    test_loop_tuple_three_lengths,
+    r#"
+from typing import assert_type
+def c() -> bool: ...
+def f(xs: list[int]) -> None:
+    best = ()
+    for x in xs:
+        if c():
+            best = (x,)
+        elif c():
+            best = (x, x)
+    assert_type(best, tuple[int, ...])
+"#,
+);
+
+testcase!(
+    test_definitely_running_loop_exits_from_its_body,
+    r#"
+from typing import Literal, assert_type
+def f() -> None:
+    state = 1
+    for _ in [0, 1]:
+        state = 4
+    assert_type(state, Literal[4])
+def g(xs: list[int]) -> None:
+    state = 1
+    for _ in xs:
+        state = 4
+    assert_type(state, Literal[1, 4])
+def h() -> None:
+    state = 1
+    for _ in [0, 1]:
+        state = 4
+    else:
+        assert_type(state, Literal[4])
+    "#,
+);
+
+testcase!(
+    test_definitely_running_loop_exits_from_its_back_edges,
+    r#"
+from typing import Literal, assert_type
+def f(cond: bool) -> None:
+    state = 1
+    for _ in [0, 1]:
+        if cond:
+            state = 2
+            continue
+        state = 3
+    assert_type(state, Literal[2, 3])
+def g(cond: bool) -> None:
+    state = 1
+    for _ in [0, 1]:
+        if cond:
+            continue
+        state = 3
+    # Every iteration may take the `continue`.
+    assert_type(state, Literal[1, 3])
+def h(cond: bool) -> None:
+    state = 1
+    for _ in [0, 1]:
+        if cond:
+            state = 2
+            break
+        state = 3
+    assert_type(state, Literal[2, 3])
+def i(cond: bool) -> None:
+    state = 1
+    for _ in [0, 1]:
+        if cond:
+            break
+        state = 3
+    assert_type(state, Literal[1, 3])
+    "#,
+);
+
+// A `break` leaves with what it carries, which is the value from before the loop when the first
+// iteration breaks before any write, and skips the `else` clause.
+testcase!(
+    test_definitely_running_loop_exit_joins_breaks,
+    r#"
+from typing import Literal, assert_type
+class Foo:
+    bar: int | None
+def f(cond: bool) -> None:
+    state = None
+    for _ in [0, 1]:
+        state = 1
+        if cond:
+            break
+        state = "foo"
+    assert_type(state, Literal["foo", 1])
+def g(cond1: bool, cond2: bool) -> None:
+    state = None
+    for _ in [0, 1]:
+        if cond1:
+            state = 1
+            continue
+        if cond2:
+            break
+        state = "foo"
+    assert_type(state, Literal["foo", 1] | None)
+def h(cond: bool) -> None:
+    state = None
+    for _ in [0, 1]:
+        for _ in [0, 1]:
+            if cond:
+                break
+            state = 1
+    assert_type(state, Literal[1] | None)
+def i(cond: bool) -> None:
+    state = None
+    for _ in [0, 1]:
+        if cond:
+            break
+        state = 1
+    else:
+        assert_type(state, Literal[1])
+    assert_type(state, Literal[1] | None)
+def j(foo: Foo, cond: bool) -> None:
+    foo.bar = None
+    for _ in [0, 1]:
+        if cond:
+            break
+        foo.bar = 1
+    else:
+        assert_type(foo.bar, Literal[1])
+    assert_type(foo.bar, Literal[1] | None)
+def k(cond: bool) -> None:
+    state = None
+    try:
+        for _ in [0, 1]:
+            if cond:
+                break
+            state = 1
+    finally:
+        assert_type(state, Literal[1] | None)
+def l(cond: bool) -> None:
+    state = None
+    for _ in [0, 1]:
+        try:
+            if cond:
+                break
+            state = 1
+        finally:
+            pass
+    assert_type(state, Literal[1] | None)
+    "#,
+);
+
+testcase!(
+    test_nested_definitely_running_loops_exit_from_their_bodies,
+    r#"
+from typing import Literal, assert_type
+def f() -> None:
+    state = 1
+    for _ in [0, 1]:
+        for _ in [0, 1]:
+            state = 4
+    assert_type(state, Literal[4])
+def g(xs: list[int]) -> None:
+    state = 1
+    for _ in xs:
+        for _ in [0, 1]:
+            state = 4
+        assert_type(state, Literal[4])
+    assert_type(state, Literal[1, 4])
+    "#,
+);
+
+testcase!(
+    test_definitely_running_loop_exit_narrows,
+    r#"
+from typing import assert_type
+class Foo:
+    bar: int | None
+def f(x: int | None) -> None:
+    if x is None:
+        return
+    for _ in [0, 1]:
+        x = None
+    assert_type(x, None)
+def g(x: int | None) -> None:
+    for _ in [0, 1]:
+        assert x is not None
+    assert_type(x, int)
+def h(foo: Foo) -> None:
+    foo.bar = 1
+    for _ in [0, 1]:
+        foo.bar = None
+    assert_type(foo.bar, None)
+    "#,
 );

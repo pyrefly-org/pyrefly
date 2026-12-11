@@ -278,7 +278,6 @@ impl PolarsDType {
     pub const Duration: Self = Self::Scalar(PolarsScalarDType::Duration);
     pub const Time: Self = Self::Scalar(PolarsScalarDType::Time);
     pub const Null: Self = Self::Scalar(PolarsScalarDType::Null);
-    pub const Object: Self = Self::Scalar(PolarsScalarDType::Object);
 
     pub fn from_polars_name(name: &str) -> Option<Self> {
         PolarsScalarDType::POLARS_NAMED_DTYPES
@@ -426,8 +425,9 @@ mod tests {
     use ruff_python_ast::name::Name;
     use vec1::vec1;
 
-    use super::PolarsArrayShape;
-    use super::PolarsDType;
+    use crate::polars_dtype::PolarsArrayShape;
+    use crate::polars_dtype::PolarsDType;
+    use crate::polars_dtype::PolarsScalarDType;
 
     #[test]
     fn display_uses_polars_names() {
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn polars_names_round_trip() {
-        for scalar in super::PolarsScalarDType::POLARS_NAMED_DTYPES {
+        for scalar in PolarsScalarDType::POLARS_NAMED_DTYPES {
             let dtype = PolarsDType::Scalar(scalar);
             assert_eq!(PolarsDType::from_polars_name(scalar.name()), Some(dtype));
         }

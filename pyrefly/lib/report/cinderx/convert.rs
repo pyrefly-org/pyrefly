@@ -10,9 +10,9 @@
 
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::literal::Lit;
-use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_var::Restriction;
@@ -21,6 +21,7 @@ use pyrefly_types::types::Union;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::Fmt;
 
+use crate::alt::alias_expansion::CompactTuplePart;
 use crate::report::cinderx::types::StructuredType;
 use crate::report::cinderx::types::TypeTable;
 use crate::report::cinderx::types::hash_bound_method;
@@ -29,7 +30,6 @@ use crate::report::cinderx::types::hash_class;
 use crate::report::cinderx::types::hash_literal;
 use crate::report::cinderx::types::hash_other_form;
 use crate::report::cinderx::types::hash_variable;
-use crate::types::env::TypeEnv;
 
 /// Canonicalize a fully qualified class name for the CinderX protocol.
 ///
@@ -82,15 +82,15 @@ fn callable_to_structured(
     table.insert(sty, hash)
 }
 
-/// Convert a `Quantified` type parameter to a structured variable entry.
-fn quantified_to_structured(
+/// Convert a type variable, given by its name and restriction, to a structured variable entry.
+fn variable_to_structured(
     env: &dyn TypeEnv,
-    q: &Quantified,
+    name: String,
+    restriction: &Restriction,
     table: &mut TypeTable,
     pending_class_traits: &mut Vec<(usize, Class)>,
 ) -> usize {
-    let name = q.name.to_string();
-    let bound_indices: Vec<usize> = match q.restriction(env) {
+    let bound_indices: Vec<usize> = match restriction {
         Restriction::Bound(bound) => {
             vec![type_to_structured(env, bound, table, pending_class_traits)]
         }
@@ -234,7 +234,7 @@ pub(crate) fn type_to_structured(
         Type::Any(_) => insert_simple_other_form("typing.Any", table),
         Type::None => insert_simple_other_form("None", table),
         Type::Never(_) => insert_simple_other_form("typing.Never", table),
-        Type::Type(inner) => {
+        Type::Type(inner) | Type::LiteralAlias(inner) => {
             let inner_idx = type_to_structured(env, inner, table, pending_class_traits);
             insert_wrapper_other_form("typing.Type", inner_idx, table)
         }
@@ -318,6 +318,19 @@ pub(crate) fn type_to_structured(
         Type::TypeAlias(data) | Type::UntypedAlias(data) => match &**data {
             TypeAliasData::Value(ta) => {
                 type_to_structured(env, &ta.as_type(), table, pending_class_traits)
+            }
+            TypeAliasData::Ref(alias) if alias.compact_tuple => {
+                let mut memo = std::mem::take(&mut table.tuple_aliases);
+                let index = memo.emit(env, alias, |part| match part {
+                    CompactTuplePart::Tuple(args) => {
+                        insert_other_form_with_args("typing.Tuple", args, table)
+                    }
+                    CompactTuplePart::Leaf(leaf) => {
+                        type_to_structured(env, leaf, table, pending_class_traits)
+                    }
+                });
+                table.tuple_aliases = memo;
+                index.unwrap_or_else(|| insert_simple_other_form("typing.Any", table))
             }
             TypeAliasData::Ref(_) => {
                 // Recursive alias reference — fall back to Any
@@ -406,34 +419,20 @@ pub(crate) fn type_to_structured(
             )
         }
         // Variable kinds
-        Type::Quantified(q) | Type::QuantifiedValue(q) => {
-            quantified_to_structured(env, q, table, pending_class_traits)
-        }
-        Type::TypeVar(tv) => {
-            let name = tv.name(env).to_string();
-            let bound_indices: Vec<usize> = match tv.restriction(env) {
-                Restriction::Bound(bound) => {
-                    vec![type_to_structured(env, bound, table, pending_class_traits)]
-                }
-                Restriction::Constraints(constraints) => constraints
-                    .iter()
-                    .map(|c| type_to_structured(env, c, table, pending_class_traits))
-                    .collect(),
-                Restriction::ShapeExtension(extension) => extension
-                    .upper_bound_class_names()
-                    .into_iter()
-                    .map(|name| insert_simple_class(name, table))
-                    .collect(),
-                Restriction::Unrestricted => vec![],
-            };
-            let bound_hashes: Vec<u64> = bound_indices.iter().map(|&i| table.hash_at(i)).collect();
-            let hash = hash_variable(&name, &bound_hashes);
-            let sty = StructuredType::Variable {
-                name,
-                bounds: bound_indices,
-            };
-            table.insert(sty, hash)
-        }
+        Type::Quantified(q) | Type::QuantifiedValue(q) => variable_to_structured(
+            env,
+            q.name.to_string(),
+            q.restriction(env),
+            table,
+            pending_class_traits,
+        ),
+        Type::TypeVar(tv) => variable_to_structured(
+            env,
+            tv.name(env).to_string(),
+            tv.restriction(env),
+            table,
+            pending_class_traits,
+        ),
         // Literal kind
         Type::Literal(lit) => {
             let promoted_idx = match &lit.value {

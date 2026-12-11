@@ -22,50 +22,49 @@ use crate::binding::bindings::BindingsBuilder;
 use crate::export::special::SpecialExport;
 
 // special pydantic constants
-pub const VALIDATION_ALIAS: Name = Name::new_static("validation_alias");
-pub const VALIDATE_BY_NAME: Name = Name::new_static("validate_by_name");
-pub const VALIDATE_BY_ALIAS: Name = Name::new_static("validate_by_alias");
-pub const POPULATE_BY_NAME: Name = Name::new_static("populate_by_name");
-pub const FROM_ATTRIBUTES: Name = Name::new_static("from_attributes");
+pub(crate) const VALIDATION_ALIAS: Name = Name::new_static("validation_alias");
+pub(crate) const VALIDATE_BY_NAME: Name = Name::new_static("validate_by_name");
+pub(crate) const VALIDATE_BY_ALIAS: Name = Name::new_static("validate_by_alias");
+pub(crate) const POPULATE_BY_NAME: Name = Name::new_static("populate_by_name");
+pub(crate) const FROM_ATTRIBUTES: Name = Name::new_static("from_attributes");
 /// Configuration options read into `PydanticValidationFlags`. A value that is not a literal
 /// makes the validation configuration uncertain.
-pub const VALIDATION_FLAGS: &[Name] = &[
+pub(crate) const VALIDATION_FLAGS: &[Name] = &[
     VALIDATE_BY_NAME,
     VALIDATE_BY_ALIAS,
     POPULATE_BY_NAME,
     FROM_ATTRIBUTES,
 ];
-pub const GT: Name = Name::new_static("gt");
-pub const LT: Name = Name::new_static("lt");
-pub const GE: Name = Name::new_static("ge");
-pub const LE: Name = Name::new_static("le");
-pub const ROOT: Name = Name::new_static("root");
-pub const MODEL_CONSTRUCT: Name = Name::new_static("model_construct");
-pub const STRICT: Name = Name::new_static("strict");
-pub const STRICT_TYPES: &[Name] = &[
+pub(crate) const GT: Name = Name::new_static("gt");
+pub(crate) const LT: Name = Name::new_static("lt");
+pub(crate) const GE: Name = Name::new_static("ge");
+pub(crate) const LE: Name = Name::new_static("le");
+pub(crate) const ROOT: Name = Name::new_static("root");
+pub(crate) const MODEL_CONSTRUCT: Name = Name::new_static("model_construct");
+pub(crate) const STRICT: Name = Name::new_static("strict");
+pub(crate) const STRICT_TYPES: &[Name] = &[
     Name::new_static("StrictBool"),
     Name::new_static("StrictBytes"),
     Name::new_static("StrictFloat"),
     Name::new_static("StrictInt"),
     Name::new_static("StrictStr"),
 ];
-pub const STRICT_DEFAULT: bool = false;
-pub const FROZEN: Name = Name::new_static("frozen");
-pub const FROZEN_DEFAULT: bool = false;
-pub const EXTRA: Name = Name::new_static("extra");
-pub const GET_PYDANTIC_CORE_SCHEMA: Name = Name::new_static("__get_pydantic_core_schema__");
-pub const FIELD_VALIDATOR: Name = Name::new_static("field_validator");
-pub const ALIAS_GENERATOR: Name = Name::new_static("alias_generator");
+pub(crate) const STRICT_DEFAULT: bool = false;
+pub(crate) const FROZEN: Name = Name::new_static("frozen");
+pub(crate) const FROZEN_DEFAULT: bool = false;
+pub(crate) const EXTRA: Name = Name::new_static("extra");
+pub(crate) const GET_PYDANTIC_CORE_SCHEMA: Name = Name::new_static("__get_pydantic_core_schema__");
+const ALIAS_GENERATOR: Name = Name::new_static("alias_generator");
 
 #[derive(Debug, Clone, PartialEq, Eq, TypeEq, VisitMut)]
-pub enum PydanticAliasGenerator {
+pub(crate) enum PydanticAliasGenerator {
     ToCamel,
     ToPascal,
     ToSnake,
 }
 
 impl PydanticAliasGenerator {
-    pub fn from_special_export(export: SpecialExport) -> Option<Self> {
+    pub(crate) fn from_special_export(export: SpecialExport) -> Option<Self> {
         match export {
             SpecialExport::PydanticToCamel => Some(Self::ToCamel),
             SpecialExport::PydanticToPascal => Some(Self::ToPascal),
@@ -74,7 +73,7 @@ impl PydanticAliasGenerator {
         }
     }
 
-    pub fn generate(&self, field_name: &str) -> String {
+    pub(crate) fn generate(&self, field_name: &str) -> String {
         match self {
             Self::ToCamel => Self::to_camel(field_name),
             Self::ToPascal => Self::to_pascal(field_name),
@@ -212,17 +211,17 @@ impl<'a> Iterator for PydanticConfigExprIter<'a> {
 /// configuration options from the `ConfigDict`. In the answers phase, this will be merged with
 /// configuration options from the class keywords to produce a full Pydantic model configuration.
 #[derive(Debug, Clone, Default)]
-pub struct PydanticConfigDict {
-    pub frozen: Option<bool>,
-    pub extra: Option<bool>,
-    pub strict: Option<bool>,
-    pub validate_by_name: Option<bool>,
-    pub validate_by_alias: Option<bool>,
+pub(crate) struct PydanticConfigDict {
+    pub(crate) frozen: Option<bool>,
+    pub(crate) extra: Option<bool>,
+    pub(crate) strict: Option<bool>,
+    pub(crate) validate_by_name: Option<bool>,
+    pub(crate) validate_by_alias: Option<bool>,
     /// Deprecated compatibility option normalized during class metadata construction.
-    pub populate_by_name: Option<bool>,
-    pub from_attributes: Option<bool>,
-    pub alias_generator: Option<PydanticAliasGenerator>,
-    pub validation_uncertain: bool,
+    pub(crate) populate_by_name: Option<bool>,
+    pub(crate) from_attributes: Option<bool>,
+    pub(crate) alias_generator: Option<PydanticAliasGenerator>,
+    pub(crate) validation_uncertain: bool,
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -243,7 +242,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Identify fields whose validators can change raw input. `*` also represents model
     /// validators, which can replace the input to every field.
-    pub fn extract_field_validator_fields(&self, body: &[Stmt]) -> Vec<Name> {
+    pub(crate) fn extract_field_validator_fields(&self, body: &[Stmt]) -> Vec<Name> {
         body.iter()
             .filter_map(|stmt| stmt.as_function_def_stmt())
             .flat_map(|func_def| &func_def.decorator_list)
@@ -302,7 +301,7 @@ impl<'a> BindingsBuilder<'a> {
     // The goal of this function is to extract pydantic metadata (https://docs.pydantic.dev/latest/concepts/models/) from expressions.
     // TODO: Consider propagating the entire expression instead of the value
     // in case it is aliased.
-    pub fn extract_pydantic_config_dict(
+    pub(crate) fn extract_pydantic_config_dict(
         &self,
         e: &Expr,
         name: &Hashed<Name>,

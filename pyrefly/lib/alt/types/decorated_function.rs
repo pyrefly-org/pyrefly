@@ -20,44 +20,43 @@ use pyrefly_types::callable::Param;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::def_path::DefPath;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::Deprecation;
 use pyrefly_types::function::FuncDefIndex;
+use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
 use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
 use ruff_python_ast::name::Name;
 use starlark_map::small_map::SmallMap;
 
-use crate::types::env::TypeEnv;
-use crate::types::function::FuncMetadata;
-use crate::types::types::Type;
-
 /// Information about the function def before decorators are applied. The metadata stored here
 /// includes information from decorators, like @classmethod.
 #[derive(Clone, Debug, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub struct UndecoratedFunction {
-    pub def_index: FuncDefIndex,
-    pub metadata: FuncMetadata,
+pub(crate) struct UndecoratedFunction {
+    pub(crate) def_index: FuncDefIndex,
+    pub(crate) metadata: FuncMetadata,
     /// The decorators applied to the function, with their position in its decorator list.
-    pub decorators: Box<[(Type, usize)]>,
-    pub tparams: Arc<TParams>,
-    pub params: Vec<Param>,
-    pub paramspec: Option<Quantified>,
-    pub defining_cls: Option<Class>,
-    pub type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
+    pub(crate) decorators: Box<[(Type, usize)]>,
+    pub(crate) tparams: Arc<TParams>,
+    pub(crate) params: Vec<Param>,
+    pub(crate) paramspec: Option<Quantified>,
+    pub(crate) defining_cls: Option<Class>,
+    pub(crate) type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
     /// Maps parameter names to their resolved types - used to connect
     /// FunctionParameter and KeyUndecoratedFunction.
-    pub resolved_param_types: SmallMap<Name, Type>,
+    pub(crate) resolved_param_types: SmallMap<Name, Type>,
 }
 
 /// Answer for BindingDecorator
 #[derive(Clone, Debug, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub struct Decorator {
-    pub ty: Type,
-    pub deprecation: Option<Deprecation>,
+pub(crate) struct Decorator {
+    pub(crate) ty: Type,
+    pub(crate) deprecation: Option<Deprecation>,
 }
 
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for Decorator {
@@ -67,7 +66,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Decorator {
 }
 
 /// Decorators that need special handling
-pub enum SpecialDecorator<'a> {
+pub(crate) enum SpecialDecorator<'a> {
     Overload,
     StaticMethod(Name),
     ClassMethod(Name),
@@ -88,7 +87,7 @@ pub enum SpecialDecorator<'a> {
 }
 
 impl UndecoratedFunction {
-    pub fn recursive() -> Self {
+    pub(crate) fn recursive() -> Self {
         UndecoratedFunction {
             def_index: FuncDefIndex::new(DefPath::top_level()),
             metadata: FuncMetadata::synthesized(

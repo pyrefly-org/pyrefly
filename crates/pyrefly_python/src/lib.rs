@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Internal to [Pyrefly](https://github.com/pyrefly-org/pyrefly), with no stable API.
+
+#![warn(unreachable_pub)]
 #![warn(clippy::all)]
 #![allow(clippy::match_like_matches_macro)]
 #![allow(clippy::needless_lifetimes)]
@@ -19,7 +22,7 @@
 pub mod ast;
 pub mod comment_section;
 pub mod deprecated_aliases;
-pub mod display;
+pub(crate) mod display;
 pub mod docstring;
 pub mod dunder;
 pub mod folding;

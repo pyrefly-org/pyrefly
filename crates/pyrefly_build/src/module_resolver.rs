@@ -25,25 +25,10 @@ use starlark_map::small_map::SmallMap;
 use vec1::Vec1;
 
 const PKGUTIL_DETECTION_MAX_BYTES: usize = 4096;
-/// A `partial` marker is only ever the literal `partial`, so a small cap is
-/// plenty; the cap also stops a third-party `py.typed` from dictating read size.
-const PY_TYPED_DETECTION_MAX_BYTES: usize = 128;
 
 pub trait ModuleResolutionObserver {
     fn observe_stat(&self, elapsed_ns: u64);
     fn observe_read(&self, elapsed_ns: u64);
-}
-
-fn timed_stat(observer: Option<&dyn ModuleResolutionObserver>, f: impl FnOnce() -> bool) -> bool {
-    match observer {
-        None => f(),
-        Some(observer) => {
-            let start = Timer::start();
-            let result = f();
-            observer.observe_stat(start.elapsed_nanos());
-            result
-        }
-    }
 }
 
 /// Matches the `__path__ = ...extend_path(...` assignment used by pkgutil-style
@@ -98,19 +83,6 @@ fn is_pkgutil_namespace(init_path: &Path, observer: Option<&dyn ModuleResolution
     })
 }
 
-fn is_partial_py_typed(
-    py_typed_path: &Path,
-    observer: Option<&dyn ModuleResolutionObserver>,
-) -> bool {
-    let mut buf = [0u8; PY_TYPED_DETECTION_MAX_BYTES];
-    read_capped(py_typed_path, &mut buf, observer).is_some_and(|total| {
-        // If the read filled the buffer we cannot tell EOF from truncation, so the
-        // file is larger than any bare `partial` marker (or was truncated) — reject
-        // rather than trust a prefix that happens to trim to `partial`.
-        total < buf.len() && String::from_utf8_lossy(&buf[..total]).trim() == "partial"
-    })
-}
-
 /// Returns the module name of a compiled module file, or `None` if `file_name` is
 /// not one. Extension modules may carry an ABI tag between the module name and the
 /// suffix, as in `foo.cpython-312-x86_64-linux-gnu.so`, `foo.abi3.so`, or
@@ -137,11 +109,87 @@ pub struct DirEntryCache {
     entry_cache: LockedMap<PathBuf, Option<Arc<SmallMap<OsString, bool>>>>,
     /// Cached `pkgutil.extend_path` namespace-package check, keyed by `__init__` path.
     pkgutil_cache: LockedMap<PathBuf, bool>,
-    /// Cached partial-package marker check, keyed by `py.typed` path.
-    partial_py_typed_cache: LockedMap<PathBuf, bool>,
-    /// Cached compiled modules in a directory, keyed by directory. Each maps a module
-    /// name to its file, for every file name accepted by [`compiled_module_name`].
-    compiled_module_cache: LockedMap<PathBuf, SmallMap<String, PathBuf>>,
+    /// The module candidates in each directory, keyed by directory, or `None` for a directory
+    /// that cannot be read. Built from the directory's listing.
+    module_cache: LockedMap<PathBuf, Option<SmallMap<String, ModuleCandidates>>>,
+}
+
+/// The entries of one directory that an import of one module name, `<name>`, can resolve to.
+/// Which of them an import picks depends on the import's style filter, which is applied when the
+/// candidates are read, so one index serves every lookup.
+#[derive(Debug, Default)]
+struct ModuleCandidates {
+    /// `<name>` is a directory.
+    is_dir: bool,
+    /// `<name>.pyi` is a file.
+    pyi: bool,
+    /// `<name>.py` is a file.
+    py: bool,
+    /// Bit `i` is set when `<name>.<COMPILED_FILE_SUFFIXES[i]>` is a file.
+    compiled: u8,
+    /// The name of a compiled module file with an ABI tag, such as
+    /// `<name>.cpython-312-x86_64-linux-gnu.so`. When a directory has several, it is the last one
+    /// in the listing.
+    tagged_compiled: Option<String>,
+}
+
+impl ModuleCandidates {
+    const NONE: Self = Self {
+        is_dir: false,
+        pyi: false,
+        py: false,
+        compiled: 0,
+        tagged_compiled: None,
+    };
+
+    /// Index the entries of a directory listing by the module name they provide.
+    fn index(entries: &SmallMap<OsString, bool>) -> SmallMap<String, Self> {
+        let mut index: SmallMap<String, Self> = SmallMap::new();
+        // The empty name joined to a directory is the directory itself, as in the bare project
+        // root name, `<project>`.
+        index.entry(String::new()).or_default().is_dir = true;
+        for (file_name, is_dir) in entries {
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if *is_dir {
+                index.entry(file_name.to_owned()).or_default().is_dir = true;
+                continue;
+            }
+            let Some((name, rest)) = file_name.split_once('.') else {
+                continue;
+            };
+            if compiled_module_name(file_name).is_none() && !["pyi", "py"].contains(&rest) {
+                continue;
+            }
+            let candidates = index.entry(name.to_owned()).or_default();
+            match rest {
+                "pyi" => candidates.pyi = true,
+                "py" => candidates.py = true,
+                _ => match COMPILED_FILE_SUFFIXES.iter().position(|s| *s == rest) {
+                    Some(i) => candidates.compiled |= 1 << i,
+                    None => candidates.tagged_compiled = Some(file_name.to_owned()),
+                },
+            }
+        }
+        index
+    }
+
+    /// Whether `<name>.pyi` or `<name>.py`, the file of style `style`, exists.
+    fn has_file(&self, style: ModuleStyle) -> bool {
+        match style {
+            ModuleStyle::Interface => self.pyi,
+            ModuleStyle::Executable => self.py,
+        }
+    }
+}
+
+/// The file suffix of a Python file of style `style`.
+fn style_suffix(style: ModuleStyle) -> &'static str {
+    match style {
+        ModuleStyle::Interface => "pyi",
+        ModuleStyle::Executable => "py",
+    }
 }
 
 impl Debug for DirEntryCache {
@@ -155,8 +203,7 @@ impl DirEntryCache {
         Self {
             entry_cache: LockedMap::new(),
             pkgutil_cache: LockedMap::new(),
-            partial_py_typed_cache: LockedMap::new(),
-            compiled_module_cache: LockedMap::new(),
+            module_cache: LockedMap::new(),
         }
     }
 
@@ -175,20 +222,6 @@ impl DirEntryCache {
         result
     }
 
-    fn is_partial_py_typed(
-        &self,
-        py_typed_path: &Path,
-        observer: Option<&dyn ModuleResolutionObserver>,
-    ) -> bool {
-        let key = py_typed_path.to_path_buf();
-        if let Some(cached) = self.partial_py_typed_cache.get(&key) {
-            return *cached;
-        }
-        let result = is_partial_py_typed(py_typed_path, observer);
-        self.partial_py_typed_cache.insert(key, result);
-        result
-    }
-
     pub fn file_exists(&self, path: &Path) -> bool {
         match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => self
@@ -198,41 +231,22 @@ impl DirEntryCache {
         }
     }
 
-    pub fn dir_exists(&self, dir: &Path) -> bool {
-        match (dir.parent(), dir.file_name()) {
-            (Some(parent), Some(name)) => {
-                if let Some(entries) = self.get_entries(parent) {
-                    return matches!(entries.get(name), Some(true));
-                }
-                self.get_entries(dir).is_some()
-            }
-            _ => self.get_entries(dir).is_some(),
-        }
-    }
-
-    /// Finds a compiled module file in `dir` named `name` with any suffix accepted by
-    /// [`compiled_module_name`], including ABI-tagged extension modules.
-    fn find_compiled_module(&self, dir: &Path, name: &str) -> Option<PathBuf> {
+    /// The entries of `dir` that an import of `name` can resolve to, or `None` if there are none.
+    fn module_candidates(&self, dir: &Path, name: &str) -> Option<&ModuleCandidates> {
         let key = dir.to_path_buf();
-        if let Some(modules) = self.compiled_module_cache.get(&key) {
-            return modules.get(name).cloned();
-        }
-        let modules: SmallMap<String, PathBuf> = self
-            .get_entries(dir)
-            .iter()
-            .flat_map(|entries| entries.iter())
-            .filter(|(_, is_dir)| !**is_dir)
-            .filter_map(|(file_name, _)| {
-                let file_name = file_name.to_str()?;
-                Some((
-                    compiled_module_name(file_name)?.to_owned(),
-                    dir.join(file_name),
-                ))
-            })
-            .collect();
-        let found = modules.get(name).cloned();
-        self.compiled_module_cache.insert(key, modules);
-        found
+        let index = match self.module_cache.get(&key) {
+            Some(index) => index,
+            None => {
+                let index = self
+                    .get_entries(dir)
+                    .map(|entries| ModuleCandidates::index(&entries));
+                self.module_cache.insert(key.clone(), index);
+                self.module_cache
+                    .get(&key)
+                    .expect("the index was just inserted")
+            }
+        };
+        index.as_ref()?.get(name)
     }
 
     fn get_entries(&self, dir: &Path) -> Option<Arc<SmallMap<OsString, bool>>> {
@@ -294,14 +308,6 @@ impl FindResult {
         }
     }
 
-    fn style(&self) -> Option<ModuleStyle> {
-        match self {
-            Self::SingleFilePyiModule(_) => Some(ModuleStyle::Interface),
-            Self::SingleFilePyModule(_) => Some(ModuleStyle::Executable),
-            _ => None,
-        }
-    }
-
     fn best_result(a: FindResult, b: FindResult) -> Self {
         match (&a, &b) {
             // A single-file module from an earlier root beats a package from a later
@@ -325,31 +331,6 @@ impl FindResult {
             (FindResult::CompiledModule(_), _) => a,
             (_, FindResult::CompiledModule(_)) => b,
             (FindResult::ImplicitNamespacePackage(_), _) => a,
-        }
-    }
-
-    fn stub_package_is_partial(
-        &self,
-        dir_cache: &DirEntryCache,
-        observer: Option<&dyn ModuleResolutionObserver>,
-    ) -> bool {
-        match self {
-            FindResult::RegularPackage(_, package_dir) => {
-                dir_cache.is_partial_py_typed(&package_dir.join("py.typed"), observer)
-            }
-            FindResult::LegacyNamespacePackage(init_path, _) => {
-                init_path.parent().is_some_and(|package_dir| {
-                    dir_cache.is_partial_py_typed(&package_dir.join("py.typed"), observer)
-                })
-            }
-            FindResult::ImplicitNamespacePackage(package_dirs) => {
-                package_dirs.iter().any(|package_dir| {
-                    dir_cache.is_partial_py_typed(&package_dir.join("py.typed"), observer)
-                })
-            }
-            FindResult::SingleFilePyiModule(_)
-            | FindResult::SingleFilePyModule(_)
-            | FindResult::CompiledModule(_) => false,
         }
     }
 
@@ -416,84 +397,84 @@ fn find_one_part_in_root(
     dir_cache: &DirEntryCache,
     observer: Option<&dyn ModuleResolutionObserver>,
 ) -> Option<FindResult> {
-    let candidate_dir = root.join(name);
-    let candidate_init_suffixes = if style_filter.is_some_and(|s| s == ModuleStyle::Executable) {
-        ["__init__.py", "__init__.pyi"]
+    let start = observer.map(|_| Timer::start());
+    let candidates = dir_cache.module_candidates(root, name);
+    let init = candidates
+        .filter(|candidates| candidates.is_dir)
+        .and_then(|_| dir_cache.module_candidates(&root.join(name), "__init__"));
+    if let (Some(observer), Some(start)) = (observer, start) {
+        observer.observe_stat(start.elapsed_nanos());
+    }
+    if candidates.is_none() && phantom_paths.is_none() {
+        return None;
+    }
+    let candidates = candidates.unwrap_or(&ModuleCandidates::NONE);
+
+    let init_styles = if style_filter == Some(ModuleStyle::Executable) {
+        [ModuleStyle::Executable, ModuleStyle::Interface]
     } else {
-        ["__init__.pyi", "__init__.py"]
+        [ModuleStyle::Interface, ModuleStyle::Executable]
     };
-    let dir_exists = timed_stat(observer, || dir_cache.dir_exists(&candidate_dir));
-
-    if dir_exists {
-        for candidate_init_suffix in candidate_init_suffixes {
-            let init_path = candidate_dir.join(candidate_init_suffix);
-            if timed_stat(observer, || dir_cache.file_exists(&init_path)) {
-                if dir_cache.is_pkgutil_namespace(&init_path, observer) {
-                    return Some(FindResult::LegacyNamespacePackage(
-                        init_path,
-                        Vec1::new(candidate_dir),
-                    ));
-                }
-                return Some(FindResult::RegularPackage(init_path, candidate_dir));
-            } else if let Some(v) = phantom_paths.as_deref_mut() {
-                v.push(init_path);
+    for style in init_styles {
+        let init_path = || {
+            root.join(name)
+                .join(format!("__init__.{}", style_suffix(style)))
+        };
+        if init.is_some_and(|init| init.has_file(style)) {
+            let init_path = init_path();
+            if dir_cache.is_pkgutil_namespace(&init_path, observer) {
+                return Some(FindResult::LegacyNamespacePackage(
+                    init_path,
+                    Vec1::new(root.join(name)),
+                ));
             }
-        }
-    } else if let Some(v) = phantom_paths.as_deref_mut() {
-        for candidate_init_suffix in candidate_init_suffixes {
-            v.push(candidate_dir.join(candidate_init_suffix));
+            return Some(FindResult::RegularPackage(init_path, root.join(name)));
+        } else if let Some(v) = phantom_paths.as_deref_mut() {
+            v.push(init_path());
         }
     }
 
-    for candidate_file_suffix in ["pyi", "py"] {
-        let candidate_path = root.join(format!("{name}.{candidate_file_suffix}"));
-        if timed_stat(observer, || dir_cache.file_exists(&candidate_path)) {
-            let result = FindResult::single_file(candidate_path.clone(), candidate_file_suffix);
-            if let Some(filter) = style_filter {
-                if let Some(style) = result.style()
-                    && style == filter
-                {
-                    return Some(result);
-                }
-            } else {
-                return Some(result);
+    for style in [ModuleStyle::Interface, ModuleStyle::Executable] {
+        let suffix = style_suffix(style);
+        if candidates.has_file(style) {
+            if style_filter.is_none_or(|filter| filter == style) {
+                return Some(FindResult::single_file(
+                    root.join(format!("{name}.{suffix}")),
+                    suffix,
+                ));
             }
         } else if let Some(v) = phantom_paths.as_deref_mut() {
-            v.push(candidate_path);
+            v.push(root.join(format!("{name}.{suffix}")));
         }
     }
 
-    for candidate_compiled_suffix in COMPILED_FILE_SUFFIXES {
-        let candidate_path = root.join(format!("{name}.{candidate_compiled_suffix}"));
-        if timed_stat(observer, || dir_cache.file_exists(&candidate_path)) {
-            let result = FindResult::CompiledModule(candidate_path);
-            if let Some(filter) = style_filter {
-                match filter {
-                    ModuleStyle::Executable => return Some(result),
-                    ModuleStyle::Interface => continue,
-                }
+    for (i, suffix) in COMPILED_FILE_SUFFIXES.iter().enumerate() {
+        if candidates.compiled & (1 << i) != 0 {
+            if style_filter != Some(ModuleStyle::Interface) {
+                return Some(FindResult::CompiledModule(
+                    root.join(format!("{name}.{suffix}")),
+                ));
             }
-            return Some(result);
         } else if let Some(v) = phantom_paths.as_deref_mut() {
-            v.push(candidate_path);
+            v.push(root.join(format!("{name}.{suffix}")));
         }
     }
 
     // ABI-tagged names cannot be enumerated as phantom paths, so they are found from
     // the directory listing after the untagged candidates above.
     if style_filter != Some(ModuleStyle::Interface)
-        && let Some(path) = dir_cache.find_compiled_module(root, name)
+        && let Some(file_name) = &candidates.tagged_compiled
     {
-        return Some(FindResult::CompiledModule(path));
+        return Some(FindResult::CompiledModule(root.join(file_name)));
     }
 
-    if dir_exists {
+    if candidates.is_dir {
         Some(FindResult::ImplicitNamespacePackage(Vec1::new(
-            candidate_dir,
+            root.join(name),
         )))
     } else {
         if let Some(v) = phantom_paths.as_deref_mut() {
-            v.push(candidate_dir);
+            v.push(root.join(name));
         }
         None
     }
@@ -700,17 +681,14 @@ pub struct ModuleSearchResult {
 
 #[derive(Debug)]
 pub enum StubSearchResult {
-    /// The stub package provides a module for this import: either a concrete
-    /// package/module file, or a namespace from a stub that is not marked
-    /// `partial` when the runtime has no concrete module either (and so shadows
-    /// the runtime). It is preferred over the runtime package, preserving the
-    /// normal `.pyi`-before-`.py` precedence.
+    /// A stub package provides a module file or package `__init__` for this import,
+    /// never an implicit namespace package. It is preferred over the runtime package,
+    /// preserving the normal `.pyi`-before-`.py` precedence.
     Provides(FindResult),
-    /// A stub lookup that landed on a bare namespace directory, either in a
-    /// partial stub or while a lower-precedence package has a concrete module: it
-    /// does not itself provide this module, so that package is preferred. The
-    /// namespace roots are retained as a fallback for when no runtime module
-    /// exists, and to merge with a runtime namespace of the same name.
+    /// No stub package provides this module, but at least one has a bare namespace
+    /// directory for it, so the runtime package is preferred. The namespace roots are
+    /// retained as a fallback for when no runtime module exists, and to merge with a
+    /// runtime namespace of the same name.
     Transparent(Vec1<PathBuf>),
 }
 
@@ -725,10 +703,11 @@ impl StubSearchResult {
     }
 }
 
-/// Search `include` for `module` in its runtime package and in its `-stubs` package
-/// and, when `include_shape_stubs` is set, its `-shape-stubs` package. A shape stub
-/// package takes precedence over the regular stub package in the same way that the
-/// regular stub package takes precedence over the runtime package.
+/// Search `include` for `module` in its runtime package and its stub packages: its
+/// `-shape-stubs` package when `include_shape_stubs` is set, then its `-stubs` package.
+/// The first stub package with a module file or package `__init__` for `module`
+/// provides it. Stub packages are not searched after that, since they cannot change
+/// the result.
 pub fn find_module_results<'a, I>(
     module: ModuleName,
     include: I,
@@ -743,8 +722,6 @@ where
 {
     let module = module.as_str();
     let (first, rest) = module.split_once('.').unwrap_or((module, ""));
-    let shape_stub_first = format!("{first}-shape-stubs");
-    let stub_first = format!("{first}-stubs");
     let mut find = |first: &str| {
         find_module_components(
             first,
@@ -756,61 +733,31 @@ where
             observer,
         )
     };
-    let shape_stub_result = if include_shape_stubs {
-        find(&shape_stub_first)
-    } else {
-        None
-    };
-    let stub_result = find(&stub_first);
+    let mut stub_namespaces = Vec::new();
+    let provided = include_shape_stubs
+        .then(|| format!("{first}-shape-stubs"))
+        .into_iter()
+        .chain([format!("{first}-stubs")])
+        // Deviation from the typing spec: when a `-stubs` package isn't marked `partial`,
+        // the spec says a module missing from it shouldn't be looked for anywhere else. We
+        // look anyway, as if every stub package were partial, so we never read `py.typed`.
+        .filter_map(|stub_first| find(&stub_first))
+        .find_map(|result| match result {
+            // As the typing spec requires, a bare namespace directory in a stub package
+            // provides no module of its own, so it never hides a module in a
+            // lower-precedence package.
+            FindResult::ImplicitNamespacePackage(namespaces) => {
+                stub_namespaces.extend(namespaces);
+                None
+            }
+            result => Some(result),
+        });
     let normal_result = find(first);
-
-    // A bare namespace directory in a stub package provides no module of its own,
-    // so it never hides a concrete module in a lower-precedence package. Otherwise it
-    // shadows the lower-precedence packages unless the stub package is incomplete: a
-    // namespace package below the top-level stub package always is, and otherwise the
-    // top-level stub package's `py.typed` decides. The top-level lookup is only
-    // performed when the cheaper checks do not already settle it, and it reuses the
-    // populated directory cache.
-    let classify = |stub_first: &str, result: FindResult, lower_is_concrete: bool| match result {
-        FindResult::ImplicitNamespacePackage(namespaces)
-            if lower_is_concrete
-                || !rest.is_empty()
-                || find_one_part(
-                    stub_first,
-                    include.clone(),
-                    style_filter,
-                    &mut None,
-                    dir_cache,
-                    observer,
-                )
-                .is_some_and(|(top_level, _)| {
-                    top_level.stub_package_is_partial(dir_cache, observer)
-                }) =>
-        {
-            StubSearchResult::Transparent(namespaces)
-        }
-        result => StubSearchResult::Provides(result),
-    };
-    let is_concrete =
-        |result: &FindResult| !matches!(result, FindResult::ImplicitNamespacePackage(_));
-    let runtime_is_concrete = normal_result.as_ref().is_some_and(is_concrete);
-    let stub_result = stub_result.map(|result| classify(&stub_first, result, runtime_is_concrete));
-    let stubs_are_concrete = runtime_is_concrete
-        || matches!(&stub_result, Some(StubSearchResult::Provides(result)) if is_concrete(result));
-    let shape_stub_result =
-        shape_stub_result.map(|result| classify(&shape_stub_first, result, stubs_are_concrete));
-
-    let stub_result = match (shape_stub_result, stub_result) {
-        (
-            Some(StubSearchResult::Transparent(mut shape_namespaces)),
-            Some(StubSearchResult::Transparent(namespaces)),
-        ) => {
-            shape_namespaces.extend(namespaces);
-            Some(StubSearchResult::Transparent(shape_namespaces))
-        }
-        (Some(StubSearchResult::Transparent(_)), Some(stub_result)) => Some(stub_result),
-        (Some(shape_stub_result), _) => Some(shape_stub_result),
-        (None, stub_result) => stub_result,
+    let stub_result = match provided {
+        Some(result) => Some(StubSearchResult::Provides(result)),
+        None => Vec1::try_from_vec(stub_namespaces)
+            .ok()
+            .map(StubSearchResult::Transparent),
     };
     ModuleSearchResult {
         stub_result,
@@ -824,21 +771,27 @@ where
 /// without checker-specific policy such as bundled third-party stubs, `py.typed`
 /// diagnostics, import-ignore handling, or namespace fallback across separate
 /// search phases.
+#[cfg(test)]
 #[derive(Debug)]
-pub struct ModuleResolver {
+struct ModuleResolver {
     roots: Vec<PathBuf>,
     dir_cache: DirEntryCache,
 }
 
+#[cfg(test)]
 impl ModuleResolver {
-    pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub(crate) fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             roots: roots.into_iter().collect(),
             dir_cache: DirEntryCache::new(),
         }
     }
 
-    pub fn resolve(&self, module: ModuleName, style: Option<ModuleStyle>) -> Option<ModulePath> {
+    pub(crate) fn resolve(
+        &self,
+        module: ModuleName,
+        style: Option<ModuleStyle>,
+    ) -> Option<ModulePath> {
         // Shape-stub discovery is a type-checker setting, so build-system resolution
         // leaves them out rather than overriding that choice.
         let result = find_module_results(
@@ -1105,31 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_py_typed_detection() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = tempdir.path();
-        // `partial` followed by whitespace that fills the read cap and then real
-        // content: the read-back prefix trims to `partial`, so this must not be
-        // mistaken for a valid marker.
-        let truncated = format!("partial\n{}extra", " ".repeat(PY_TYPED_DETECTION_MAX_BYTES));
-        TestPath::setup_test_directory(
-            root,
-            vec![
-                TestPath::file_with_contents("partial.py.typed", "partial\n"),
-                TestPath::file_with_contents("complete.py.typed", ""),
-                TestPath::file_with_contents("invalid.py.typed", "not-partial\n"),
-                TestPath::file_with_contents("truncated.py.typed", &truncated),
-            ],
-        );
-
-        let cache = DirEntryCache::new();
-        assert!(cache.is_partial_py_typed(&root.join("partial.py.typed"), None));
-        assert!(!cache.is_partial_py_typed(&root.join("complete.py.typed"), None));
-        assert!(!cache.is_partial_py_typed(&root.join("invalid.py.typed"), None));
-        assert!(!cache.is_partial_py_typed(&root.join("truncated.py.typed"), None));
-    }
-
-    #[test]
     fn test_package_has_py_typed() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = tempdir.path();
@@ -1375,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_compiled_module_reuses_cache() {
+    fn test_module_candidates_index_compiled_modules() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = tempdir.path();
         TestPath::setup_test_directory(
@@ -1383,31 +1311,34 @@ mod tests {
             vec![
                 TestPath::file("a.cpython-312-x86_64-linux-gnu.so"),
                 TestPath::file("b.abi3.so"),
+                TestPath::file("b.so"),
                 TestPath::file("c.py"),
                 TestPath::dir("d.abi3.so", vec![]),
             ],
         );
         let cache = DirEntryCache::new();
-        // The first lookup indexes `root`; the rest are answered from that index.
-        assert_eq!(
-            cache.find_compiled_module(root, "a"),
-            Some(root.join("a.cpython-312-x86_64-linux-gnu.so"))
-        );
-        assert!(
+        let tagged = |name| {
             cache
-                .compiled_module_cache
-                .get(&root.to_path_buf())
-                .is_some(),
-            "the first lookup should index the directory"
-        );
+                .module_candidates(root, name)
+                .and_then(|candidates| candidates.tagged_compiled.clone())
+        };
         assert_eq!(
-            cache.find_compiled_module(root, "b"),
-            Some(root.join("b.abi3.so"))
+            tagged("a"),
+            Some("a.cpython-312-x86_64-linux-gnu.so".to_owned())
         );
-        assert_eq!(cache.find_compiled_module(root, "c"), None);
+        assert_eq!(tagged("b"), Some("b.abi3.so".to_owned()));
+        let so = COMPILED_FILE_SUFFIXES
+            .iter()
+            .position(|s| *s == "so")
+            .unwrap();
         assert_eq!(
-            cache.find_compiled_module(root, "d"),
-            None,
+            cache.module_candidates(root, "b").unwrap().compiled,
+            1 << so,
+            "an untagged compiled module is recorded by its suffix"
+        );
+        assert_eq!(tagged("c"), None);
+        assert!(
+            cache.module_candidates(root, "d").is_none(),
             "a directory is not a compiled module"
         );
     }
@@ -1747,8 +1678,8 @@ mod tests {
 
         let cache = DirEntryCache::new();
 
-        assert!(cache.dir_exists(&root.join("foo")));
-        assert!(!cache.dir_exists(&root.join("nonexistent")));
+        assert!(cache.module_candidates(root, "foo").unwrap().is_dir);
+        assert!(cache.module_candidates(root, "nonexistent").is_none());
         assert!(cache.file_exists(&root.join("baz.py")));
         assert!(!cache.file_exists(&root.join("missing.py")));
         assert!(cache.file_exists(&root.join("foo").join("bar.py")));

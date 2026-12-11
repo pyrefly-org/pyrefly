@@ -2,16 +2,16 @@
 
 [package]
 name = "pyrefly_python"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
-description = "Python AST and module utilities for Pyrefly"
+description = "Python AST and module utilities for Pyrefly. Internal to Pyrefly, with no stable API."
 repository = "https://github.com/pyrefly-org/pyrefly"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.104"
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 dupe = "0.9.1"
 enum-iterator = "2.3.0"
 equivalent = "1.0.3"
@@ -19,7 +19,7 @@ itertools = "0.15.0"
 lsp_types = { package = "gen-lsp-types", version = "0.11.0", features = ["url"] }
 pathdiff = "0.2"
 pyrefly_util = { path = "../pyrefly_util" }
-regex = "1.13.1"
+regex = "1.13.2"
 ruff_notebook = "0.0.23"
 ruff_python_ast = "0.0.23"
 ruff_python_parser = { version = "0.0.23", features = ["stacker"] }
@@ -33,7 +33,7 @@ unicode-ident = "1.0.27"
 vec1 = { version = "1.12.1", features = ["serde"] }
 
 [dev-dependencies]
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
 
 [lints]

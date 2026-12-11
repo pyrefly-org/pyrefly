@@ -11,18 +11,28 @@ use std::collections::HashMap;
 use std::mem;
 
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::Required;
 use pyrefly_types::dimension::Int;
-use pyrefly_types::dimension::ShapeError;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
+use pyrefly_types::quantified::Quantified;
 use pyrefly_types::simplify::simplify_tuples;
 use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
 use pyrefly_types::typed_dict::ANONYMOUS_TYPED_DICT;
 use pyrefly_types::typed_dict::ExtraItems;
-use pyrefly_types::types::TArgs;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
+use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::count;
 use pyrefly_util::display::pluralize;
@@ -44,6 +54,7 @@ use starlark_map::small_set::SmallSet;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::answers_solver::TypeCheckOptions;
+use crate::alt::call::ConstructorTArgs;
 use crate::alt::expr::ArgumentCache;
 use crate::alt::expr::ExprOptions;
 use crate::alt::expr::TypeOrExpr;
@@ -56,7 +67,6 @@ use crate::alt::shape_extension::shape_extension_vars;
 use crate::alt::solve::Iterable;
 use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
@@ -70,16 +80,6 @@ use crate::solver::solver::OverloadTable;
 use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::TypeVarSpecializationError;
-use crate::types::callable::Callable;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Params;
-use crate::types::callable::Required;
-use crate::types::env::TypeEnv;
-use crate::types::quantified::Quantified;
-use crate::types::types::AnyStyle;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
 const MIN_FLATTEN_CALL_DEPTH: u32 = 2;
 
@@ -117,7 +117,7 @@ fn nests_calls_to_depth_with(x: &Expr, depth: u32, container: fn(&Expr) -> bool)
 /// This is used to avoid re-inferring types for arguments multiple times.
 ///
 /// Implemented by keeping an `Owner` to hand out references to `Type`.
-pub struct CallWithTypes {
+pub(crate) struct CallWithTypes {
     types: Owner<Type>,
     preserve_dict_comprehensions: bool,
 }
@@ -125,7 +125,7 @@ pub struct CallWithTypes {
 /// A call argument retains its expression when contextual checking is needed.
 /// Prepared values share inference only within their owning constructor invocation.
 #[derive(Clone, Copy, Debug)]
-pub enum CallValue<'a> {
+pub(crate) enum CallValue<'a> {
     Plain(TypeOrExpr<'a>),
     Prepared(&'a Expr, &'a ArgumentCache),
 }
@@ -152,7 +152,7 @@ impl<'a> CallValue<'a> {
         }
     }
 
-    pub fn infer<Ans: LookupAnswer>(
+    pub(crate) fn infer<Ans: LookupAnswer>(
         self,
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
@@ -166,7 +166,7 @@ impl<'a> CallValue<'a> {
     }
 
     /// Infers with contextual typing while retaining any invocation-local argument cache.
-    pub fn infer_with_hint<Ans: LookupAnswer>(
+    pub(crate) fn infer_with_hint<Ans: LookupAnswer>(
         self,
         solver: &AnswersSolver<Ans>,
         hint: Option<HintRef>,
@@ -203,7 +203,7 @@ impl<'a> CallValue<'a> {
 
 /// Owns argument caches for contextual attempts made by one constructor invocation.
 /// The arena stays off the call stack and is allocated only for eligible arguments.
-pub struct ConstructorArguments(Option<OnceCell<Box<Owner<ArgumentCache>>>>);
+pub(crate) struct ConstructorArguments(Option<OnceCell<Box<Owner<ArgumentCache>>>>);
 
 /// Lambda and comprehension bindings must be checked again under each parameter context.
 pub(crate) fn contains_argument_bindings(expr: &Expr) -> bool {
@@ -223,12 +223,12 @@ pub(crate) fn contains_argument_bindings(expr: &Expr) -> bool {
 }
 
 impl ConstructorArguments {
-    pub fn new(hint: Option<HintRef>) -> Self {
+    pub(crate) fn new(hint: Option<HintRef>) -> Self {
         Self(hint.map(|_| OnceCell::new()))
     }
 
     /// Retains expressions and shares only closed inference of nested calls.
-    pub fn prepare<'a, 'b: 'a>(
+    pub(crate) fn prepare<'a, 'b: 'a>(
         &'a self,
         args: &'a [CallArg<'b>],
         keywords: &'a [CallKeyword<'b>],
@@ -271,7 +271,7 @@ impl ConstructorArguments {
 }
 
 impl CallWithTypes {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             types: Owner::new(),
             preserve_dict_comprehensions: false,
@@ -344,7 +344,7 @@ impl CallWithTypes {
         }
     }
 
-    pub fn call_arg<'a, 'b: 'a, Ans: LookupAnswer>(
+    pub(crate) fn call_arg<'a, 'b: 'a, Ans: LookupAnswer>(
         &'a self,
         x: &CallArg<'b>,
         solver: &AnswersSolver<Ans>,
@@ -357,7 +357,7 @@ impl CallWithTypes {
         }
     }
 
-    pub fn call_keyword<'a, 'b: 'a, Ans: LookupAnswer>(
+    pub(crate) fn call_keyword<'a, 'b: 'a, Ans: LookupAnswer>(
         &'a self,
         x: &CallKeyword<'b>,
         solver: &AnswersSolver<Ans>,
@@ -370,7 +370,7 @@ impl CallWithTypes {
         }
     }
 
-    pub fn vec_call_arg<'a, 'b: 'a, Ans: LookupAnswer>(
+    pub(crate) fn vec_call_arg<'a, 'b: 'a, Ans: LookupAnswer>(
         &'a self,
         xs: &[CallArg<'b>],
         solver: &AnswersSolver<Ans>,
@@ -379,7 +379,7 @@ impl CallWithTypes {
         xs.map(|x| self.call_arg(x, solver, errors))
     }
 
-    pub fn vec_call_keyword<'a, 'b: 'a, Ans: LookupAnswer>(
+    pub(crate) fn vec_call_keyword<'a, 'b: 'a, Ans: LookupAnswer>(
         &'a self,
         xs: &[CallKeyword<'b>],
         solver: &AnswersSolver<Ans>,
@@ -390,10 +390,10 @@ impl CallWithTypes {
 }
 
 #[derive(Clone, Debug)]
-pub struct CallKeyword<'a> {
-    pub range: TextRange,
-    pub arg: Option<&'a Identifier>,
-    pub value: CallValue<'a>,
+pub(crate) struct CallKeyword<'a> {
+    pub(crate) range: TextRange,
+    pub(crate) arg: Option<&'a Identifier>,
+    pub(crate) value: CallValue<'a>,
 }
 
 impl Ranged for CallKeyword<'_> {
@@ -403,7 +403,7 @@ impl Ranged for CallKeyword<'_> {
 }
 
 impl<'a> CallKeyword<'a> {
-    pub fn new(x: &'a Keyword) -> Self {
+    pub(crate) fn new(x: &'a Keyword) -> Self {
         Self {
             range: x.range,
             arg: x.arg.as_ref(),
@@ -411,7 +411,7 @@ impl<'a> CallKeyword<'a> {
         }
     }
 
-    pub fn materialize<Ans: LookupAnswer>(
+    pub(crate) fn materialize<Ans: LookupAnswer>(
         &self,
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
@@ -446,20 +446,18 @@ impl<'a> CallKeyword<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub enum CallArg<'a> {
+pub(crate) enum CallArg<'a> {
     Arg(CallValue<'a>),
     Star(CallValue<'a>, TextRange),
 }
 
-/// An error discovered while resolving or finalizing a call candidate's return type.
-///
-/// These errors do not make an otherwise valid candidate ineligible during overload or
-/// contextual-hint selection. Each candidate carries its own errors through selection, and only
-/// the selected candidate's errors are reported. Type-level DSL evaluation is currently the only
-/// fallible return-type operation, but other fallible return finalization belongs in this channel.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ReturnTypeResolutionError {
-    TypeLevelDsl(ShapeError),
+/// Where a value whose type may be `Any` is reported.
+#[derive(Clone, Copy)]
+pub(crate) enum AnyTypeSite {
+    /// An argument of a call.
+    Argument,
+    /// The value of an attribute without an annotation, which was inferred from the value.
+    UnannotatedAttribute,
 }
 
 impl Ranged for CallArg<'_> {
@@ -472,19 +470,19 @@ impl Ranged for CallArg<'_> {
 }
 
 impl<'a> CallArg<'a> {
-    pub fn arg(x: TypeOrExpr<'a>) -> Self {
+    pub(crate) fn arg(x: TypeOrExpr<'a>) -> Self {
         Self::Arg(CallValue::Plain(x))
     }
 
-    pub fn expr(x: &'a Expr) -> Self {
+    pub(crate) fn expr(x: &'a Expr) -> Self {
         Self::arg(TypeOrExpr::Expr(x))
     }
 
-    pub fn ty(ty: &'a Type, range: TextRange) -> Self {
+    pub(crate) fn ty(ty: &'a Type, range: TextRange) -> Self {
         Self::arg(TypeOrExpr::Type(ty, range))
     }
 
-    pub fn expr_maybe_starred(x: &'a Expr) -> Self {
+    pub(crate) fn expr_maybe_starred(x: &'a Expr) -> Self {
         match x {
             Expr::Starred(inner) => {
                 Self::Star(CallValue::Plain(TypeOrExpr::Expr(&inner.value)), x.range())
@@ -493,7 +491,7 @@ impl<'a> CallArg<'a> {
         }
     }
 
-    pub fn materialize<Ans: LookupAnswer>(
+    pub(crate) fn materialize<Ans: LookupAnswer>(
         &self,
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
@@ -579,7 +577,7 @@ impl<'a> CallArg<'a> {
                     }
                 }
                 let ty = e.infer(solver, arg_errors);
-                solver.maybe_error_any_argument_type(&ty, *_range, arg_errors);
+                solver.error_any_type(AnyTypeSite::Argument, &ty, *_range, arg_errors);
                 let iterables = solver.iterate(&ty, *_range, arg_errors, None);
                 // If we have a union of iterables, use a fixed length only if every iterable is
                 // fixed and has the same length. Otherwise, use star.
@@ -761,7 +759,7 @@ impl CallArgPreEval<'_> {
                 call_context,
                 context,
             );
-            solver.maybe_error_any_argument_type(&arg_ty, range, arg_errors);
+            solver.error_any_type(AnyTypeSite::Argument, &arg_ty, range, arg_errors);
             return Some(arg_ty);
         }
         match self {
@@ -782,7 +780,7 @@ impl CallArgPreEval<'_> {
                 {
                     call_errors.extend(fresh_call_errors);
                 }
-                solver.maybe_error_any_argument_type(&ty, range, arg_errors);
+                solver.error_any_type(AnyTypeSite::Argument, &ty, range, arg_errors);
                 Some(ty)
             }
             Self::Expr(x, cache, _) => {
@@ -801,7 +799,7 @@ impl CallArgPreEval<'_> {
                         call_context,
                     )
                 {
-                    solver.maybe_error_any_argument_type(&ty, range, arg_errors);
+                    solver.error_any_type(AnyTypeSite::Argument, &ty, range, arg_errors);
                     return Some(ty);
                 }
                 let (checked, inferred) = solver.expr_with_argument_cache_and_inferred(
@@ -809,7 +807,7 @@ impl CallArgPreEval<'_> {
                     ExprOptions::check(hint, arg_errors, call_errors, tcc, Some(call_context)),
                     cache,
                 );
-                solver.maybe_error_any_argument_type(checked.ty(), range, arg_errors);
+                solver.error_any_type(AnyTypeSite::Argument, checked.ty(), range, arg_errors);
                 Some(inferred)
             }
             Self::Star {
@@ -851,7 +849,7 @@ impl CallArgPreEval<'_> {
                     TypeCheckOptions::new(call_errors, tcc).with_call_context(call_context),
                 );
                 if let Some(merged_any) = merged_any {
-                    solver.maybe_error_any_argument_type(&merged_any, range, arg_errors);
+                    solver.error_any_type(AnyTypeSite::Argument, &merged_any, range, arg_errors);
                 }
                 Some(arg_ty)
             }
@@ -899,12 +897,12 @@ impl CallArgPreEval<'_> {
 
 /// The parameter an argument was matched against.
 #[derive(Debug, Clone)]
-pub struct MatchedParam {
-    pub ty: Type,
-    pub name: Option<Name>,
+pub(crate) struct MatchedParam {
+    pub(crate) ty: Type,
+    pub(crate) name: Option<Name>,
     /// The inferred input before its check against `ty`, including failed checks.
     /// Unpacking and specialized pattern checks can leave this unavailable.
-    pub arg_ty: Option<Type>,
+    pub(crate) arg_ty: Option<Type>,
 }
 
 impl MatchedParam {
@@ -914,18 +912,18 @@ impl MatchedParam {
 }
 
 #[derive(Debug, Clone)]
-pub struct ArgMap {
-    pub arg_to_param: HashMap<ArgumentKey, MatchedParam>,
+pub(crate) struct ArgMap {
+    pub(crate) arg_to_param: HashMap<ArgumentKey, MatchedParam>,
     ambiguous_arguments: SmallSet<ArgumentKey>,
     /// Required parameters that were left unmatched
-    pub unmatched_params: SmallSet<Option<Name>>,
+    pub(crate) unmatched_params: SmallSet<Option<Name>>,
     /// Positional slots skipped before the first exposed source argument.
     /// Counts implicit receivers and synthetic prefixes omitted from that source view.
     positional_offset: usize,
 }
 
 impl ArgMap {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             arg_to_param: HashMap::new(),
             ambiguous_arguments: SmallSet::new(),
@@ -1056,37 +1054,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    /// Flag a call argument whose type is an implicit, error or explicit `Any`, each under its own
-    /// error kind. The error goes into `arg_errors` rather than `call_errors`, because
-    /// `arg_errors` is not used to decide which overload or hint matches.
-    fn maybe_error_any_argument_type(
+    /// Flag a value whose type is an implicit, error or explicit `Any`, or contains an implicit
+    /// `Any`, each under its own error kind. For a call argument, the error goes into
+    /// `arg_errors` rather than `call_errors`, because `arg_errors` is not used to decide which
+    /// overload or hint matches.
+    pub(crate) fn error_any_type(
         &self,
+        site: AnyTypeSite,
         ty: &Type,
         range: TextRange,
-        arg_errors: &ErrorCollector,
+        errors: &ErrorCollector,
     ) {
+        let (subject, unknown_kind, unknown, partially_unknown) = match site {
+            AnyTypeSite::Argument => (
+                "The type of this argument",
+                ErrorKind::UnknownArgumentType,
+                "The type of this argument is unknown",
+                "The type of this argument is partially unknown; it contains an implicit `Any`",
+            ),
+            AnyTypeSite::UnannotatedAttribute => (
+                "The type of this attribute",
+                ErrorKind::UnknownAttributeType,
+                "This expression is implicitly inferred to be `Any`. Please provide an explicit type annotation.",
+                "This expression's type is partially unknown; it contains an implicit `Any`. Please provide an explicit type annotation.",
+            ),
+        };
         match ty {
             Type::Any(AnyStyle::Implicit) => {
-                self.error(
-                    arg_errors,
-                    range,
-                    ErrorKind::UnknownArgumentType,
-                    "The type of this argument is unknown".to_owned(),
-                );
+                self.error(errors, range, unknown_kind, unknown.to_owned());
             }
             Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => {
-                self.error_unknown_from_error(arg_errors, range, range, "The type of this argument")
+                self.error_unknown_from_error(errors, range, range, subject)
             }
-            Type::Any(AnyStyle::Explicit) => {
-                self.error_explicit_any_use(arg_errors, range, "The type of this argument")
-            }
+            Type::Any(AnyStyle::Explicit) => self.error_explicit_any_use(errors, range, subject),
             _ if ty.contains_implicit_any() => {
                 self.error(
-                    arg_errors,
+                    errors,
                     range,
                     ErrorKind::PartiallyUnknownType,
-                    "The type of this argument is partially unknown; it contains an implicit `Any`"
-                        .to_owned(),
+                    partially_unknown.to_owned(),
                 );
             }
             _ => {}
@@ -1657,7 +1663,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } => {
                         let report_unknown = |ty: &Type| {
                             if map_pattern.is_some() {
-                                self.maybe_error_any_argument_type(ty, range, arg_errors);
+                                self.error_any_type(AnyTypeSite::Argument, ty, range, arg_errors);
                             }
                         };
                         // Only elements landing between two variadic portions lose
@@ -1679,7 +1685,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 };
                 if map_pattern.is_some() {
-                    self.maybe_error_any_argument_type(&ty, range, arg_errors);
+                    self.error_any_type(AnyTypeSite::Argument, &ty, range, arg_errors);
                 }
                 if middle.is_empty() {
                     prefix.push(ty)
@@ -1935,7 +1941,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             match kw.arg {
                 None => {
                     let ty = kw.value.infer(self, arg_errors);
-                    self.maybe_error_any_argument_type(&ty, kw.range, arg_errors);
+                    self.error_any_type(AnyTypeSite::Argument, &ty, kw.range, arg_errors);
                     // Both declared and anonymous TypedDicts splat into individual keyword
                     // arguments, but they resolve their name, fields and extra items differently.
                     // A non-closed declared TypedDict may carry arbitrary unknown keys, which can
@@ -2217,7 +2223,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             }
                         }
                     };
-                    self.maybe_error_any_argument_type(&arg_ty, kw.range, arg_errors);
+                    self.error_any_type(AnyTypeSite::Argument, &arg_ty, kw.range, arg_errors);
                     if named_ints_capture.is_some()
                         && !has_matching_param
                         && let Some(value) = self.captured_named_int(&arg_ty)
@@ -2379,17 +2385,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if let Type::Callable(callable) = &mut hint {
                 callable.params.visit_mut(&mut |ty| {
                     self.solver().expand_with_bounds(ty, self);
-                    for error in ty.finalize_type_level_dsl_at_boundary(self) {
-                        self.error_with_context(
-                            call_errors,
-                            range,
-                            ErrorKind::UnsupportedOperation,
-                            format!(
-                                "Cannot evaluate type-level shape DSL call: {}",
-                                error.display_with(self)
-                            ),
-                            context,
-                        );
+                    for diagnostic in ty.finalize_type_level_dsl_at_boundary(self) {
+                        match diagnostic {
+                            ShapeDslDiagnostic::Invalid(error) => {
+                                self.error_with_context(
+                                    call_errors,
+                                    range,
+                                    ErrorKind::UnsupportedOperation,
+                                    format!(
+                                        "Cannot evaluate type-level shape DSL call: {}",
+                                        error.display_with(self)
+                                    ),
+                                    context,
+                                );
+                            }
+                            ShapeDslDiagnostic::RankPromotion(promotion) => {
+                                self.report_rank_promotion(promotion, range, call_errors);
+                            }
+                        }
                     }
                 });
             }
@@ -2464,7 +2477,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///
     /// Each attempt consumes its own copy of `input`. When there is only one attempt, `input`
     /// is moved into it rather than cloned.
-    pub fn callable_infer_with_hint<T: Clone, R>(
+    pub(crate) fn callable_infer_with_hint<T: Clone, R>(
         &self,
         hint: Option<HintRef>,
         errors: &ErrorCollector,
@@ -2577,7 +2590,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     // overload_table), where argmap maps each argument's position to the parameter it was
     // matched against and defaults_used contains type parameters that reached their declared
     // default during finishing.
-    pub fn callable_infer(
+    pub(crate) fn callable_infer(
         &self,
         callable: Callable,
         callable_name: Option<&FunctionKind>,
@@ -2591,11 +2604,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
         contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
-        mut ctor_targs: Option<&mut TArgs>,
+        mut ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ReturnTypeResolutionError>,
+        Vec<ShapeDslDiagnostic>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2641,11 +2654,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<&Type>,
         contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
-        ctor_targs: &mut Option<&mut TArgs>,
+        ctor_targs: &mut Option<&mut ConstructorTArgs>,
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ReturnTypeResolutionError>,
+        Vec<ShapeDslDiagnostic>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2733,10 +2746,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Count only receivers supplied outside args. __new__ can later move a cls
         // already in args into self_obj without changing the source argument list.
         let implicit_receiver_count = usize::from(self_obj.is_some());
-        if let Some(targs) = ctor_targs.as_mut() {
-            let qs = self.solver().freshen_class_targs(targs, self.uniques, self);
+        if let Some(ctor) = ctor_targs.as_mut() {
+            let targs = &mut ctor.args;
+            let qs = if ctor.infer {
+                self.solver().freshen_class_targs(targs, self.uniques, self)
+            } else {
+                QuantifiedHandle::empty()
+            };
             extend_shape_extension_vars_from_targs(&mut shape_extension_vars, targs, self);
-            let mp = targs.substitution_map();
+            // Member lookup already applied the class arguments. Only replace placeholders
+            // that became fresh inference variables in this attempt.
+            let mp = targs
+                .iter_paired()
+                .filter(|(_, ty)| matches!(ty, Type::Var(v) if qs.vars().contains(v)))
+                .collect();
             callable.params.visit_mut(&mut |t| t.subst_mut(&mp));
             if let Some(obj) = self_obj.as_mut() {
                 obj.subst_mut(&mp);
@@ -2892,18 +2915,41 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         };
         argmap.positional_offset = implicit_receiver_count;
+        // All arguments (including deferred callbacks) have now contributed their bounds.
+        // Validate only the dependent dimension comparisons from successful subset checks.
+        for check in call_boundary.take_deferred_int_checks() {
+            if let Some(error) = check.comparisons.iter().find_map(|(got, want)| {
+                self.solver()
+                    .check_deferred_int_comparison(got, want, self.type_order())
+                    .err()
+            }) {
+                self.report_type_error(
+                    &check.got,
+                    &check.want,
+                    call_errors,
+                    check.range,
+                    &|| check.context.clone(),
+                    error,
+                );
+            }
+        }
         if let Some(self_qs) = self_qs {
             call_boundary.defer_quantified(self_qs);
         }
         // A violation belongs to this call, so that an overload that causes one is rejected. It
         // must be taken before generalizing, which expands the answer's var away.
-        let restriction_errors = ctor_targs.as_ref().map_or_else(Vec::new, |targs| {
-            self.solver().take_restricted_answer_errors(targs)
-        });
-        if let Some(targs) = ctor_targs {
+        let restriction_errors = ctor_targs
+            .as_ref()
+            .filter(|ctor| ctor.infer)
+            .map_or_else(Vec::new, |ctor| {
+                self.solver().take_restricted_answer_errors(&ctor.args)
+            });
+        if let Some(ctor) = ctor_targs
+            && ctor.infer
+        {
             let recorded_vars = call_context.captured_vars();
             self.solver()
-                .generalize_class_targs(targs, &recorded_vars, self);
+                .generalize_class_targs(&mut ctor.args, &recorded_vars, self);
         }
         let (overload_table, finish_result, defaults_used) = self.solver().finish_call_boundary(
             self.solver().config.infer_with_first_use,
@@ -2913,12 +2959,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut errors = finish_result.map_or_else(|e| e.to_vec(), |_| Vec::new());
         errors.extend(restriction_errors);
 
-        let (ret, type_level_dsl_errors) =
-            self.finish_return(&overload_table, callable.ret.clone());
-        let return_type_errors = type_level_dsl_errors
-            .into_iter()
-            .map(ReturnTypeResolutionError::TypeLevelDsl)
-            .collect();
+        let (ret, return_type_errors) = self.finish_return(&overload_table, callable.ret.clone());
 
         (
             ret,

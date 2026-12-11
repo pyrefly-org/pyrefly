@@ -9,6 +9,8 @@ use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::facet::UnresolvedFacetChain;
+use pyrefly_types::facet::UnresolvedFacetKind;
 use ruff_python_ast::AtomicNodeIndex;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprNumberLiteral;
@@ -46,8 +48,6 @@ use crate::binding::narrow::NarrowingSubject;
 use crate::binding::narrow::expr_to_subjects;
 use crate::binding::scope::FlowStyle;
 use crate::export::special::SpecialExport;
-use crate::types::facet::UnresolvedFacetChain;
-use crate::types::facet::UnresolvedFacetKind;
 
 /// A case always matches only when its pattern is irrefutable for the subject and it has no guard.
 pub(crate) fn match_case_always_matches(
@@ -976,7 +976,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub fn stmt_match(&mut self, mut x: StmtMatch, parent: &NestingContext) {
+    pub(crate) fn stmt_match(&mut self, mut x: StmtMatch, parent: &NestingContext) {
         let mut subject = self.declare_current_idx(Key::MatchSubject(x.subject.range()));
         self.ensure_expr(&mut x.subject, subject.usage());
         let subject_expr = x.subject.clone();
@@ -1001,7 +1001,7 @@ impl<'a> BindingsBuilder<'a> {
                             match base {
                                 Expr::Name(name) => {
                                     break self
-                                        .value_idx_at_name_read(&ShortIdentifier::expr_name(name));
+                                        .value_idx_at_name_read(ShortIdentifier::expr_name(name));
                                 }
                                 Expr::Named(named) => {
                                     let Expr::Name(name) = &*named.target else {
@@ -1137,9 +1137,11 @@ impl<'a> BindingsBuilder<'a> {
             }
             let has_guard = guard.is_some();
             if let Some(mut guard) = guard {
-                let guard_link = self.bind_bool_condition(&mut guard);
-                let guard_narrow_ops = NarrowOps::from_expr(self, Some(guard.as_ref()));
-                self.bind_narrow_ops(&guard_narrow_ops, NarrowUseLocation::Span(guard.range()));
+                // The body runs on the path on which the guard is true.
+                let guard_link = self.declare_current_idx(Key::UsageLink(guard.range()));
+                let bound = self.bind_test(&mut guard, &mut Usage::Condition(guard_link.idx()));
+                self.write_test_path(&bound.true_path, NarrowUseLocation::Span(guard.range()));
+                let guard_narrow_ops = bound.true_path.narrows().clone();
                 // Route the guard through `BindingExpect::Bool` (like `if`/`while`) so it
                 // receives the same condition checks, e.g. `implicit-bool`.
                 self.insert_bool_condition(guard_link, *guard);

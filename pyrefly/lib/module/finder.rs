@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
-pub use pyrefly_build::module_resolver::DirEntryCache;
+use dupe::Dupe;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_build::module_resolver::FindResult;
 use pyrefly_build::module_resolver::ModuleResolutionObserver;
 use pyrefly_build::module_resolver::StubSearchResult;
@@ -33,7 +34,8 @@ use vec1::Vec1;
 static STDLIB_SUGGESTION_CACHE: LazyLock<LockedMap<ModuleName, Option<ModuleName>>> =
     LazyLock::new(LockedMap::new);
 
-use crate::config::config::ConfigFile;
+use pyrefly_config::config::ConfigFile;
+
 use crate::module::bundled::BundledStub;
 use crate::module::third_party::get_bundled_third_party;
 use crate::module::typeshed::custom_typeshed_excludes;
@@ -81,7 +83,7 @@ fn find_result_module_path(result: FindResult) -> FindingOrError<ModulePath> {
 /// Returns `Some(result)` if we should use the bundled stub (possibly with an error attached).
 /// Returns `None` if we should continue to the normal result handling - this happens when:
 /// - No bundled stub was provided, OR
-/// - A `-stubs` package was found (higher priority), OR
+/// - A stub package provides the module (higher priority), OR
 /// - The installed package ships `py.typed` (higher priority), OR
 /// - Using a real config file with no source package installed
 fn resolve_third_party_stub(
@@ -92,6 +94,15 @@ fn resolve_third_party_stub(
     dir_cache: &DirEntryCache,
 ) -> Option<FindingOrError<ModulePath>> {
     let bundled_stub = policy.typeshed_third_party_stub.as_ref();
+    // A partial stub package without this module does not hide the bundled stub. As in
+    // `combine_normal_and_stub_results`, it still prevents replacing the module with `Any`
+    // and recommending a stub package.
+    let transparent_stubs = match stub_result {
+        Some(StubSearchResult::Provides(_)) => return None,
+        Some(StubSearchResult::Transparent(_)) => true,
+        None => false,
+    };
+    let replace_untyped = policy.replace_untyped && !transparent_stubs;
 
     // This is the case where we do have a config file, the package is installed, but there are no stubs
     // available besides the bundled stubs. In this case
@@ -100,11 +111,15 @@ fn resolve_third_party_stub(
         && policy.from_real_config_file
         && let Some(normal_result) = normal_result
         && !package_has_py_typed(module, normal_result, dir_cache)
-        && stub_result.is_none()
     {
-        let hint = recommended_stubs_package(module)
+        let recommended_stubs = if transparent_stubs {
+            None
+        } else {
+            recommended_stubs_package(module)
+        };
+        let hint = recommended_stubs
             .map(|package| FindError::UntypedImport(module, package.to_string().into()));
-        if policy.replace_untyped {
+        if replace_untyped {
             return Some(FindingOrError::from_error_opt(hint));
         } else {
             return Some(bundled.clone().with_error_opt(hint));
@@ -115,15 +130,13 @@ fn resolve_third_party_stub(
     // higher priority stub from the site packages, then we should use the
     // bundled stub, unless the package ships its own types. However, if we also don't
     // find the actual package (normal_result), we should attach a MissingSource error.
-    if let Some(bundled) = bundled_stub
-        && stub_result.is_none()
-    {
+    if let Some(bundled) = bundled_stub {
         if let Some(normal_result) = normal_result {
             // We have both typeshed third party stubs and the actual package. PEP 561
             // orders a package that ships `py.typed` before typeshed's stubs.
             if package_has_py_typed(module, normal_result, dir_cache) {
                 return None;
-            } else if policy.replace_untyped {
+            } else if replace_untyped {
                 return Some(FindingOrError::Error(FindError::Ignored));
             } else {
                 return Some(bundled.clone());
@@ -136,7 +149,7 @@ fn resolve_third_party_stub(
             } else {
                 // Keep existing behavior for non-real config files
                 let error = FindError::MissingSourceForStubs(module);
-                if policy.replace_untyped {
+                if replace_untyped {
                     return Some(FindingOrError::Error(error));
                 } else {
                     return Some(bundled.clone().with_error(error));
@@ -539,20 +552,20 @@ fn find_third_party_stub(
 ///     ..FindImportOptions::new(&dir_cache)
 /// }
 /// ```
-pub struct FindImportOptions<'a> {
+pub(crate) struct FindImportOptions<'a> {
     /// The file we're importing from. Determines whether imports are replaced
     /// with `typing.Any` and scopes lookups within a `SourceDatabase`. Only
     /// `None` when importing from typeshed or builtins.
-    pub origin: Option<&'a ModulePath>,
+    pub(crate) origin: Option<&'a ModulePath>,
     /// Paths that were checked but did not exist are appended here.
-    pub phantom_paths: Option<&'a mut Vec<PathBuf>>,
+    pub(crate) phantom_paths: Option<&'a mut Vec<PathBuf>>,
     /// Directory listings cached across one resolution transaction.
-    pub dir_cache: &'a DirEntryCache,
-    pub timing: Option<&'a TransactionTimingCounters>,
+    pub(crate) dir_cache: &'a DirEntryCache,
+    pub(crate) timing: Option<&'a TransactionTimingCounters>,
 }
 
 impl<'a> FindImportOptions<'a> {
-    pub fn new(dir_cache: &'a DirEntryCache) -> Self {
+    pub(crate) fn new(dir_cache: &'a DirEntryCache) -> Self {
         Self {
             origin: None,
             phantom_paths: None,
@@ -579,8 +592,9 @@ impl<'a> FindImportOptions<'a> {
     }
 }
 
-/// Controls whether a lookup follows `replace-imports-with-any`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Controls whether a lookup follows `replace-imports-with-any` and
+/// `replace-untyped-imports-with-any`.
+#[derive(Clone, Copy, Dupe, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ImportReplacementPolicy {
     Respect,
     Bypass,
@@ -592,6 +606,13 @@ pub(crate) enum ImportReplacementPolicy {
 pub(crate) enum ImportLookupMode {
     /// Resolve the import as the type checker would.
     TypeChecking,
+    /// Resolve the import in type-checking precedence order, ignoring
+    /// `replace-imports-with-any` and `replace-untyped-imports-with-any`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "currently constructed only in tests")
+    )]
+    TypeCheckingBypass,
     /// Resolve the import for a particular module style.
     Style {
         style: ModuleStyle,
@@ -614,7 +635,7 @@ impl ImportLookupMode {
 
     fn style_filter(self) -> Option<ModuleStyle> {
         match self {
-            Self::TypeChecking => None,
+            Self::TypeChecking | Self::TypeCheckingBypass => None,
             Self::Style { style, .. } => Some(style),
         }
     }
@@ -622,6 +643,7 @@ impl ImportLookupMode {
     fn replacement_policy(self) -> ImportReplacementPolicy {
         match self {
             Self::TypeChecking => ImportReplacementPolicy::Respect,
+            Self::TypeCheckingBypass => ImportReplacementPolicy::Bypass,
             Self::Style {
                 replacement_policy, ..
             } => replacement_policy,
@@ -630,7 +652,7 @@ impl ImportLookupMode {
 
     fn include_interpreter_stdlib(self) -> bool {
         match self {
-            Self::TypeChecking => false,
+            Self::TypeChecking | Self::TypeCheckingBypass => false,
             Self::Style {
                 include_interpreter_stdlib,
                 ..
@@ -661,15 +683,10 @@ fn find_directory_relative_fallback_import(
     find_module(
         module,
         config
-            .fallback_search_path_for_directory(origin_path.and_then(Path::parent))
-            .iter()
-            .filter(|root| {
-                // A directory inside a regular package is never an import root at runtime,
-                // since it would truncate the package's module names.
-                !["__init__.py", "__init__.pyi"]
-                    .iter()
-                    .any(|init| dir_cache.file_exists(&root.join(init)))
-            }),
+            .fallback_import_roots_for_directory(origin_path.and_then(Path::parent), |path| {
+                dir_cache.file_exists(path)
+            })
+            .iter(),
         options.module_options(style_filter, include_shape_stubs, &mut namespaces),
     )
     .or_else(|| {
@@ -736,6 +753,15 @@ pub(crate) fn find_import_with_mode(
         && config.replace_imports_with_any(origin, module)
     {
         FindingOrError::Error(FindError::Ignored)
+    } else if let Some(path_from_root) = module.strip_project_root()
+        && let Some(root) = config.source.root_from_file()
+        && let Some(path) = find_module(
+            path_from_root,
+            [root.to_path_buf()].iter(),
+            options.module_options(style_filter, include_shape_stubs, &mut namespaces_found),
+        )
+    {
+        path
     } else if let Some(build_system) = config.build_system.as_ref()
         && let Some(path) = find_module(
             module,
@@ -826,10 +852,10 @@ pub(crate) fn find_import_with_mode(
                 editable_roots: &config.python_environment.interpreter_editable_path,
                 typeshed_third_party_stub: find_third_party_stub(module, style_filter),
                 from_real_config_file,
-                // A style-filtered search asks where a module's implementation file
-                // lives, not whether to trust the package's types, so it must keep
-                // resolving to the real source.
+                // A style-filtered or replacement-bypassing search asks for the module's
+                // real source or stub, not whether to replace untyped packages with `Any`.
                 replace_untyped: style_filter.is_none()
+                    && lookup_mode.replacement_policy() == ImportReplacementPolicy::Respect
                     && config.replace_untyped_imports_with_any(origin, module),
             }),
             ..options.module_options(style_filter, include_shape_stubs, &mut namespaces_found)
@@ -851,6 +877,7 @@ pub(crate) fn find_import_with_mode(
         // Before namespace packages and the directory-relative fallback, which only guess.
         FindingOrError::new_finding(path)
     } else if style_filter.is_none()
+        && lookup_mode.replacement_policy() == ImportReplacementPolicy::Respect
         && config.replace_untyped_imports_with_any(origin, module)
         && !namespaces_found.is_empty()
         && namespaces_found.iter().all(|namespace| {
@@ -896,7 +923,7 @@ pub(crate) fn find_import_with_mode(
 /// Get the given [`ModuleName`] from this config's search and site package paths,
 /// resolving it the way the type checker would.
 /// Return `Err` when indicating the module could not be found.
-pub fn find_import(
+pub(crate) fn find_import(
     config: &ConfigFile,
     module: ModuleName,
     options: FindImportOptions<'_>,
@@ -905,7 +932,7 @@ pub fn find_import(
 }
 
 /// Find all legitimate imports that start with `module`
-pub fn find_import_prefixes(config: &ConfigFile, module: ModuleName) -> Vec<ModuleName> {
+pub(crate) fn find_import_prefixes(config: &ConfigFile, module: ModuleName) -> Vec<ModuleName> {
     let mut results = find_module_prefixes(
         module,
         config.search_path().chain(config.site_package_path()),
@@ -957,7 +984,7 @@ fn recommended_stubs_package(module: ModuleName) -> Option<ModuleName> {
 /// Suggest a similar stdlib module name for a mistyped import.
 /// Uses Levenshtein distance to find the closest match from typeshed's stdlib modules.
 /// Results are cached globally since typeshed doesn't change during a session.
-pub fn suggest_stdlib_import(missing: ModuleName) -> Option<ModuleName> {
+pub(crate) fn suggest_stdlib_import(missing: ModuleName) -> Option<ModuleName> {
     *STDLIB_SUGGESTION_CACHE
         .ensure(&missing, || suggest_stdlib_import_uncached(missing))
         .0
@@ -2279,15 +2306,14 @@ mod tests {
             .unwrap(),
             FindingOrError::new_finding(ModulePath::filesystem(root.join("foo/__init__.py"))),
         );
-        // When the runtime package is a namespace package too, the stub still shadows it.
+        // When the runtime package is a namespace package too, the namespaces are merged.
         assert_eq!(
-            find_module(
+            find_import(
+                &get_config_with_search_path(vec![root.to_path_buf()]),
                 ModuleName::from_str("baz"),
-                [root.to_path_buf()].iter(),
-                FindModuleOptions::new(&DirEntryCache::new()),
-            )
-            .unwrap(),
-            FindingOrError::new_finding(ModulePath::namespace(root.join("baz-stubs"))),
+                FindImportOptions::new(&DirEntryCache::new()),
+            ),
+            FindingOrError::new_finding(ModulePath::namespace(root.join("baz"))),
         );
     }
 
@@ -3018,6 +3044,44 @@ mod tests {
     }
 
     #[test]
+    fn test_project_relative_name_resolves_under_config_root() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        TestPath::setup_test_directory(
+            root,
+            vec![TestPath::dir(
+                "tests",
+                vec![TestPath::dir("sub", vec![TestPath::file("helpers.py")])],
+            )],
+        );
+        let config = get_config(ConfigSource::File(root.join("pyrefly.toml")));
+        let dir_cache = DirEntryCache::new();
+        let find = |module| {
+            find_import(
+                &config,
+                ModuleName::from_str(module),
+                FindImportOptions::new(&dir_cache),
+            )
+            .finding()
+        };
+
+        assert_eq!(
+            find("<project>.tests.sub.helpers"),
+            Some(ModulePath::filesystem(root.join("tests/sub/helpers.py")))
+        );
+        assert_eq!(
+            find("<project>"),
+            Some(ModulePath::namespace(root.to_path_buf())),
+            "a bare `<project>` is the config root"
+        );
+        assert_eq!(
+            find("tests.sub.helpers"),
+            None,
+            "the config root is not an import root"
+        );
+    }
+
+    #[test]
     fn test_directory_relative_fallback_reports_fallback_search_path_relative_import() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = tempdir.path();
@@ -3672,6 +3736,32 @@ mod tests {
         assert_eq!(
             find("namespace.typed_package"),
             found(root.join("site_packages/namespace/typed_package/__init__.py"))
+        );
+
+        // `TypeCheckingBypass` resolves untyped packages and namespaces to their real files.
+        let find_bypass = |module| {
+            find_import_with_mode(
+                &config,
+                ModuleName::from_str(module),
+                ImportLookupMode::TypeCheckingBypass,
+                FindImportOptions::new(&DirEntryCache::new()),
+            )
+        };
+        assert_eq!(
+            find_bypass("untyped_package").finding(),
+            Some(ModulePath::filesystem(
+                root.join("site_packages/untyped_package/__init__.py")
+            ))
+        );
+        assert_eq!(
+            find_bypass("namespace").finding(),
+            Some(ModulePath::namespace(root.join("site_packages/namespace")))
+        );
+        assert_eq!(
+            find_bypass("namespace.untyped_package").finding(),
+            Some(ModulePath::filesystem(
+                root.join("site_packages/namespace/untyped_package/__init__.py")
+            ))
         );
     }
 
@@ -4583,6 +4673,53 @@ mod tests {
                 "partial_runtime"
             ))),
         );
+    }
+
+    #[test]
+    fn test_partial_stubs_without_module_and_bundled_stub() {
+        let bundled = find_third_party_stub(ModuleName::from_str("six"), None)
+            .expect("six should have a bundled stub");
+        for stub_package in ["six-stubs", "six-shape-stubs"] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let root = tempdir.path();
+            let replace_untyped_config = untyped_imports_config(root, &["six"]);
+            TestPath::setup_test_directory(
+                &root.join("site_packages"),
+                vec![
+                    TestPath::dir("six", vec![TestPath::file("__init__.py")]),
+                    TestPath::dir(
+                        stub_package,
+                        vec![
+                            TestPath::file_with_contents("py.typed", "partial\n"),
+                            TestPath::file("other.pyi"),
+                        ],
+                    ),
+                ],
+            );
+            let configs =
+                [ConfigSource::File("".into()), ConfigSource::Synthetic(None)].map(|source| {
+                    let mut config = get_config(source);
+                    config.python_environment.site_package_path =
+                        Some(vec![root.join("site_packages")]);
+                    config.configure();
+                    config
+                });
+
+            // The stub package does not provide `six`, so the bundled stub is used. Because
+            // the package is partial, `six` is not replaced with `Any` and no stub package is
+            // recommended.
+            for config in configs.iter().chain([&replace_untyped_config]) {
+                assert_eq!(
+                    find_import(
+                        config,
+                        ModuleName::from_str("six"),
+                        FindImportOptions::new(&DirEntryCache::new()),
+                    ),
+                    bundled,
+                    "{stub_package}",
+                );
+            }
+        }
     }
 
     #[test]

@@ -64,7 +64,7 @@ const DJANGO_PRIVATE_GET_TYPE: Name = Name::new_static("_pyi_private_get_type");
 const DJANGO_PRIVATE_SET_TYPE: Name = Name::new_static("_pyi_private_set_type");
 const COMBINABLE: Name = Name::new_static("Combinable");
 
-pub fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)]) -> bool {
+pub(crate) fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)]) -> bool {
     bases_with_metadata.iter().any(|(base, base_meta)| {
         base.is(KnownClass::DjangoChoices)
             || base_meta
@@ -77,7 +77,7 @@ pub fn is_django_choices_subclass(bases_with_metadata: &[(Class, &ClassMetadata)
 /// Strip the label element from a Django enum tuple value.
 /// Django `Choices` enums use `(value, label)` tuples; this strips the last
 /// element (the label) and returns the remaining value portion.
-pub fn transform_django_enum_value(ty: Type, heap: &TypeHeap) -> Type {
+pub(crate) fn transform_django_enum_value(ty: Type, heap: &TypeHeap) -> Type {
     match ty {
         Type::Tuple(Tuple::Concrete(elements)) if elements.len() >= 2 => {
             let value_len = elements.len() - 1;
@@ -150,12 +150,13 @@ enum SqlNullRule {
     Default,
 }
 
-/// A call whose result type the Django hooks compute from its argument types.
+/// A call whose result type the Django hooks specialize.
 #[derive(Clone, Copy)]
 pub(crate) enum DjangoCall {
     Annotate,
     Aggregate,
     FromQueryset,
+    GetUserModel,
     Expression(ExpressionTypeRule),
 }
 
@@ -206,8 +207,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    fn django_query_call(&self, metadata: &FuncMetadata) -> Option<DjangoCall> {
+    fn django_function_call(&self, metadata: &FuncMetadata) -> Option<DjangoCall> {
         let symbol = metadata.kind.to_func_symbol(self)?;
+        if symbol.cls.is_none()
+            && symbol.module.name().as_str() == "django.contrib.auth"
+            && symbol.name.as_str() == "get_user_model"
+        {
+            return Some(DjangoCall::GetUserModel);
+        }
         let cls = symbol.cls.as_ref()?;
         if cls.is(KnownClass::DjangoQuerySet) || cls.is(KnownClass::DjangoManager) {
             if symbol.name == ANNOTATE {
@@ -228,7 +235,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn django_call(&self, callee: &Type) -> Option<DjangoCall> {
         if let Some(call) = callee
             .toplevel_func_metadata()
-            .and_then(|metadata| self.django_query_call(metadata))
+            .and_then(|metadata| self.django_function_call(metadata))
         {
             return Some(call);
         }
@@ -237,6 +244,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let (rule, _) = self.django_expression_rule(cls.class_object())?;
         Some(DjangoCall::Expression(rule))
+    }
+
+    /// Resolve a literal AUTH_USER_MODEL without importing Django at runtime.
+    pub(crate) fn django_user_model(&self) -> Option<Class> {
+        let (settings, model_modules) = self.django_auth_config()?;
+        self.exports.module_exists(settings).finding()?;
+        let (app_label, model_name) =
+            match self.try_get_from_export(settings, Name::new_static("AUTH_USER_MODEL")) {
+                Some(Type::Literal(lit)) => {
+                    let Lit::Str(value) = &lit.value else {
+                        return None;
+                    };
+                    value.split_once('.')?
+                }
+                None => ("auth", "User"),
+                _ => return None,
+            };
+        if !is_python_identifier(app_label) || !is_python_identifier(model_name) {
+            return None;
+        }
+        let module = if app_label == "auth" {
+            ModuleName::from_str("django.contrib.auth.models")
+        } else {
+            ModuleName::from_str(&format!("{app_label}.models"))
+        };
+        let modules = iter::once(module).chain(model_modules.into_iter().filter_map(|module| {
+            let name = module.name();
+            let app = name.as_str().strip_suffix(".models")?.rsplit('.').next()?;
+            (app == app_label).then_some(name)
+        }));
+        for module in modules {
+            if let Some(Type::ClassDef(cls)) =
+                self.try_get_from_export(module, Name::new(model_name))
+                && self.get_metadata_for_class(cls).is_django_model()
+            {
+                return Some(*cls);
+            }
+        }
+        None
     }
 
     /// Resolve aggregate values with the same expression rules as model annotations.
@@ -259,7 +305,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         let base = self
             .django_queryset_base(receiver)
-            .or_else(|| self.django_manager_base(receiver))?;
+            .or_else(|| self.django_known_base(receiver, KnownClass::DjangoBaseManager))?;
         let row = if base.is(KnownClass::DjangoQuerySet) {
             let [model, row] = base.targs().as_slice() else {
                 return None;
@@ -482,22 +528,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if field.is_none() {
             return self.heap.mk_none();
         }
-        if let Type::ClassType(field) = &field
-            && self.inherits_from_django_field(field.class_object())
-        {
-            for (param, arg) in field.targs().iter_paired() {
-                let arg = self.solver().force(arg.clone(), self);
-                if param.name().as_str() == "_GT" && !matches!(arg, Type::Any(AnyStyle::Implicit)) {
-                    return arg;
-                }
-            }
-            if let Some(member) =
-                self.get_class_member(field.class_object(), &DJANGO_PRIVATE_GET_TYPE)
-            {
-                return member.ty();
+        let Type::ClassType(field) = &field else {
+            return self.heap.mk_any_implicit();
+        };
+        // Stub releases name and order a subclass's type parameters differently, but every
+        // field is `Field[_ST, _GT]` at its root, so the read type is that base's second
+        // argument.
+        let Some(base) = self.django_known_base(field, KnownClass::DjangoField) else {
+            return self.heap.mk_any_implicit();
+        };
+        if let [_, get_type] = base.targs().as_slice() {
+            let get_type = self.solver().force(get_type.clone(), self);
+            if !matches!(get_type, Type::Any(AnyStyle::Implicit)) {
+                return get_type;
             }
         }
-        self.heap.mk_any_implicit()
+        // django-stubs releases before 6.1.3 give `Field`'s type parameters no defaults and declare
+        // the read type here instead. Remove this fallback when pyrefly stops supporting them.
+        self.get_class_member(field.class_object(), &DJANGO_PRIVATE_GET_TYPE)
+            .map_or_else(|| self.heap.mk_any_implicit(), |member| member.ty())
     }
 
     /// Resolve supported expressions to database values in the receiving row.
@@ -680,7 +729,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     return base.clone();
                 }
                 let related_manager = match base {
-                    Type::ClassType(cls) => self.django_manager_base(cls),
+                    Type::ClassType(cls) => {
+                        self.django_known_base(cls, KnownClass::DjangoBaseManager)
+                    }
                     _ => None,
                 };
                 let base = if let Some(manager) = &related_manager {
@@ -807,7 +858,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Specialize model fields while retaining their normal descriptor overloads.
-    pub fn get_django_class_field_type(
+    pub(crate) fn get_django_class_field_type(
         &self,
         ty: &Type,
         class: &Class,
@@ -932,7 +983,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Return the read and assignment types of a Django field.
-    pub fn get_django_field_types(
+    pub(crate) fn get_django_field_types(
         &self,
         ty: &Type,
         class: &Class,
@@ -1311,13 +1362,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn django_queryset_base(&self, cls: &ClassType) -> Option<ClassType> {
         if let Some(DjangoSpecialization::EffectiveBase(base)) = cls.django_specialization() {
             Some(base.clone())
-        } else if cls.is(KnownClass::DjangoQuerySet) {
-            Some(cls.clone())
         } else {
-            self.get_mro_for_class(cls.class_object())
-                .ancestors(self.stdlib)
-                .find(|base| base.is(KnownClass::DjangoQuerySet))
-                .map(|base| base.substitute_with(&cls.substitution(), self))
+            self.django_known_base(cls, KnownClass::DjangoQuerySet)
         }
     }
 
@@ -1334,17 +1380,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Check manager replacements by nominal type, independently of their attribute names.
     pub(crate) fn is_django_manager_type(&self, ty: &Type) -> bool {
-        matches!(ty, Type::ClassType(cls) if self.django_manager_base(cls).is_some())
+        matches!(ty, Type::ClassType(cls)
+            if self.django_known_base(cls, KnownClass::DjangoBaseManager).is_some())
     }
 
-    /// Return the BaseManager type with substituted subclass arguments.
-    fn django_manager_base(&self, cls: &ClassType) -> Option<ClassType> {
+    /// Return `cls` or its ancestor that is the known Django class, with `cls`'s type arguments
+    /// substituted.
+    fn django_known_base(&self, cls: &ClassType, known: KnownClass) -> Option<ClassType> {
         iter::once(cls)
             .chain(
                 self.get_mro_for_class(cls.class_object())
                     .ancestors(self.stdlib),
             )
-            .find(|base| base.is(KnownClass::DjangoBaseManager))
+            .find(|base| base.is(known))
             .map(|base| base.substitute_with(&cls.substitution(), self))
     }
 
@@ -1354,6 +1402,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls: &ClassType,
         name: &Name,
     ) -> Option<ClassAttribute> {
+        if name.as_str() == "user"
+            && let Some(member) =
+                self.get_class_member_with_defining_class(cls.class_object(), name)
+            && member.defining_class.is(KnownClass::DjangoHttpRequest)
+        {
+            let mut attribute =
+                self.as_instance_attribute(name, member.value.as_ref(), &Instance::of_class(cls));
+            if let ClassAttribute::ReadWrite { read_type, .. } = &mut attribute
+                && let Some(user) = self.django_user_model()
+                && let Some(Type::ClassDef(anonymous)) = self.try_get_from_export(
+                    ModuleName::from_str("django.contrib.auth.models"),
+                    Name::new_static("AnonymousUser"),
+                )
+            {
+                *read_type = self.union(self.instantiate(&user), self.instantiate(anonymous));
+                return Some(attribute);
+            }
+        }
         match cls.django_specialization()? {
             DjangoSpecialization::Expression { .. } => None,
             DjangoSpecialization::Field {
@@ -1616,15 +1682,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn is_foreign_key_like_field(&self, field: &Class) -> bool {
+    pub(crate) fn is_foreign_key_like_field(&self, field: &Class) -> bool {
         field.is(KnownClass::DjangoForeignKey) || field.is(KnownClass::DjangoOneToOneField)
     }
 
-    pub fn is_many_to_many_field(&self, field: &Class) -> bool {
+    pub(crate) fn is_many_to_many_field(&self, field: &Class) -> bool {
         field.is(KnownClass::DjangoManyToManyField)
     }
 
-    pub fn get_django_enum_synthesized_fields(
+    pub(crate) fn get_django_enum_synthesized_fields(
         &self,
         cls: &Class,
     ) -> Option<ClassSynthesizedFields> {
@@ -1867,7 +1933,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn get_django_model_synthesized_fields(
+    pub(crate) fn get_django_model_synthesized_fields(
         &self,
         cls: &Class,
     ) -> Option<ClassSynthesizedFields> {
@@ -1915,7 +1981,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Some(ClassSynthesizedFields::new(fields))
     }
 
-    pub fn solve_django_reverse_relations(
+    pub(crate) fn solve_django_reverse_relations(
         &self,
         binding: &BindingDjangoRelations,
         _range: TextRange,

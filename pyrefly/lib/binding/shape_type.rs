@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::keywords::is_valid_identifier;
@@ -41,11 +42,10 @@ use crate::binding::scope::FlowIdx;
 use crate::binding::shape_comments::ShapeCommentAnnotation;
 use crate::binding::shape_comments::ShapeCommentTarget;
 use crate::binding::shape_comments::TypeComponentStep;
-use crate::config::error_kind::ErrorKind;
 use crate::export::special::SpecialExport;
 
 #[derive(Clone, Debug)]
-pub enum TypeParameterBound {
+pub(crate) enum TypeParameterBound {
     Ordinary(Expr),
     ShapeFlag {
         domain: Option<Expr>,
@@ -58,12 +58,12 @@ pub enum TypeParameterBound {
 impl TypeParameterBound {
     /// Selects value-expression inference while syntax is being bound. The resolved restriction
     /// exposes the same policy later, after the bound has become a semantic `Restriction`.
-    pub fn infer_default_as_value(&self) -> bool {
+    pub(crate) fn infer_default_as_value(&self) -> bool {
         matches!(self, Self::ShapeFlag { .. } | Self::ShapeIndex)
     }
 
     /// The kind of restriction that this bound evaluates to.
-    pub fn restriction_kind(&self) -> RestrictionKind {
+    pub(crate) fn restriction_kind(&self) -> RestrictionKind {
         match self {
             Self::Ordinary(_) => RestrictionKind::Ordinary,
             Self::ShapeFlag { .. } => RestrictionKind::Flag,
@@ -80,14 +80,14 @@ impl TypeParameterBound {
 /// dimension -- while in a `Shaped` string, names that `@shape_vars` does not
 /// declare resolve through ordinary scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShapeDeclarationKind {
+pub(crate) enum ShapeDeclarationKind {
     Jaxtyping,
     ShapeVars,
 }
 
 impl ShapeDeclarationKind {
     /// The decorator's spelling, for diagnostics.
-    pub fn decorator(self) -> &'static str {
+    pub(crate) fn decorator(self) -> &'static str {
         match self {
             Self::Jaxtyping => "@static_jaxtyping",
             Self::ShapeVars => "@shape_vars",
@@ -115,7 +115,7 @@ impl ShapeDeclarationKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShapeDeclarationOwner {
+pub(crate) enum ShapeDeclarationOwner {
     Function(Option<Idx<KeyClass>>),
     Class(Idx<KeyClass>),
 }
@@ -126,7 +126,7 @@ pub enum ShapeDeclarationOwner {
 /// resolved by lookup rather than discovery: every name a shape string may
 /// mention is known before any annotation is solved.
 #[derive(Clone, Debug)]
-pub struct ShapeDeclaration {
+pub(crate) struct ShapeDeclaration {
     kind: ShapeDeclarationKind,
     dims: Box<[Quantified]>,
     /// Range of the name carrying the declaration. Definitions that inherit a
@@ -136,11 +136,11 @@ pub struct ShapeDeclaration {
 }
 
 impl ShapeDeclaration {
-    pub fn kind(&self) -> ShapeDeclarationKind {
+    pub(crate) fn kind(&self) -> ShapeDeclarationKind {
         self.kind
     }
 
-    pub fn dims(&self) -> &[Quantified] {
+    pub(crate) fn dims(&self) -> &[Quantified] {
         &self.dims
     }
 
@@ -150,22 +150,22 @@ impl ShapeDeclaration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShapeCommentMode {
+pub(crate) enum ShapeCommentMode {
     Append,
     Replace,
 }
 
 /// A bound comment transformation, keyed by the written type it applies to.
 #[derive(Clone, Debug)]
-pub struct BoundShapeComment {
-    pub payload: Expr,
-    pub range: TextRange,
-    pub mode: ShapeCommentMode,
+pub(crate) struct BoundShapeComment {
+    pub(crate) payload: Expr,
+    pub(crate) range: TextRange,
+    pub(crate) mode: ShapeCommentMode,
 }
 
 /// Shape declarations and class boundaries, used to resolve shape expressions.
 #[derive(Clone, Debug, Default)]
-pub struct ShapeDeclarations {
+pub(crate) struct ShapeDeclarations {
     scopes: Vec<(TextRange, Arc<ShapeDeclaration>)>,
     classes: Vec<(TextRange, Idx<KeyClass>)>,
     pub(crate) comment_targets: SmallMap<TextRange, BoundShapeComment>,
@@ -177,14 +177,14 @@ pub struct ShapeDeclarations {
 }
 
 impl ShapeDeclarations {
-    pub fn finish(mut self) -> Self {
+    pub(crate) fn finish(mut self) -> Self {
         if self.scopes.is_empty() {
             self.classes.clear();
         }
         self
     }
 
-    pub fn push_class(&mut self, range: TextRange, class: Idx<KeyClass>) {
+    pub(crate) fn push_class(&mut self, range: TextRange, class: Idx<KeyClass>) {
         self.classes.push((range, class));
     }
 
@@ -219,11 +219,11 @@ impl ShapeDeclarations {
             })
     }
 
-    pub fn contains(&self, range: TextRange, kind: ShapeDeclarationKind) -> bool {
+    pub(crate) fn contains(&self, range: TextRange, kind: ShapeDeclarationKind) -> bool {
         self.enclosing(range).any(|scope| scope.kind == kind)
     }
 
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         range: TextRange,
         kind: ShapeDeclarationKind,
@@ -239,29 +239,29 @@ impl ShapeDeclarations {
     /// A dimension inherited from an enclosing definition is bound there, and
     /// binding it again here would produce a second variable of the same name
     /// that no longer substitutes against the first.
-    pub fn declared_by(&self, range: TextRange) -> Option<&ShapeDeclaration> {
+    pub(crate) fn declared_by(&self, range: TextRange) -> Option<&ShapeDeclaration> {
         self.scopes
             .iter()
             .find(|(_, scope)| scope.declared_at == range)
             .map(|(_, scope)| scope.as_ref())
     }
 
-    pub fn is_shaped_annotation(&self, range: TextRange) -> bool {
+    pub(crate) fn is_shaped_annotation(&self, range: TextRange) -> bool {
         self.shaped_annotations.contains_key(&range)
     }
 
-    pub fn shaped_annotation_metadata(&self, range: TextRange) -> Option<&str> {
+    pub(crate) fn shaped_annotation_metadata(&self, range: TextRange) -> Option<&str> {
         self.shaped_annotations.get(&range).map(Box::as_ref)
     }
 }
 
-pub(super) struct ShapeFunctionMetadata {
-    pub type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
+pub(crate) struct ShapeFunctionMetadata {
+    pub(crate) type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
 }
 
 impl BindingsBuilder<'_> {
     /// Bind each comment in an annotation after its forward references have been parsed.
-    pub(super) fn bind_shape_comment(
+    pub(crate) fn bind_shape_comment(
         &mut self,
         annotation: &Expr,
         written_range: TextRange,
@@ -429,7 +429,7 @@ impl BindingsBuilder<'_> {
     /// The first argument's lambda parameter denotes a type rather than a runtime value. Record
     /// that shape-specific meaning while import provenance is still available; all other
     /// arguments follow ordinary type-expression binding.
-    pub(super) fn bind_map_int_tuples_arguments(
+    pub(crate) fn bind_map_int_tuples_arguments(
         &mut self,
         slice: &mut Expr,
         mut tparams_builder: Option<&mut LegacyTParamCollector>,
@@ -465,7 +465,7 @@ impl BindingsBuilder<'_> {
     /// resolving against the `@shape_vars` declarations before ordinary scopes.
     /// Returns `false` outside a `@shape_vars` scope, or after reporting a
     /// malformed annotation; the caller then binds `Shaped` as `Annotated`.
-    pub(super) fn bind_shape_string(
+    pub(crate) fn bind_shape_string(
         &mut self,
         annotation: TextRange,
         arguments: &mut ExprTuple,
@@ -528,7 +528,7 @@ impl BindingsBuilder<'_> {
 
     /// The `@shape_vars` declaration of `name`, if it is a bare name inside a
     /// `Shaped` shape string.
-    pub(super) fn shape_var(&self, name: &Name) -> Option<Quantified> {
+    pub(crate) fn shape_var(&self, name: &Name) -> Option<Quantified> {
         self.shape_declarations
             .resolve(
                 self.shape_string_annotation?,
@@ -563,11 +563,11 @@ impl BindingsBuilder<'_> {
         provenance == Some(special)
     }
 
-    pub(super) fn is_map_int_tuples(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_map_int_tuples(&self, expr: &Expr) -> bool {
         self.is_map_int_tuples_with_provenance(expr, self.as_special_export(expr))
     }
 
-    pub(super) fn is_map_int_tuples_with_provenance(
+    pub(crate) fn is_map_int_tuples_with_provenance(
         &self,
         expr: &Expr,
         provenance: Option<SpecialExport>,
@@ -580,7 +580,7 @@ impl BindingsBuilder<'_> {
     }
 
     /// Bind shape-specific function decorators before ordinary decorator processing consumes them.
-    pub(super) fn record_shape_function_metadata(
+    pub(crate) fn record_shape_function_metadata(
         &mut self,
         function: &StmtFunctionDef,
         is_top_level: bool,
@@ -625,7 +625,7 @@ impl BindingsBuilder<'_> {
     /// Starting at the name leaves the decorators outside, so a declaration
     /// cannot resolve against itself. A class declaration applies to its body
     /// and methods, but scope lookup excludes it from nested classes.
-    pub(super) fn record_shape_declaration(
+    pub(crate) fn record_shape_declaration(
         &mut self,
         decorators: &[Decorator],
         name: &Identifier,
@@ -749,7 +749,7 @@ impl BindingsBuilder<'_> {
     }
 
     /// Whether a decorator declares shape variables, such as `@shape_vars(...)`.
-    pub(super) fn is_shape_declaration_decorator(&self, decorator: &Decorator) -> bool {
+    pub(crate) fn is_shape_declaration_decorator(&self, decorator: &Decorator) -> bool {
         let expression = decorator
             .expression
             .as_call_expr()
@@ -947,7 +947,7 @@ impl BindingsBuilder<'_> {
     /// Record binding dependencies for a type parameter bound, including the
     /// shape-specific handling required by `shape_extensions.Flag` and
     /// `shape_extensions.Index`.
-    pub(super) fn record_type_parameter_bound(
+    pub(crate) fn record_type_parameter_bound(
         &mut self,
         bound_expr: &mut Expr,
         usage: &mut Usage,

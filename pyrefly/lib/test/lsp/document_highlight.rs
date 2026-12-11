@@ -147,3 +147,70 @@ DocumentHighlightKind::Read:
         report.trim(),
     );
 }
+
+#[test]
+fn global_and_nonlocal_test() {
+    let code = r#"
+counter = 0
+def inc():
+    global counter
+#          ^
+    counter += 1
+#   ^
+def outer():
+    total = 0
+    def inner():
+        nonlocal total
+        total = total + 1
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+4 |     global counter
+               ^
+Highlights:
+DocumentHighlightKind::Write:
+2 | counter = 0
+    ^^^^^^^
+DocumentHighlightKind::Read:
+4 |     global counter
+               ^^^^^^^
+DocumentHighlightKind::Write:
+6 |     counter += 1
+        ^^^^^^^
+
+6 |     counter += 1
+        ^
+Highlights:
+DocumentHighlightKind::Write:
+2 | counter = 0
+    ^^^^^^^
+DocumentHighlightKind::Read:
+4 |     global counter
+               ^^^^^^^
+DocumentHighlightKind::Write:
+6 |     counter += 1
+        ^^^^^^^
+
+12 |         total = total + 1
+             ^
+Highlights:
+DocumentHighlightKind::Write:
+9 |     total = 0
+        ^^^^^
+DocumentHighlightKind::Read:
+11 |         nonlocal total
+                      ^^^^^
+DocumentHighlightKind::Write:
+12 |         total = total + 1
+             ^^^^^
+DocumentHighlightKind::Read:
+12 |         total = total + 1
+                     ^^^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}

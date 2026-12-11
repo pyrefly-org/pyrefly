@@ -13,6 +13,8 @@ use itertools::Itertools as _;
 use lsp_types::Contents;
 use pretty_assertions::assert_eq;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
@@ -26,14 +28,13 @@ use ruff_text_size::TextSize;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
-use crate::config::config::ConfigFile;
-use crate::config::finder::ConfigFinder;
 use crate::lsp::wasm::hover::get_hover;
 use crate::state::load::FileContents;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::require::Require;
 use crate::state::state::State;
+use crate::test::lsp::fastapi_endpoint_support::report_with_framework;
 use crate::test::util::TestEnv;
 use crate::test::util::code_frame_of_source_at_range;
 use crate::test::util::extract_cursors_for_test;
@@ -144,7 +145,7 @@ client = TestClient(app)
 client.get("/users")
 #           ^
 "#;
-    let report = super::fastapi_endpoint_support::report_with_framework(code, get_test_report);
+    let report = report_with_framework(code, get_test_report);
     let def_start = code
         .find("list_users")
         .expect("expected list_users definition");
@@ -180,7 +181,7 @@ data = {}
 data.get("/users")
 #          ^
 "#;
-    let report = super::fastapi_endpoint_support::report_with_framework(code, get_test_report);
+    let report = report_with_framework(code, get_test_report);
     assert!(
         report.contains("Definition Result: None"),
         "expected no endpoint definition for dict.get(), got:\n{report}"
@@ -1462,6 +1463,55 @@ Definition Result:
     );
 }
 
+// Go-to-definition on a read after a loop goes to the value entering the loop, whether or not a
+// branch merge comes between that value's assignment and the loop.
+#[test]
+fn loop_entering_value_test() {
+    let code = r#"
+def foo(xs: list[int], c: bool) -> None:
+    x = 0
+    for i in xs:
+        if c:
+            x = i
+        x = 1
+        if c and i:
+            for k in xs:
+                x += k
+            print(x)
+#                 ^
+
+def bar(xs: list[int], c: bool) -> None:
+    x = 0
+    for i in xs:
+        if c:
+            x = i
+        x = 1
+        for k in xs:
+            x += k
+        print(x)
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 |             print(x)
+                       ^
+Definition Result:
+7 |         x = 1
+            ^
+
+22 |         print(x)
+                   ^
+Definition Result:
+19 |         x = 1
+             ^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 #[test]
 fn narrow_test_consecutive() {
     let code = r#"
@@ -1648,7 +1698,7 @@ class Foo:
 def test(o: Any) -> None:
   match o:
     case Foo(x=0): pass
-# NOTE(grievejia): The keyword case doesn't work currently because of a visitor bug in Ruff
+#            ^
     case [*args]: pass
 #          ^
     case {**kwargs}: pass
@@ -1660,6 +1710,12 @@ def test(o: Any) -> None:
     assert_eq!(
         r#"
 # main.py
+8 |     case Foo(x=0): pass
+                 ^
+Definition Result:
+4 |   x: int
+      ^
+
 10 |     case [*args]: pass
                 ^
 Definition Result:
@@ -1787,9 +1843,7 @@ Definition Result:
 
 11 |   baz(x=0)
            ^
-Definition Result:
-4 | def baz(x: int, /) -> None: pass
-        ^^^
+Definition Result: None
 "#
         .trim(),
         report.trim(),
@@ -1823,15 +1877,14 @@ Definition Result:
 
 11 |     a.bar(x=1)
                ^
-Definition Result:
-5 |     def bar(self) -> None:
-            ^^^
+Definition Result: None
 "#
         .trim(),
         report.trim(),
     );
 }
 
+/// `Foo` has no synthesized constructor, and `object.__init__` takes no keyword.
 #[test]
 fn keyword_argument_test_class_field() {
     let code = r#"
@@ -1848,9 +1901,7 @@ def test() -> None:
 # main.py
 6 |     Foo(x=1)
             ^
-Definition Result:
-3 |     x: int
-        ^
+Definition Result: None
 "#
         .trim(),
         report.trim(),
@@ -2216,6 +2267,64 @@ Definition Result:
 # import_provider.py
 
 # import_provider2.py
+"#
+        .trim(),
+        report.trim()
+    );
+}
+
+#[test]
+fn module_level_global_import_test() {
+    let code_provider: &str = r#"
+def g():
+    pass"#;
+    let code_defines: &str = r#"
+global f
+def f():
+    pass"#;
+    let code_reexports: &str = r#"
+global g
+from .provider import g
+"#;
+    let code_test: &str = r#"
+from .defines import f
+from .reexports import g
+
+x = f()
+#   ^
+y = g()
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(
+        &[
+            ("main", code_test),
+            ("defines", code_defines),
+            ("reexports", code_reexports),
+            ("provider", code_provider),
+        ],
+        get_test_report,
+    );
+    assert_eq!(
+        r#"
+# main.py
+5 | x = f()
+        ^
+Definition Result:
+3 | def f():
+        ^
+
+7 | y = g()
+        ^
+Definition Result:
+2 | def g():
+        ^
+
+
+# defines.py
+
+# reexports.py
+
+# provider.py
 "#
         .trim(),
         report.trim()

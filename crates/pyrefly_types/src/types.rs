@@ -79,6 +79,7 @@ use crate::special_form::SpecialForm;
 use crate::stdlib::Stdlib;
 use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
+use crate::type_level_dsl::ShapeDslDiagnostic;
 use crate::type_level_dsl::TypeLevelDslCall;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
@@ -233,7 +234,7 @@ impl TParams {
 
     /// The type parameters with their bounds or constraints and their defaults, separated by
     /// commas (e.g. `T: int, U = T`).
-    pub fn display_with_bounds<'a>(&'a self, env: &'a dyn TypeEnv) -> impl Display + 'a {
+    pub(crate) fn display_with_bounds<'a>(&'a self, env: &'a dyn TypeEnv) -> impl Display + 'a {
         Fmt(move |f| {
             let heap = TypeHeap::new();
             for (index, q) in self.0.iter().enumerate() {
@@ -499,7 +500,7 @@ impl TArgs {
     }
 
     /// Whether the instance carries constraints beyond its nominal type arguments.
-    pub(crate) fn has_instance_specialization(&self) -> bool {
+    pub fn has_instance_specialization(&self) -> bool {
         self.0
             .as_ref()
             .is_some_and(|inner| inner.specialization.is_some())
@@ -599,7 +600,7 @@ impl TArgs {
 
     /// Returns the number of type arguments to display, stripping trailing args
     /// that match their parameter defaults (WYSIWYG display per issue #2461).
-    pub fn display_count(&self, env: &dyn TypeEnv) -> usize {
+    pub(crate) fn display_count(&self, env: &dyn TypeEnv) -> usize {
         let mut last_non_default = 0;
         for (i, (param, arg)) in self.iter_paired().enumerate() {
             if param.default(env).is_none() || arg != &param.as_gradual_type(env) {
@@ -621,7 +622,7 @@ impl TArgs {
     /// Unions in the substituted arguments are simplified, so type arguments that differ only in
     /// the order, nesting or duplication of union members compare equal. Specialization types
     /// are substituted without that simplification.
-    pub fn substitute_with(&self, substitution: &Substitution, env: &dyn TypeEnv) -> Self {
+    pub(crate) fn substitute_with(&self, substitution: &Substitution, env: &dyn TypeEnv) -> Self {
         let Some(inner) = self.0.as_deref() else {
             return Self::default();
         };
@@ -664,24 +665,55 @@ impl TArgs {
         tparams.iter().zip(tys.iter()).collect()
     }
 
+    /// Resolve the declaration placeholders a constructor signature still contained when read.
+    /// Arguments already specialized at that point must not be substituted a second time.
+    pub fn inferred_args_substitution(&self, before: &Self) -> SmallMap<&Quantified, &Type> {
+        self.iter_paired()
+            .zip(before.as_slice())
+            .filter_map(|((param, after), before)| {
+                (matches!(before, Type::Quantified(q) if &**q == param) && before != after)
+                    .then_some((param, after))
+            })
+            .collect()
+    }
+
     pub fn substitution<'a>(&'a self) -> Substitution<'a> {
         Substitution(self.substitution_map())
     }
 
     pub fn substitute_into_mut(&self, ty: &mut Type) {
+        self.substitute_into_mut_impl(ty, None);
+    }
+
+    pub fn substitute_into_member(&self, ty: &mut Type, receiver: &Type) {
+        self.substitute_into_mut_impl(ty, Some(receiver));
+    }
+
+    fn substitute_into_mut_impl(&self, ty: &mut Type, receiver: Option<&Type>) {
         match ty {
             Type::TypeAlias(ta) | Type::UntypedAlias(ta)
                 if matches!(**ta, TypeAliasData::Ref(_)) =>
             {
-                // Repeated match because pattern guards cannot mutably borrow.
+                // An alias reference's only type payload is its stored arguments; replace them
+                // with this access's arguments for deferred substitution.
                 if let TypeAliasData::Ref(r) = &mut **ta {
                     // Store targs so they can be applied when the value is looked up.
-                    r.args = Some(self.clone().without_specialization())
+                    r.args = Some(self.clone().without_specialization());
                 } else {
-                    unreachable!("guarded by matches! above")
+                    unreachable!("guarded by matches! above");
                 }
             }
-            _ => self.substitution().substitute_into_mut(ty),
+            _ => match receiver {
+                Some(receiver) if self.as_slice().is_empty() => ty.subst_self_type_mut(receiver),
+                Some(receiver) => {
+                    let mp = self.substitution_map();
+                    ty.subst_mut_fn_with_receiver(
+                        &mut |q| mp.get(q).map(|t| (*t).clone()),
+                        receiver,
+                    );
+                }
+                None => self.substitution().substitute_into_mut(ty),
+            },
         }
     }
 
@@ -701,7 +733,7 @@ impl<'a> Substitution<'a> {
         Self(tparams.iter().zip(args).collect())
     }
 
-    pub fn substitute_into_mut(&self, ty: &mut Type) {
+    pub(crate) fn substitute_into_mut(&self, ty: &mut Type) {
         ty.subst_mut(&self.0)
     }
 
@@ -754,7 +786,7 @@ impl AnyStyle {
     /// Combine the styles of two `Any`s that flow into a single value. An error `Any` wins, so
     /// that fallout from an earlier error is never blamed on the user's explicit `Any`, and an
     /// implicit `Any` beats an explicit one for the same reason.
-    pub fn merge(self, other: Self) -> Type {
+    pub(crate) fn merge(self, other: Self) -> Type {
         match (self, other) {
             (Self::MissingImport, _) | (_, Self::MissingImport) => Type::Any(Self::MissingImport),
             (Self::Error, _) | (_, Self::Error) => Type::Any(Self::Error),
@@ -816,13 +848,6 @@ pub struct BoundMethod {
 }
 
 impl BoundMethod {
-    pub fn with_bound_object(&self, obj: Type) -> Self {
-        Self {
-            obj,
-            func: self.func.clone(),
-        }
-    }
-
     pub fn as_type(self) -> Type {
         Type::BoundMethod(Box::new(self))
     }
@@ -851,7 +876,7 @@ impl BoundMethodType {
     ///
     /// This is a display-only view: `bind_bound_method_type` in the solver performs the
     /// same strip, and additionally instantiates type parameters against the receiver.
-    pub fn strip_receiver(&self) -> Option<Self> {
+    pub(crate) fn strip_receiver(&self) -> Option<Self> {
         match self {
             Self::Function(func) => func.signature.strip_first_param().map(|signature| {
                 Self::Function(Function {
@@ -903,18 +928,6 @@ impl BoundMethodType {
                         metadata: overload.metadata.clone(),
                     })
                 }),
-        }
-    }
-
-    pub fn subst_self_type_mut(&mut self, replacement: &Type) {
-        match self {
-            Self::Function(func) => func.signature.subst_self_type_mut(replacement),
-            Self::Forall(forall) => forall.body.signature.subst_self_type_mut(replacement),
-            Self::Overload(overload) => {
-                for sig in overload.signatures.iter_mut() {
-                    sig.subst_self_type_mut(replacement)
-                }
-            }
         }
     }
 
@@ -997,13 +1010,6 @@ impl OverloadType {
             Self::Forall(forall) => {
                 Forallable::Function(forall.body.clone()).forall(forall.tparams.clone())
             }
-        }
-    }
-
-    fn subst_self_type_mut(&mut self, replacement: &Type) {
-        match self {
-            Self::Function(f) => f.signature.subst_self_type_mut(replacement),
-            Self::Forall(forall) => forall.body.signature.subst_self_type_mut(replacement),
         }
     }
 
@@ -1262,6 +1268,8 @@ pub enum Type {
     /// cannot be assigned to `type[T]`.
     /// The second field carries the metadata items (the `...` in `Annotated[T, ...]`).
     Annotated(Box<Type>, Box<[Type]>),
+    /// The runtime object produced by `Literal[...]`, wrapping its annotation type.
+    LiteralAlias(Box<Type>),
     Unpack(Box<Type>, UnpackKind),
     TypeVar(TypeVar),
     ParamSpec(ParamSpec),
@@ -1383,7 +1391,7 @@ impl Visit for Type {
             Type::Kwargs(x) => x.visit(f),
             Type::ArgsValue(x) => x.visit(f),
             Type::KwargsValue(x) => x.visit(f),
-            Type::Type(x) => x.visit(f),
+            Type::Type(x) | Type::LiteralAlias(x) => x.visit(f),
             Type::TypeForm(x) => x.visit(f),
             Type::Ellipsis | Type::Falsy | Type::Truthy => {}
             Type::Any(x) => x.visit(f),
@@ -1446,7 +1454,7 @@ impl VisitMut for Type {
             Type::Kwargs(x) => x.visit_mut(f),
             Type::ArgsValue(x) => x.visit_mut(f),
             Type::KwargsValue(x) => x.visit_mut(f),
-            Type::Type(x) => x.visit_mut(f),
+            Type::Type(x) | Type::LiteralAlias(x) => x.visit_mut(f),
             Type::TypeForm(x) => x.visit_mut(f),
             Type::Ellipsis | Type::Falsy | Type::Truthy => {}
             Type::Any(x) => x.visit_mut(f),
@@ -1462,10 +1470,6 @@ impl VisitMut for Type {
 }
 
 impl Type {
-    pub fn arc_clone(self: Arc<Self>) -> Self {
-        Arc::unwrap_or_clone(self)
-    }
-
     pub fn never() -> Self {
         Type::Never(NeverStyle::Never)
     }
@@ -1477,15 +1481,15 @@ impl Type {
         }
     }
 
-    pub fn callable(params: Vec<Param>, ret: Type) -> Self {
+    pub(crate) fn callable(params: Vec<Param>, ret: Type) -> Self {
         Type::Callable(Box::new(Callable::list(ParamList::new(params), ret)))
     }
 
-    pub fn callable_ellipsis(ret: Type) -> Self {
+    pub(crate) fn callable_ellipsis(ret: Type) -> Self {
         Type::Callable(Box::new(Callable::ellipsis(ret)))
     }
 
-    pub fn callable_param_spec(p: Type, ret: Type) -> Self {
+    pub(crate) fn callable_param_spec(p: Type, ret: Type) -> Self {
         Type::Callable(Box::new(Callable::param_spec(p, ret)))
     }
 
@@ -1628,7 +1632,11 @@ impl Type {
         }
     }
 
-    pub fn callable_concatenate(args: Box<[PrefixParam]>, param_spec: Type, ret: Type) -> Self {
+    pub(crate) fn callable_concatenate(
+        args: Box<[PrefixParam]>,
+        param_spec: Type,
+        ret: Type,
+    ) -> Self {
         Type::Callable(Box::new(Callable::concatenate(args, param_spec, ret)))
     }
 
@@ -1652,7 +1660,7 @@ impl Type {
         Type::Tuple(Tuple::unpacked(prefix, middle, suffix))
     }
 
-    pub fn any_tuple() -> Self {
+    pub(crate) fn any_tuple() -> Self {
         Self::unbounded_tuple(Type::any_implicit())
     }
 
@@ -1800,7 +1808,7 @@ impl Type {
 
     /// Recurses through type-variable positions while tracking type parameters declared by
     /// enclosing generic types.
-    pub(crate) fn recurse_with_type_parameter_scopes<'a>(
+    fn recurse_with_type_parameter_scopes<'a>(
         &'a self,
         in_scope: &mut Vec<&'a Quantified>,
         f: &mut dyn FnMut(&'a Type, &mut Vec<&'a Quantified>),
@@ -2064,31 +2072,55 @@ impl Type {
 
     /// Substitutes free quantified values while respecting `Forall` and `MapIntTuples` binders.
     pub fn subst_mut_fn(&mut self, mp: &mut dyn FnMut(&Quantified) -> Option<Type>) {
-        // We are looking up Quantified in a map, and Quantified may contain a Quantified within it.
-        // Therefore, to make sure we still get matches, work top-down (not using `transform`).
+        self.subst_mut_fn_impl(mp, None);
+    }
+
+    /// Instantiate a member's free parameters and bind its `Self` in one pass. A replacement
+    /// is already in the caller's scope: never substitute inside it again.
+    pub fn subst_mut_fn_with_receiver(
+        &mut self,
+        mp: &mut dyn FnMut(&Quantified) -> Option<Type>,
+        receiver: &Type,
+    ) {
+        self.subst_mut_fn_impl(mp, Some(receiver));
+    }
+
+    fn subst_mut_fn_impl(
+        &mut self,
+        mp: &mut dyn FnMut(&Quantified) -> Option<Type>,
+        receiver: Option<&Type>,
+    ) {
         fn f(
             ty: &mut Type,
             mp: &mut dyn FnMut(&Quantified) -> Option<Type>,
+            receiver: Option<&Type>,
             shadowed: &mut Vec<Quantified>,
         ) {
-            if let Type::Quantified(x) = ty {
-                if !shadowed.contains(x)
-                    && let Some(w) = mp(x)
-                {
-                    *ty = w;
+            match ty {
+                Type::SelfType(_) if let Some(receiver) = receiver => *ty = receiver.clone(),
+                Type::Quantified(x) => {
+                    if !shadowed.contains(x)
+                        && let Some(w) = mp(x)
+                    {
+                        *ty = w;
+                    } else if let Some(receiver) = receiver {
+                        // Keep the existing Self rules for a declaration's bounds and defaults.
+                        ty.subst_self_type_mut(receiver);
+                    }
                 }
-            } else if let Type::Forall(forall) = ty {
-                let old_len = shadowed.len();
-                shadowed.extend(forall.tparams.iter().cloned());
-                ty.recurse_mut(&mut |x| f(x, mp, shadowed));
-                shadowed.truncate(old_len);
-            } else if let Type::TypeLevelDslCall(call) = ty {
-                call.subst_parts_mut(shadowed, &mut |x, shadowed| f(x, mp, shadowed));
-            } else {
-                ty.recurse_mut(&mut |x| f(x, mp, shadowed));
+                Type::Forall(forall) => {
+                    let old_len = shadowed.len();
+                    shadowed.extend(forall.tparams.iter().cloned());
+                    ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed));
+                    shadowed.truncate(old_len);
+                }
+                Type::TypeLevelDslCall(call) => {
+                    call.subst_parts_mut(shadowed, &mut |x, shadowed| f(x, mp, receiver, shadowed));
+                }
+                _ => ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed)),
             }
         }
-        f(self, mp, &mut Vec::new());
+        f(self, mp, receiver, &mut Vec::new());
     }
 
     pub fn subst_mut(&mut self, mp: &SmallMap<&Quantified, &Type>) {
@@ -2105,13 +2137,17 @@ impl Type {
     pub fn finalize_type_level_dsl_at_boundary(
         &mut self,
         env: &dyn TypeEnv,
-    ) -> Vec<dimension::ShapeError> {
-        let mut errors = Vec::new();
+    ) -> Vec<ShapeDslDiagnostic> {
+        let mut diagnostics = Vec::new();
 
         // Nested applications are dependencies of the public application being forced here:
         // propagate the first invalid dependency upward so fallback is applied only at that
         // public result-schema boundary.
-        fn force_nested(ty: &mut Type, env: &dyn TypeEnv) -> Result<(), dimension::ShapeError> {
+        fn force_nested(
+            ty: &mut Type,
+            diagnostics: &mut Vec<ShapeDslDiagnostic>,
+            env: &dyn TypeEnv,
+        ) -> Result<(), dimension::ShapeError> {
             let Type::TypeLevelDslCall(call) = ty else {
                 match ty {
                     Type::Callable(_)
@@ -2123,7 +2159,7 @@ impl Type {
                         let mut error = None;
                         ty.recurse_mut(&mut |ty| {
                             if error.is_none() {
-                                error = force_nested(ty, env).err();
+                                error = force_nested(ty, diagnostics, env).err();
                             }
                         });
                         return match error {
@@ -2135,45 +2171,47 @@ impl Type {
             };
             fn force_call(
                 call: &mut TypeLevelDslCall,
+                diagnostics: &mut Vec<ShapeDslDiagnostic>,
                 env: &dyn TypeEnv,
             ) -> Result<Type, dimension::ShapeError> {
                 for arg in &mut call.args {
-                    force_nested(arg, env)?;
+                    force_nested(arg, diagnostics, env)?;
                 }
                 if let Some(source) = call.map_int_tuples_source_mut() {
-                    force_nested(source, env)?;
+                    force_nested(source, diagnostics, env)?;
                 }
                 call.normalize_value_arguments(env);
                 // Mapping can instantiate DSL calls from its lambda body, so the produced type
                 // must cross the same boundary as the source arguments.
-                let mut result = call.evaluate(env)?;
-                force_nested(&mut result, env)?;
+                let mut result = call.evaluate_with_diagnostics(env, Some(diagnostics))?;
+                force_nested(&mut result, diagnostics, env)?;
                 Ok(result)
             }
-            match force_call(call, env) {
+            let initial_diagnostics = diagnostics.len();
+            match force_call(call, diagnostics, env) {
                 Ok(result) => {
                     *ty = result;
                     Ok(())
                 }
                 Err(error) => {
-                    // Report only the original error if reducing a structured fallback also
-                    // encounters a failing nested call.
+                    // Report only the failure, not promotions in a failed call or its fallback.
                     let mut fallback = call.fallback();
-                    let _ = force_nested(&mut fallback, env);
+                    let _ = force_nested(&mut fallback, diagnostics, env);
+                    diagnostics.truncate(initial_diagnostics);
                     *ty = fallback;
                     Err(error)
                 }
             }
         }
 
-        fn collect_errors(
+        fn collect_diagnostics(
             ty: &mut Type,
-            errors: &mut Vec<dimension::ShapeError>,
+            diagnostics: &mut Vec<ShapeDslDiagnostic>,
             env: &dyn TypeEnv,
         ) {
             if matches!(ty, Type::TypeLevelDslCall(_)) {
-                if let Err(error) = force_nested(ty, env) {
-                    errors.push(error);
+                if let Err(error) = force_nested(ty, diagnostics, env) {
+                    diagnostics.push(ShapeDslDiagnostic::Invalid(error));
                 }
                 return;
             }
@@ -2183,11 +2221,11 @@ impl Type {
                 | Type::BoundMethod(_)
                 | Type::Overload(_)
                 | Type::Forall(_) => {}
-                _ => ty.recurse_mut(&mut |ty| collect_errors(ty, errors, env)),
+                _ => ty.recurse_mut(&mut |ty| collect_diagnostics(ty, diagnostics, env)),
             }
         }
-        collect_errors(self, &mut errors, env);
-        errors
+        collect_diagnostics(self, &mut diagnostics, env);
+        diagnostics
     }
 
     pub fn subst_self_special_form_mut(&mut self, self_type: &Type) {
@@ -2681,7 +2719,7 @@ impl Type {
 
     /// For an intersection of a type and a truthiness marker, the type users see: the type without
     /// the marker. For any other type, the type itself.
-    pub fn ignoring_truthiness_marker(&self) -> &Type {
+    pub(crate) fn ignoring_truthiness_marker(&self) -> &Type {
         if let Type::Intersect(x) = self
             && let [a, b] = x.0.as_slice()
         {
@@ -2729,7 +2767,7 @@ impl Type {
     }
 
     /// Extract the literal value from a `Int::Literal`, if this is one.
-    pub fn as_shape_literal(&self) -> Option<i64> {
+    pub(crate) fn as_shape_literal(&self) -> Option<i64> {
         match self {
             Type::Int(Int::Literal(n)) => Some(*n),
             _ => None,
@@ -2807,7 +2845,9 @@ impl Type {
             Type::Literal(lit) if let Lit::Int(x) = &lit.value => Some(x.as_bool()),
             Type::Literal(lit) if let Lit::Bytes(x) = &lit.value => Some(!x.is_empty()),
             Type::Literal(lit) if let Lit::Str(x) = &lit.value => Some(!x.is_empty()),
-            Type::SpecializedClassDef(_) | Type::Type(_) | Type::Truthy => Some(true),
+            Type::SpecializedClassDef(_) | Type::Type(_) | Type::LiteralAlias(_) | Type::Truthy => {
+                Some(true)
+            }
             Type::None | Type::Falsy => Some(false),
             Type::Sentinel(_) => Some(true),
             Type::Tuple(Tuple::Concrete(elements)) => Some(!elements.is_empty()),
@@ -2901,6 +2941,7 @@ impl Type {
             | Type::TypeGuard(_)
             | Type::TypeIs(_)
             | Type::Annotated(_, _)
+            | Type::LiteralAlias(_)
             | Type::Unpack(..)
             | Type::TypeVar(_)
             | Type::ParamSpec(_)
@@ -3071,6 +3112,7 @@ mod tests {
     use crate::shaped_array::IntTuple;
     use crate::test_type_env::TestTypeEnv;
     use crate::test_type_env::test_module_key;
+    use crate::type_level_dsl::ShapeDslDiagnostic;
     use crate::type_level_dsl::TypeLevelDslCall;
     use crate::type_var::PreInferenceVariance;
     use crate::type_var::Restriction;
@@ -3214,7 +3256,10 @@ mod tests {
 
         let errors = result.finalize_type_level_dsl_at_boundary(&TestTypeEnv::new());
 
-        assert!(matches!(errors.as_slice(), [ShapeError::BadIndex { .. }]));
+        assert!(matches!(
+            errors.as_slice(),
+            [ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { .. })]
+        ));
         assert_eq!(
             result,
             IntTuple::shapeless().to_shape_arg_type(),

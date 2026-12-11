@@ -27,17 +27,28 @@ use std::cmp::max;
 
 use itertools::Either;
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::callable::ArgCount;
 use pyrefly_types::callable::ArgCounts;
+use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::ParamOverlay;
-use pyrefly_types::dimension::ShapeError;
+use pyrefly_types::callable::Params;
 use pyrefly_types::display::TypeDisplayContext;
+use pyrefly_types::function::FuncMetadata;
+use pyrefly_types::function::Function;
+use pyrefly_types::function::FunctionKind;
+use pyrefly_types::function::UnresolvedImports;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
 use pyrefly_types::type_output::DisplayOutput;
 use pyrefly_types::type_output::TypeOutput;
-use pyrefly_types::types::TArgs;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::Type;
+use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::Fmt;
 use pyrefly_util::display::count;
@@ -54,17 +65,16 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers::OverloadTrace;
 use crate::alt::answers::TraceReceiver;
 use crate::alt::answers_solver::AnswersSolver;
+use crate::alt::call::ConstructorTArgs;
 use crate::alt::call::TargetWithTParams;
 use crate::alt::callable::ArgMap;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
-use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::callable::contains_argument_bindings;
 use crate::alt::expr::TypeOrExpr;
 use crate::alt::unwrap::HintRef;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::error::ContextManagerKind;
@@ -72,17 +82,6 @@ use crate::error::error::ErrorQuickFix;
 use crate::solver::solver::ArgumentKey;
 use crate::solver::solver::OverloadTable;
 use crate::solver::solver::TypeVarSpecializationError;
-use crate::types::callable::Callable;
-use crate::types::callable::Params;
-use crate::types::function::FuncMetadata;
-use crate::types::function::Function;
-use crate::types::function::FunctionKind;
-use crate::types::function::UnresolvedImports;
-use crate::types::literal::Lit;
-use crate::types::quantified::Quantified;
-use crate::types::type_var::Restriction;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
 /// Receiver handling at the overload-matching boundary.
 pub(crate) enum OverloadReceiver {
@@ -95,12 +94,12 @@ pub(crate) enum OverloadReceiver {
 struct CalledOverload<'f> {
     func: &'f TargetWithTParams<Function>,
     res: Type,
-    ctor_targs: Option<TArgs>,
+    ctor_targs: Option<ConstructorTArgs>,
     table: OverloadTable,
     arg_errors: ErrorCollector,
     call_errors: ErrorCollector,
     specialization_errors: Vec<TypeVarSpecializationError>,
-    return_type_errors: Vec<ReturnTypeResolutionError>,
+    return_type_errors: Vec<ShapeDslDiagnostic>,
     defaults_used: SmallSet<Quantified>,
     /// Maps each argument's position to the parameter it was matched against.
     argmap: ArgMap,
@@ -121,7 +120,7 @@ impl CalledOverload<'_> {
 }
 
 /// Performs argument type expansion for arguments to an overloaded function.
-pub struct ArgsExpander<'a, Ans: LookupAnswer> {
+pub(crate) struct ArgsExpander<'a, Ans: LookupAnswer> {
     /// The index of the next argument to expand. Left is positional args; right, keyword args.
     idx: Either<usize, usize>,
     /// Current argument lists.
@@ -134,7 +133,7 @@ pub struct ArgsExpander<'a, Ans: LookupAnswer> {
 impl<'a, Ans: LookupAnswer> ArgsExpander<'a, Ans> {
     const GAS: usize = 100;
 
-    pub fn new(
+    pub(crate) fn new(
         posargs: Vec<CallArg<'a>>,
         keywords: Vec<CallKeyword<'a>>,
         solver: &'a AnswersSolver<'a, 'a, Ans>,
@@ -152,7 +151,7 @@ impl<'a, Ans: LookupAnswer> ArgsExpander<'a, Ans> {
     }
 
     /// Expand the next argument and return the expanded argument lists.
-    pub fn expand(
+    pub(crate) fn expand(
         &mut self,
         errors: &ErrorCollector,
         owner: &'a Owner<Type>,
@@ -304,11 +303,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         overload_table: &OverloadTable,
         t: Type,
-    ) -> (Type, Vec<ShapeError>) {
+    ) -> (Type, Vec<ShapeDslDiagnostic>) {
         let per_row = self.solver().per_row(overload_table, || {
             self.solver().for_return_boundary(t.clone(), self)
         });
-        let type_level_dsl_errors = if per_row.len() == 1 {
+        let shape_diagnostics = if per_row.len() == 1 {
             per_row.first().1.clone()
         } else {
             Vec::new()
@@ -316,7 +315,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let per_row = per_row.mapped(|(result, _)| result);
         (
             self.combine_overload_results(per_row, overload_table),
-            type_level_dsl_errors,
+            shape_diagnostics,
         )
     }
 
@@ -356,7 +355,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
         // If we're constructing a class, its type arguments. A successful call will fill these in.
-        ctor_targs: Option<&mut TArgs>,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> (Type, Callable, OverloadTable, ArgMap) {
         let (self_obj, trace_receiver) = match receiver {
             OverloadReceiver::None => (None, TraceReceiver::Unknown),
@@ -689,7 +688,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Read and combine the branches of an overloaded value, dropping branches that don't apply.
-    pub fn read_overloaded_branches(
+    pub(crate) fn read_overloaded_branches(
         &self,
         branches: &Vec1<Type>,
         errors: &ErrorCollector,
@@ -980,7 +979,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         arguments_range: TextRange,
         errors: &ErrorCollector,
         hint: Option<HintRef>,
-        ctor_targs: &Option<&mut TArgs>,
+        ctor_targs: &Option<&mut ConstructorTArgs>,
     ) -> (CalledOverload<'c>, bool) {
         // Collect placeholder vars so we can save/restore them around each overload evaluation. This
         // prevents premature pinning of vars on failed overload calls.
@@ -1288,7 +1287,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         arguments_range: TextRange,
         hint: Option<HintRef>,
         contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
-        ctor_targs: &Option<&mut TArgs>,
+        ctor_targs: &Option<&mut ConstructorTArgs>,
     ) -> CalledOverload<'c> {
         // Create a copy of the class type arguments (if any) that should be filled in by this call.
         // The `callable_infer` call below will fill in this copy with the type arguments set

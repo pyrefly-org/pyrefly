@@ -9,6 +9,7 @@ use std::mem;
 use std::sync::Arc;
 
 use dupe::Dupe as _;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::DocRanges;
@@ -16,6 +17,13 @@ use pyrefly_python::keywords::is_valid_identifier;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::qname::QName;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::class::ClassDef;
+use pyrefly_types::class::ClassDefId;
+use pyrefly_types::class::ClassFieldProperties;
+use pyrefly_types::class::ClassFields;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::TParamOwner;
+use pyrefly_types::types::AnyStyle;
 use pyrefly_util::prelude::SliceExt;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprDict;
@@ -89,19 +97,11 @@ use crate::binding::scope::ClassIndices;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::Scope;
 use crate::binding::shape_type::ShapeDeclarationOwner;
-use crate::config::error_kind::ErrorKind;
 use crate::export::deprecation::parse_deprecation;
 use crate::export::doc_ranges::class_doc_ranges;
 use crate::export::doc_ranges::function_doc_ranges;
 use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
-use crate::types::class::ClassDef;
-use crate::types::class::ClassDefId;
-use crate::types::class::ClassFieldProperties;
-use crate::types::class::ClassFields;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::TParamOwner;
-use crate::types::types::AnyStyle;
 
 enum IllegalIdentifierHandling {
     Error,
@@ -247,7 +247,7 @@ impl<'a> BindingsBuilder<'a> {
         synthesized_base_classes
     }
 
-    pub fn class_def(&mut self, mut x: StmtClassDef, parent: &NestingContext) {
+    pub(crate) fn class_def(&mut self, mut x: StmtClassDef, parent: &NestingContext) {
         // See the matching comment in `function_def`: a nameless class comes from
         // parse-error recovery and defines nothing, but its decorators still do.
         if x.name.id.is_empty() {
@@ -700,7 +700,6 @@ impl<'a> BindingsBuilder<'a> {
             self.insert_binding(
                 KeyTParams(class_indices.def_index),
                 BindingTParams {
-                    class_idx: class_indices.class_idx,
                     name: x.name.clone(),
                     scoped_type_params: mem::take(&mut x.type_params),
                     generic_bases: bases
@@ -780,7 +779,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Extracts the documentation of each field, keyed by the field's range.
-    pub fn extract_field_docstrings(body: &[Stmt]) -> SmallMap<TextRange, DocRanges> {
+    pub(crate) fn extract_field_docstrings(body: &[Stmt]) -> SmallMap<TextRange, DocRanges> {
         let mut field_docstrings = SmallMap::new();
         let mut first_function_ranges = SmallMap::new();
 
@@ -1070,7 +1069,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Like `bind_unread_argument`, for the keyword arguments of a functional
     /// class definition that reads none of them.
-    pub(crate) fn bind_unread_keywords(&mut self, keywords: &mut [Keyword]) {
+    fn bind_unread_keywords(&mut self, keywords: &mut [Keyword]) {
         for kw in keywords.iter_mut() {
             self.bind_unread_argument(&mut kw.value);
         }
@@ -1330,7 +1329,7 @@ impl<'a> BindingsBuilder<'a> {
         );
     }
 
-    pub fn synthesize_enum_def(
+    pub(crate) fn synthesize_enum_def(
         &mut self,
         name: &ExprName,
         parent: &NestingContext,
@@ -1452,7 +1451,7 @@ impl<'a> BindingsBuilder<'a> {
 
     // This functional form supports renaming illegal identifiers and specifying defaults
     // but cannot specify the type of each element
-    pub fn synthesize_collections_named_tuple_def(
+    pub(crate) fn synthesize_collections_named_tuple_def(
         &mut self,
         class_name: Identifier,
         parent: &NestingContext,
@@ -1562,7 +1561,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     // This functional form allows specifying types for each element, but not default values
-    pub fn synthesize_typing_named_tuple_def(
+    pub(crate) fn synthesize_typing_named_tuple_def(
         &mut self,
         class_name: Identifier,
         parent: &NestingContext,
@@ -1616,7 +1615,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     // Synthesize a class definition for NewType
-    pub fn synthesize_typing_new_type(
+    pub(crate) fn synthesize_typing_new_type(
         &mut self,
         name: &ExprName,
         parent: &NestingContext,
@@ -1661,7 +1660,7 @@ impl<'a> BindingsBuilder<'a> {
         );
     }
 
-    pub fn synthesize_typed_dict_def(
+    pub(crate) fn synthesize_typed_dict_def(
         &mut self,
         name: &ExprName,
         parent: &NestingContext,
@@ -1763,7 +1762,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     // Check that the variable name in a functional class definition matches the first argument string
-    pub fn check_functional_definition_name(
+    pub(crate) fn check_functional_definition_name(
         &mut self,
         name: &Name,
         arg: &Expr,

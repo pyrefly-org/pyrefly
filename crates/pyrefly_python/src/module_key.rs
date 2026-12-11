@@ -81,14 +81,6 @@ impl ModuleKey {
     }
 }
 
-impl ExactModuleKey {
-    /// The `ModuleKey` of this module, whose `name` and `path` are the ones this key was created
-    /// with.
-    pub fn key(self) -> ModuleKey {
-        ModuleKey(self.0)
-    }
-}
-
 /// The interned hash, which covers only what `eq` compares (see `ModuleIdentity`).
 impl Hash for ModuleKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -119,6 +111,26 @@ impl Ord for ModuleKey {
         self.name()
             .cmp(&other.name())
             .then_with(|| self.path().to_key_eq().cmp(&other.path().to_key_eq()))
+    }
+}
+
+impl PartialOrd for ExactModuleKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Orders by name and then by exact path, which is the same in every run. Unlike `ModuleKey`, the
+/// in-memory and on-disk versions of a file are ordered apart.
+impl Ord for ExactModuleKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.0 == other.0 {
+            return Ordering::Equal;
+        }
+        let (this, other) = (self.0.deref_static(), other.0.deref_static());
+        this.name
+            .cmp(&other.name)
+            .then_with(|| this.path.cmp(&other.path))
     }
 }
 
@@ -178,6 +190,7 @@ mod tests {
         // The same module, but two modules to look up.
         assert_eq!(disk, memory);
         assert_ne!(disk.exact(), memory.exact());
+        assert_ne!(disk.exact().cmp(&memory.exact()), Ordering::Equal);
         assert_eq!(
             disk.exact(),
             ModuleKey::new(name, &ModulePath::filesystem(PathBuf::from("a/foo.py"))).exact()

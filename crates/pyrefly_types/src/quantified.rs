@@ -6,6 +6,7 @@
  */
 
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Display;
 use std::hash::Hash;
@@ -71,7 +72,7 @@ impl TypeOrd for TParamDecl {}
 
 impl TParamDecl {
     /// The variance that the declaration declares, or invariance if it declares none.
-    pub fn variance<E: TypeEnv + ?Sized>(&self, env: &E) -> PreInferenceVariance {
+    pub(crate) fn variance<E: TypeEnv + ?Sized>(&self, env: &E) -> PreInferenceVariance {
         if self.has_variance {
             env.declared_variance(self)
         } else {
@@ -80,7 +81,7 @@ impl TParamDecl {
     }
 
     /// The bound or constraints that the declaration writes.
-    pub fn restriction<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> &'a Restriction {
+    pub(crate) fn restriction<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> &'a Restriction {
         if self.restriction_kind.is_restricted() {
             env.declared_restriction(self)
         } else {
@@ -90,7 +91,7 @@ impl TParamDecl {
 
     /// The domain of the declaration's `Flag` bound, if it writes a valid one. A declaration
     /// without a `Flag` bound needs no lookup.
-    pub fn flag_domain<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<FlagDomain> {
+    pub(crate) fn flag_domain<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<FlagDomain> {
         if self.restriction_kind == RestrictionKind::Flag {
             self.restriction(env).flag_domain()
         } else {
@@ -151,7 +152,7 @@ impl QuantifiedOrigin {
     }
 
     /// Whether the quantified is a receiver, whose bound it stores.
-    pub fn is_receiver(&self) -> bool {
+    fn is_receiver(&self) -> bool {
         matches!(
             self,
             Self::SelfOf | Self::UnboundMethodSelf | Self::MethodReceiver
@@ -314,10 +315,10 @@ pub struct Quantified {
     variance: PreInferenceVariance,
     /// Qualified owner, e.g. `"mod.func"`, set for function type params to enable
     /// disambiguation in display (e.g. `T@mod.func`).
-    pub owner: Option<Name>,
+    pub(crate) owner: Option<Name>,
     /// Set when this must either be declared by an enclosing callable or replaced with its
     /// gradual fallback at a type boundary.
-    pub needs_finalization: bool,
+    pub(crate) needs_finalization: bool,
 }
 
 impl Quantified {
@@ -436,7 +437,11 @@ impl Display for QuantifiedIdentity {
 /// Type variables order as classes do: by name, then by module, then by the path of their
 /// declarations (see `cmp_defs`), and two copies of one declaration by kind. Ids are not
 /// compared.
-pub fn cmp_type_var_likes(x: &dyn TypeVarLike, y: &dyn TypeVarLike, env: &dyn TypeEnv) -> Ordering {
+pub(crate) fn cmp_type_var_likes(
+    x: &dyn TypeVarLike,
+    y: &dyn TypeVarLike,
+    env: &dyn TypeEnv,
+) -> Ordering {
     let (x_decl, y_decl) = (x.decl(), y.decl());
     if (x_decl.module, x_decl.id) == (y_decl.module, y_decl.id) {
         return x.kind().cmp(&y.kind());
@@ -586,7 +591,7 @@ impl Quantified {
 
     /// Display this type parameter with its bounds/constraints and `default`, in the format used
     /// for type parameter lists (e.g. `T: int = str`).
-    pub fn display_with_bounds<'a>(
+    pub(crate) fn display_with_bounds<'a>(
         &'a self,
         default: Option<&'a Type>,
         env: &'a dyn TypeEnv,
@@ -617,10 +622,6 @@ impl Quantified {
 
     pub fn variance(&self) -> PreInferenceVariance {
         self.variance
-    }
-
-    pub fn name_in<'a, E: TypeEnv + ?Sized>(&'a self, _env: &'a E) -> &'a Name {
-        &self.name
     }
 
     /// The bound or constraints of this type parameter.
@@ -724,10 +725,6 @@ impl Quantified {
         }
     }
 
-    pub fn variance_in<E: TypeEnv + ?Sized>(&self, _env: &E) -> PreInferenceVariance {
-        self.variance
-    }
-
     pub fn is_type_var(&self) -> bool {
         matches!(self.kind, QuantifiedKind::TypeVar | QuantifiedKind::IntVar)
     }
@@ -763,16 +760,35 @@ impl Quantified {
     /// being replaced. A legacy default can name its own type variable or one whose default names
     /// it back (`T = TypeVar("T", default=list["T"])`), so a type variable whose default is being
     /// replaced gets the gradual form of its kind rather than its default again.
-    pub(crate) fn gradual_type_of_default<E: TypeEnv + ?Sized>(
+    fn gradual_type_of_default<E: TypeEnv + ?Sized>(
         kind: QuantifiedKind,
         default: Option<&Type>,
         expanding: &mut Vec<TParamDecl>,
         env: &E,
     ) -> Type {
+        Self::try_gradual_type_of_default(kind, default, expanding, env, 0, &mut |_, depth| {
+            Ok::<_, Infallible>(depth)
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    fn try_gradual_type_of_default<E: TypeEnv + ?Sized, Limit>(
+        kind: QuantifiedKind,
+        default: Option<&Type>,
+        expanding: &mut Vec<TParamDecl>,
+        env: &E,
+        depth: usize,
+        before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
+    ) -> Result<Type, Limit> {
+        let child_depth = before_copy(default, depth)? + 1;
         let Some(default) = default else {
-            return kind.empty_value();
+            return Ok(kind.empty_value());
         };
-        default.clone().transform(&mut |ty| {
+        let mut result = Ok(());
+        let ty = default.clone().transform(&mut |ty| {
+            if result.is_err() {
+                return;
+            }
             let (kind, decl) = match ty {
                 Type::TypeVar(t) => (QuantifiedKind::TypeVar, *t.decl()),
                 Type::TypeVarTuple(t) => (QuantifiedKind::TypeVarTuple, *t.decl()),
@@ -784,31 +800,73 @@ impl Quantified {
                     | QuantifiedOrigin::ScopedLegacy(decl)
                     | QuantifiedOrigin::InferredLegacy(decl) => (q.kind(), *decl),
                     _ => {
-                        *ty = q.as_gradual_type(env);
+                        match q.try_as_gradual_type_at_depth(env, child_depth, before_copy) {
+                            Ok(gradual) => *ty = gradual,
+                            Err(limit) => result = Err(limit),
+                        }
                         return;
                     }
                 },
                 _ => return,
             };
-            *ty = if expanding.contains(&decl) {
-                kind.empty_value()
+            let replacement = if expanding.contains(&decl) {
+                before_copy(None, child_depth).map(|_| kind.empty_value())
             } else {
                 expanding.push(decl);
-                let gradual =
-                    Self::gradual_type_of_default(kind, decl.default(env), expanding, env);
+                let gradual = Self::try_gradual_type_of_default(
+                    kind,
+                    decl.default(env),
+                    expanding,
+                    env,
+                    child_depth,
+                    before_copy,
+                );
                 expanding.pop();
                 gradual
             };
-        })
+            match replacement {
+                Ok(gradual) => *ty = gradual,
+                Err(limit) => result = Err(limit),
+            }
+        });
+        result.map(|()| ty)
     }
 
     pub fn as_gradual_type<E: TypeEnv + ?Sized>(&self, env: &E) -> Type {
+        self.try_as_gradual_type(env, &mut |_, depth| Ok::<_, Infallible>(depth))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Compute the ordinary gradual argument, giving the caller a chance to
+    /// bound every borrowed default before it is copied. `before_copy` returns
+    /// the deepest position in the copied default for checking nested defaults.
+    pub fn try_as_gradual_type<E: TypeEnv + ?Sized, Limit>(
+        &self,
+        env: &E,
+        before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
+    ) -> Result<Type, Limit> {
+        self.try_as_gradual_type_at_depth(env, 0, before_copy)
+    }
+
+    fn try_as_gradual_type_at_depth<E: TypeEnv + ?Sized, Limit>(
+        &self,
+        env: &E,
+        depth: usize,
+        before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
+    ) -> Result<Type, Limit> {
         let mut expanding = match &self.identity.origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => vec![*decl],
             _ => Vec::new(),
         };
-        Self::gradual_type_of_default(self.kind(), self.default(env), &mut expanding, env)
+        Self::try_gradual_type_of_default(
+            self.kind(),
+            self.default(env),
+            &mut expanding,
+            env,
+            depth,
+            before_copy,
+        )
     }
 }

@@ -54,23 +54,23 @@ impl Require {
         }
     }
 
-    pub fn compute_errors(self) -> bool {
+    pub(crate) fn compute_errors(self) -> bool {
         self >= Require::Errors
     }
 
-    pub fn keep_index(self) -> bool {
+    pub(crate) fn keep_index(self) -> bool {
         self >= Require::Indexing
     }
 
-    pub fn keep_answers_trace(self) -> bool {
+    pub(crate) fn keep_answers_trace(self) -> bool {
         self >= Require::Everything
     }
 
-    pub fn keep_ast(self) -> bool {
+    pub(crate) fn keep_ast(self) -> bool {
         self >= Require::Everything
     }
 
-    pub fn keep_answers(self) -> bool {
+    pub(crate) fn keep_answers(self) -> bool {
         self >= Require::Everything
     }
 }
@@ -78,20 +78,20 @@ impl Require {
 /// Atomic version of `Require` for lock-free access across threads.
 /// Uses `AtomicU8` internally with the same encoding as `Require::to_u8`.
 #[derive(Debug)]
-pub struct AtomicRequire(AtomicU8);
+pub(crate) struct AtomicRequire(AtomicU8);
 
 impl AtomicRequire {
-    pub fn new(require: Require) -> Self {
+    pub(crate) fn new(require: Require) -> Self {
         Self(AtomicU8::new(require.to_u8()))
     }
 
-    pub fn load(&self) -> Require {
+    pub(crate) fn load(&self) -> Require {
         Require::from_u8(self.0.load(Ordering::Acquire))
     }
 
     /// Try to increase the require level. Returns true if the level was
     /// actually increased (the new level is strictly greater than the old).
-    pub fn increase(&self, require: Require) -> bool {
+    pub(crate) fn increase(&self, require: Require) -> bool {
         let new_val = require.to_u8();
         let mut old_val = self.0.load(Ordering::Acquire);
         loop {

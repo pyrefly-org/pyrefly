@@ -19,13 +19,13 @@ use pyrefly_derive::TypeOrd;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 
-use super::FlagDomain;
-use super::Restriction;
-use super::RestrictionKind;
 use crate::env::TypeEnv;
 use crate::heap::TypeHeap;
 use crate::shape_index::lower_index_type;
 use crate::stdlib::Stdlib;
+use crate::type_var::Restriction;
+use crate::type_var::RestrictionKind;
+use crate::type_var::flag::FlagDomain;
 use crate::types::Type;
 
 /// A type-parameter restriction whose inference policy belongs to the experimental shape system.
@@ -42,15 +42,15 @@ enum ShapeExtensionRestrictionKind {
 }
 
 impl ShapeExtensionRestriction {
-    pub(super) fn flag(domain: FlagDomain) -> Self {
+    fn flag(domain: FlagDomain) -> Self {
         Self(ShapeExtensionRestrictionKind::Flag(domain))
     }
 
-    pub(super) fn index() -> Self {
+    fn index() -> Self {
         Self(ShapeExtensionRestrictionKind::Index)
     }
 
-    pub(super) fn named_ints() -> Self {
+    fn named_ints() -> Self {
         Self(ShapeExtensionRestrictionKind::NamedInts)
     }
 
@@ -161,7 +161,7 @@ impl Restriction {
     }
 
     /// The kind of this restriction.
-    pub fn kind(&self) -> RestrictionKind {
+    pub(crate) fn kind(&self) -> RestrictionKind {
         match self {
             Self::Unrestricted => RestrictionKind::Unrestricted,
             Self::Bound(_) | Self::Constraints(_) => RestrictionKind::Ordinary,
@@ -191,7 +191,7 @@ impl Restriction {
     }
 
     /// Whether this restriction needs one direct runtime parameter as its specialization source.
-    pub fn uses_direct_value_source(&self) -> bool {
+    pub(crate) fn uses_direct_value_source(&self) -> bool {
         matches!(self, Self::ShapeExtension(extension) if extension.uses_direct_value_source())
     }
 }

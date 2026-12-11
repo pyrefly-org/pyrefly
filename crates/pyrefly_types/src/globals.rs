@@ -17,9 +17,9 @@ use std::iter;
 
 use ruff_python_ast::name::Name;
 
-use super::heap::TypeHeap;
-use super::stdlib::Stdlib;
-use super::types::Type;
+use crate::heap::TypeHeap;
+use crate::stdlib::Stdlib;
+use crate::types::Type;
 
 #[derive(Debug, Clone)]
 pub struct ImplicitGlobal {
@@ -77,7 +77,7 @@ impl ImplicitGlobal {
         (self.ty)(stdlib, heap)
     }
 
-    pub fn doc(has_docstring: bool) -> Self {
+    pub(crate) fn doc(has_docstring: bool) -> Self {
         if has_docstring {
             Self::new("__doc__", |stdlib, _| stdlib.str().clone().to_type())
         } else {

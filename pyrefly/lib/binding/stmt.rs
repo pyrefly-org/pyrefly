@@ -5,7 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::mem;
+
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::keywords::is_reserved_keyword;
@@ -14,10 +17,18 @@ use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::qname::QName;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::alias::resolve_typeshed_alias;
 use pyrefly_types::declaration::DeclarationId;
 use pyrefly_types::declaration::DeclarationKind;
 use pyrefly_types::declaration::DeclarationRow;
+use pyrefly_types::facet::UnresolvedFacetKind;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::TParamDecl;
+use pyrefly_types::quantified::TParamOwner;
+use pyrefly_types::special_form::SpecialForm;
 use pyrefly_types::type_var::RestrictionKind;
+use pyrefly_types::types::AnyStyle;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::AtomicNodeIndex;
 use ruff_python_ast::ExceptHandler;
@@ -67,6 +78,7 @@ use crate::binding::binding::ExhaustiveBinding;
 use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::ExprOrBinding;
 use crate::binding::binding::GateCondition;
+use crate::binding::binding::ImportAlias;
 use crate::binding::binding::ImportBinding;
 use crate::binding::binding::ImportFallback;
 use crate::binding::binding::IsAsync;
@@ -106,24 +118,16 @@ use crate::binding::scope::LoopExit;
 use crate::binding::scope::Scope;
 use crate::binding::scope::SelfAttrAssignTarget;
 use crate::binding::scope::TerminationKind;
-use crate::config::error_kind::ErrorKind;
+use crate::binding::scope::TestPath;
 use crate::export::definitions::Definitions;
 use crate::export::definitions::MutableCaptureKind;
 use crate::export::special::SpecialExport;
 use crate::state::loader::FindingOrError;
-use crate::types::alias::resolve_typeshed_alias;
-use crate::types::facet::UnresolvedFacetKind;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::TParamDecl;
-use crate::types::quantified::TParamOwner;
-use crate::types::special_form::SpecialForm;
-use crate::types::types::AnyStyle;
 
 /// Special import function names. These are runtime functions that dynamically import
 /// thrift types or other Python modules. We recognize them so we can synthesize
 /// equivalent import bindings for type checking.
-pub(crate) const SPECIAL_IMPORT_FUNCTIONS: &[&str] = &[
+const SPECIAL_IMPORT_FUNCTIONS: &[&str] = &[
     "import_thrift",
     "importThrift",
     "import_python",
@@ -265,7 +269,7 @@ fn pattern_may_raise(x: &Pattern) -> bool {
 /// the enclosing scope with the same name an eager key that collapses to a `Forward`. A walrus
 /// target in a comprehension binds in the enclosing scope, so it is a real write.
 #[derive(Default)]
-pub struct LoopMentions {
+pub(crate) struct LoopMentions {
     /// The names of the loops being walked, innermost last.
     open: Vec<SmallSet<Name>>,
     /// The names of the loops walked, by loop range.
@@ -285,7 +289,11 @@ impl LoopMentions {
 
     /// The names the loop `range` mentions, walking `walk_loop` for it unless the walk of an
     /// enclosing loop already found them.
-    pub fn take(&mut self, range: TextRange, walk: impl FnOnce(&mut Self)) -> SmallSet<Name> {
+    pub(crate) fn take(
+        &mut self,
+        range: TextRange,
+        walk: impl FnOnce(&mut Self),
+    ) -> SmallSet<Name> {
         if let Some(names) = self.walked.remove(&range) {
             return names;
         }
@@ -295,7 +303,7 @@ impl LoopMentions {
             .expect("walking a loop finds its names")
     }
 
-    pub fn walk_for(&mut self, x: &StmtFor) {
+    fn walk_for(&mut self, x: &StmtFor) {
         // The header's names count for the enclosing loops, whose code contains it, but not for
         // this loop. The iterable is evaluated once, before the first iteration, so no iteration
         // changes what it reads. The targets are rebound at the start of every iteration, so
@@ -310,7 +318,7 @@ impl LoopMentions {
         });
     }
 
-    pub fn walk_while(&mut self, x: &StmtWhile) {
+    fn walk_while(&mut self, x: &StmtWhile) {
         self.walk_loop(x.range, |this| {
             this.visit_expr(&x.test);
             this.visit_body(&x.body);
@@ -428,34 +436,22 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    /// Bind a condition that `BindingExpect::Bool` checks. The returned link owns any lambda in the
-    /// condition, and solving it solves the check. Pass it to `insert_bool_condition`.
-    pub(crate) fn bind_bool_condition(&mut self, test: &mut Expr) -> CurrentIdx {
-        let link = self.declare_current_idx(Key::UsageLink(test.range()));
-        self.ensure_expr(test, &mut Usage::Condition(link.idx()));
-        link
-    }
-
     pub(crate) fn insert_bool_condition(&mut self, link: CurrentIdx, test: Expr) {
         let idx = self.insert_binding(KeyExpect::Bool(test.range()), BindingExpect::Bool(test));
         self.insert_binding_current(link, Binding::UsageLink(LinkedKey::Expect(idx)));
     }
 
     fn assert(&mut self, assert_range: TextRange, mut test: Expr, msg: Option<Expr>) {
-        let test_link = self.bind_bool_condition(&mut test);
-        let narrow_ops = NarrowOps::from_expr(self, Some(&test));
+        let test_link = self.declare_current_idx(Key::UsageLink(test.range()));
+        let bound = self.bind_test(&mut test, &mut Usage::Condition(test_link.idx()));
         let static_test = self.sys_info.evaluate_bool(&test);
         let idx = self.insert_binding(KeyExpect::Bool(test.range()), BindingExpect::Assert(test));
         self.insert_binding_current(test_link, Binding::UsageLink(LinkedKey::Expect(idx)));
+        // The message is evaluated on the path on which the test is false, and the assertion
+        // continues on the one on which it is true.
         if let Some(mut msg_expr) = msg {
-            let mut base = self.scopes.clone_current_flow();
-            // Negate the narrowing of the test expression when typechecking
-            // the error message, since we know the assertion was false
-            let negated_narrow_ops = narrow_ops.negate();
-            self.bind_narrow_ops(
-                &negated_narrow_ops,
-                NarrowUseLocation::Span(msg_expr.range()),
-            );
+            let checkpoint = self.scopes.checkpoint();
+            self.write_test_path(&bound.false_path, NarrowUseLocation::Span(msg_expr.range()));
             let mut msg = self.declare_current_idx(Key::UsageLink(msg_expr.range()));
             self.ensure_expr(&mut msg_expr, msg.usage());
             let idx = self.insert_binding(
@@ -463,9 +459,9 @@ impl<'a> BindingsBuilder<'a> {
                 BindingExpect::TypeCheckExpr(msg_expr),
             );
             self.insert_binding_current(msg, Binding::UsageLink(LinkedKey::Expect(idx)));
-            self.scopes.swap_current_flow_with(&mut base);
+            self.scopes.restore(checkpoint);
         };
-        self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(assert_range));
+        self.write_test_path(&bound.true_path, NarrowUseLocation::Span(assert_range));
         if let Some(false) = static_test {
             self.scopes
                 .mark_flow_termination(TerminationKind::StaticTest);
@@ -507,7 +503,7 @@ impl<'a> BindingsBuilder<'a> {
                             Binding::Import(Box::new(ImportBinding {
                                 module: m,
                                 name: name.into_key().clone(),
-                                original_name_range: None,
+                                alias: ImportAlias::NoAlias,
                                 check_deprecated: None,
                                 fallback: None,
                             }))
@@ -557,9 +553,9 @@ impl<'a> BindingsBuilder<'a> {
                         Binding::Import(Box::new(ImportBinding {
                             module: m,
                             name: name.clone(),
-                            original_name_range: None,
+                            alias: ImportAlias::NoAlias,
                             check_deprecated: Some(range),
-                            fallback: Some(self.import_fallback(range, &name)),
+                            fallback: Some(self.import_fallback(range, &name, false)),
                         }))
                     } else {
                         Binding::Any(AnyStyle::Implicit)
@@ -1079,7 +1075,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Bind the annotation in an `AnnAssign`
-    pub fn bind_annotation(
+    fn bind_annotation(
         &mut self,
         name: &Identifier,
         annotation: &mut Expr,
@@ -1193,7 +1189,7 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Evaluate the statements and update the bindings.
     /// Every statement should end up in the bindings, perhaps with a location that is never used.
-    pub fn stmt(&mut self, x: Stmt, parent: &NestingContext) {
+    pub(crate) fn stmt(&mut self, x: Stmt, parent: &NestingContext) {
         // A statement header is evaluated before any branch can jump, so it may raise even when
         // every branch terminates the flow and the postlude below is therefore ignored. A bare
         // `return`/`break`/`continue` evaluates nothing, which is what keeps it unsuppressible.
@@ -1294,7 +1290,7 @@ impl<'a> BindingsBuilder<'a> {
                         self.scopes.record_self_attr_delete(attribute);
                         if let Some((identifier, _)) = identifier_and_chain_prefix_for_expr(&target)
                         {
-                            self.narrow_if_name_is_defined(identifier, idx);
+                            self.write_facet_if_name_is_defined(identifier, idx);
                         }
                     }
                 }
@@ -1312,7 +1308,7 @@ impl<'a> BindingsBuilder<'a> {
                     Binding::Import(Box::new(ImportBinding {
                         module,
                         name: forward,
-                        original_name_range: None,
+                        alias: ImportAlias::NoAlias,
                         check_deprecated: None,
                         fallback: None,
                     }))
@@ -1760,6 +1756,7 @@ impl<'a> BindingsBuilder<'a> {
                         name: name.id.clone(),
                         range: name.range,
                         expr: x.value,
+                        has_type_params: x.type_params.is_some(),
                     };
                     let idx_type_alias = self.insert_binding(key_type_alias, binding_type_alias);
                     let binding = Binding::TypeAlias(Box::new(TypeAliasBinding {
@@ -1810,7 +1807,7 @@ impl<'a> BindingsBuilder<'a> {
                 self.stmts(x.body, parent);
                 self.teardown_loop(
                     x.range,
-                    &NarrowOps::new(),
+                    &TestPath::default(),
                     x.orelse,
                     parent,
                     false,
@@ -1827,14 +1824,15 @@ impl<'a> BindingsBuilder<'a> {
                 // narrowing and type checking are aware that the test might be impacted by changes
                 // made in the loop (e.g. if we reassign the test variable).
                 // Typecheck the test condition during solving.
-                let test_link = self.bind_bool_condition(&mut x.test);
-                // The while condition always evaluates at least once, so walrus
-                // targets are guaranteed to be assigned after the loop.
-                self.scopes.propagate_new_flow_entries_to_loop_base();
+                // The body runs on the path on which the test is true, and the path out of the
+                // loop follows the one on which it is false.
+                self.scopes.start_loop_test();
+                let test_link = self.declare_current_idx(Key::UsageLink(x.test.range()));
+                let bound = self.bind_test(&mut x.test, &mut Usage::Condition(test_link.idx()));
+                self.scopes.record_loop_test();
                 let static_test = self.sys_info.evaluate_bool(&x.test);
                 let test_is_environment_independent = !SysInfo::depends_on_sys_info(&x.test);
                 let is_while_true = static_test == Some(true);
-                let narrow_ops = NarrowOps::from_expr(self, Some(&x.test));
                 self.insert_bool_condition(test_link, *x.test);
                 // An environment-dependent condition is false only under the configuration
                 // being checked, so its body stays ordinary live code: binding it as dead
@@ -1856,13 +1854,13 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     self.scopes.restore_termination(termination);
                 } else {
-                    self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(x.range));
+                    self.write_test_path(&bound.true_path, NarrowUseLocation::Span(x.range));
                     self.stmts(x.body, parent);
                 }
                 // For while True: loops, the loop body definitely runs at least once
                 self.teardown_loop(
                     x.range,
-                    &narrow_ops,
+                    &bound.false_path,
                     x.orelse,
                     parent,
                     is_while_true,
@@ -1883,25 +1881,22 @@ impl<'a> BindingsBuilder<'a> {
                 let is_definitely_unreachable = self.scopes.is_definitely_unreachable();
                 let mut exhaustive = false;
                 let if_range = x.range;
-                // Process the first `if` test before forking so that walrus-defined names
-                // are in the base flow and visible after the if-statement. This mirrors the
-                // fix for ternary expressions in expr.rs (Expr::If handling).
                 // Every test is checked by one `BranchSuiteReachability` binding, which is
                 // reserved here so that a link to it can own the lambdas in the tests.
                 let reachability_idx =
                     self.idx_for_promise(KeyExpect::BranchSuiteReachability(if_range));
                 let tests_link = self.declare_current_idx(Key::UsageLink(if_range));
                 let tests_usage = Usage::Condition(tests_link.idx());
-                self.ensure_expr(&mut x.test, &mut tests_usage.clone());
-                self.start_fork(if_range);
-                // Type narrowing operations that are carried over from one branch to the next. For example, in:
-                //   if x is None:
-                //     pass
-                //   else:
-                //     pass
-                // x is bound to Narrow(x, Is(None)) in the if branch, and the negation, Narrow(x, IsNot(None)),
-                // is carried over to the else branch.
+                // The first test is bound before forking, so that walrus-defined names are in the
+                // base flow and visible after the if-statement, as for a ternary expression.
+                let mut first_test = Some(self.bind_test(&mut x.test, &mut tests_usage.clone()));
+                self.start_clauses_fork(if_range);
+                // Each clause runs on the path on which its test is true, and the next clause, or
+                // the path past the statement, on the one on which it is false.
                 let mut negated_prev_ops = NarrowOps::new();
+                // The path on which the latest test is false, which the path past its clause
+                // continues on.
+                let mut latest_false_path = TestPath::default();
                 let mut branch_suites = Vec::new();
                 // The `BranchTest` of the latest clause bound so far, which decides whether
                 // control reaches the next clause.
@@ -1911,7 +1906,6 @@ impl<'a> BindingsBuilder<'a> {
                 // exactly when they hold.
                 let mut first_test_negated_ops = None;
                 let mut contains_environment_test_with_no_else = false;
-                let mut is_first_branch = true;
                 let mut following_runtime_only_branch = false;
                 // Under another configuration, a test of the environment may choose another suite
                 // from its own clause onward, so the definitions in those suites settle no test
@@ -1920,8 +1914,28 @@ impl<'a> BindingsBuilder<'a> {
                 let mut after_environment_test = false;
                 let mut branches = Ast::if_branches_owned(x);
                 while let Some((range, mut test, body)) = branches.next() {
+                    // A later clause's test runs on the path where every test before it was false,
+                    // and whatever it writes stays on that path.
+                    let bound = match first_test.take() {
+                        Some(bound) => Some(bound),
+                        None => {
+                            self.write_test_path(
+                                &mem::take(&mut latest_false_path),
+                                NarrowUseLocation::Start(range),
+                            );
+                            let test_start = self.scopes.checkpoint();
+                            let bound = test
+                                .as_mut()
+                                .map(|test| self.bind_test(test, &mut tests_usage.clone()));
+                            // The negations of the tests before this one narrow the values those
+                            // tests saw, so they do not hold for a name this test assigns.
+                            for name in self.scopes.assigned_since(test_start) {
+                                negated_prev_ops.0.shift_remove(&name);
+                            }
+                            bound
+                        }
+                    };
                     self.start_branch();
-                    self.bind_narrow_ops(&negated_prev_ops, NarrowUseLocation::Start(range));
                     // If there is no test, it's an `else` clause and `this_branch_chosen` will be true.
                     let this_branch_chosen = match &test {
                         None => {
@@ -1930,19 +1944,6 @@ impl<'a> BindingsBuilder<'a> {
                         }
                         Some(x) => self.sys_info.evaluate_bool(x),
                     };
-                    // The first `if` test was already processed before the fork (above).
-                    // Only process elif/else tests here, inside the branch.
-                    if !is_first_branch {
-                        self.ensure_expr_opt(test.as_mut(), &mut tests_usage.clone());
-                        // Lift walrus-defined names from the elif condition into the
-                        // fork's base flow. The elif condition always executes when
-                        // control reaches past the preceding branch, so any walrus
-                        // bindings must be visible after the if/elif block.
-                        if test.is_some() {
-                            self.scopes.propagate_new_flow_entries_to_fork_base();
-                        }
-                    }
-                    is_first_branch = false;
                     after_environment_test |=
                         test.as_ref().is_some_and(SysInfo::depends_on_sys_info);
                     let later_branches_are_type_checking = test
@@ -1963,7 +1964,7 @@ impl<'a> BindingsBuilder<'a> {
                     // always evaluates statically to `false`, so its branch is skipped below,
                     // yet the following `else` branch must still be treated as type-checking-only.
                     following_runtime_only_branch |= later_branches_are_type_checking;
-                    let new_narrow_ops = if this_branch_chosen == Some(false) {
+                    let paths = if this_branch_chosen == Some(false) {
                         if test_is_environment_independent {
                             self.report_unreachable_body(&body);
                         } else {
@@ -1981,13 +1982,13 @@ impl<'a> BindingsBuilder<'a> {
                         self.abandon_branch();
                         continue;
                     } else {
-                        NarrowOps::from_expr(self, test.as_ref())
+                        bound.unwrap_or_default()
                     };
                     // The narrows that hold exactly when this suite runs, if there are any.
                     let guard_ops = match &test {
                         Some(_) if previous_test.is_none() => {
-                            first_test_negated_ops = Some(new_narrow_ops.negate());
-                            Some(new_narrow_ops.clone())
+                            first_test_negated_ops = Some(paths.false_path.narrows().clone());
+                            Some(paths.true_path.narrows().clone())
                         }
                         Some(_) => {
                             first_test_negated_ops = None;
@@ -2019,8 +2020,9 @@ impl<'a> BindingsBuilder<'a> {
                         .map(|test| (test, true))
                         .or(previous_test.map(|test| (test, false)));
                     previous_test = this_test.or(previous_test);
-                    self.bind_narrow_ops(&new_narrow_ops, NarrowUseLocation::Span(range));
-                    negated_prev_ops.and_all(new_narrow_ops.negate());
+                    self.write_test_path(&paths.true_path, NarrowUseLocation::Span(range));
+                    negated_prev_ops.and_all(paths.false_path.narrows().clone());
+                    latest_false_path = paths.false_path;
                     let outer_environment_suite = self.environment_suite;
                     if after_environment_test {
                         self.environment_suite = Some(range);
@@ -2103,8 +2105,15 @@ impl<'a> BindingsBuilder<'a> {
                 );
                 // Create Exhaustive binding for type-based exhaustiveness checking.
                 // This is done BEFORE finish_*_fork() so the binding exists in the right scope.
-                // Only do this when there's no else clause (not syntactically exhaustive).
+                // Only do this when there's no else clause (not syntactically exhaustive). The
+                // check reads the path past the statement, on which the latest test is false, so
+                // it sees what that test's negation narrows, such as a name it rules out through
+                // a relation between two names.
                 let exhaustive_key = if !exhaustive {
+                    self.write_test_path(
+                        &mem::take(&mut latest_false_path),
+                        NarrowUseLocation::End(if_range),
+                    );
                     let narrow_entries = self.build_narrow_entries(&negated_prev_ops);
                     Some(self.insert_binding(
                         Key::Exhaustive(ExhaustivenessKind::IfElif, if_range),
@@ -2131,7 +2140,7 @@ impl<'a> BindingsBuilder<'a> {
                         )),
                         None => exhaustive_key,
                     };
-                    self.finish_non_exhaustive_fork(&negated_prev_ops, fall_through_key);
+                    self.finish_non_exhaustive_fork(latest_false_path.narrows(), fall_through_key);
                 }
                 self.scopes
                     .add_guarded_initializations(guarded_initializations);
@@ -2195,7 +2204,7 @@ impl<'a> BindingsBuilder<'a> {
                     if entry.is_none() {
                         // This manager cannot suppress its own failed entry; its as target
                         // exists on every continuation that this with can resume.
-                        entry = Some(self.scopes.clone_current_flow());
+                        entry = Some(self.scopes.checkpoint());
                     }
                 }
                 // Evaluating and entering these managers happens inside the extent of any
@@ -2238,21 +2247,25 @@ impl<'a> BindingsBuilder<'a> {
                 } else {
                     body.is_some()
                 };
-                if reachable
-                    && (self.scopes.terminated_by_raise() || body_may_raise || entering_may_raise)
-                    && !facet_roots.unknown
-                    && let Some(entry) = entry
-                {
-                    self.merge_with_narrows(
-                        entry,
-                        &facet_roots.names,
-                        with_range,
-                        SuppressedException {
-                            contexts: contexts.clone().into_boxed_slice(),
-                            kind,
-                            body: None,
-                        },
-                    );
+                if let Some(entry) = entry {
+                    if reachable
+                        && (self.scopes.terminated_by_raise()
+                            || body_may_raise
+                            || entering_may_raise)
+                        && !facet_roots.unknown
+                    {
+                        self.merge_with_narrows(
+                            &entry,
+                            &facet_roots.names,
+                            with_range,
+                            SuppressedException {
+                                contexts: contexts.clone().into_boxed_slice(),
+                                kind,
+                                body: None,
+                            },
+                        );
+                    }
+                    self.scopes.release(entry);
                 }
                 if reachable && suppressible {
                     let contexts = contexts.into_boxed_slice();
@@ -2329,6 +2342,7 @@ impl<'a> BindingsBuilder<'a> {
                             &h.body,
                             self.module_info.name(),
                             self.module_info.path().is_init(),
+                            self.scopes.in_module_scope(),
                             self.sys_info.dupe(),
                         )
                         .definitions
@@ -2450,6 +2464,7 @@ impl<'a> BindingsBuilder<'a> {
                             &x.finalbody,
                             self.module_info.name(),
                             self.module_info.path().is_init(),
+                            self.scopes.in_module_scope(),
                             self.sys_info.dupe(),
                         )
                         .definitions
@@ -2504,7 +2519,7 @@ impl<'a> BindingsBuilder<'a> {
                     // Every import still binds a name, which the static definitions
                     // pass has already declared; skipping the binding would leave that
                     // declaration without one.
-                    let diagnostic = self.module_diagnostic(m, x.range, is_optional_import);
+                    let diagnostic = self.module_diagnostic(m, x.range, is_optional_import, false);
 
                     match x.asname {
                         Some(asname) => {
@@ -2825,6 +2840,7 @@ impl<'a> BindingsBuilder<'a> {
         module_name: ModuleName,
         range: TextRange,
         is_optional_import: bool,
+        is_relative_import: bool,
     ) -> Option<ModuleDiagnostic> {
         if is_directory_import(module_name) || self.scopes.is_unreachable_from_static_test() {
             None
@@ -2833,16 +2849,23 @@ impl<'a> BindingsBuilder<'a> {
                 range,
                 is_optional_import,
                 is_in_type_checking_block: self.type_checking_depth > 0,
+                is_relative_import,
             })
         }
     }
 
-    fn import_fallback(&self, range: TextRange, bound_name: &Name) -> ImportFallback {
+    fn import_fallback(
+        &self,
+        range: TextRange,
+        bound_name: &Name,
+        is_relative_import: bool,
+    ) -> ImportFallback {
         ImportFallback {
             diagnostic: ModuleDiagnostic {
                 range,
                 is_optional_import: self.scopes.has_try_fallback(bound_name),
                 is_in_type_checking_block: self.type_checking_depth > 0,
+                is_relative_import,
             },
             is_unreachable: self.scopes.is_unreachable_from_static_test(),
         }
@@ -2850,6 +2873,7 @@ impl<'a> BindingsBuilder<'a> {
 
     fn bind_module_exports(&mut self, x: StmtImportFrom, m: ModuleName) {
         let module_range = x.range;
+        let is_relative_import = x.level > 0;
         // A statement with no names failed to parse, so it has no fallback to check.
         let is_optional_import = !x.names.is_empty()
             && x.names.iter().all(|a| {
@@ -2870,7 +2894,7 @@ impl<'a> BindingsBuilder<'a> {
                 m,
                 m.components().into_boxed_slice(),
                 None,
-                self.module_diagnostic(m, module_range, is_optional_import),
+                self.module_diagnostic(m, module_range, is_optional_import, is_relative_import),
             ))),
         );
         for x in x.names {
@@ -2884,7 +2908,7 @@ impl<'a> BindingsBuilder<'a> {
                         Binding::Import(Box::new(ImportBinding {
                             module: m,
                             name: name.into_key().clone(),
-                            original_name_range: None,
+                            alias: ImportAlias::NoAlias,
                             check_deprecated: None,
                             fallback: None,
                         }))
@@ -2914,19 +2938,18 @@ impl<'a> BindingsBuilder<'a> {
             } else {
                 // `from X import Y as Y` is an explicit re-export per Python typing spec.
                 // Check this before consuming x.asname.
-                let is_reexport = x.asname.as_ref().is_some_and(|a| a.id == x.name.id);
-                let original_name_range = if x.asname.is_some() {
-                    Some(x.name.range)
-                } else {
-                    None
+                let alias = match &x.asname {
+                    None => ImportAlias::NoAlias,
+                    Some(asname) if asname.id == x.name.id => ImportAlias::SameName(x.name.range),
+                    Some(_) => ImportAlias::Renamed(x.name.range),
                 };
                 let asname = x.asname.unwrap_or_else(|| x.name.clone());
                 let val = Binding::Import(Box::new(ImportBinding {
                     module: m,
                     name: x.name.id.clone(),
-                    original_name_range,
+                    alias,
                     check_deprecated: Some(x.range),
-                    fallback: Some(self.import_fallback(x.range, &asname.id)),
+                    fallback: Some(self.import_fallback(x.range, &asname.id, is_relative_import)),
                 }));
                 // __future__ imports have side effects even if not explicitly used,
                 // so we skip the unused import check for them.
@@ -2936,7 +2959,7 @@ impl<'a> BindingsBuilder<'a> {
                     if x.name.id.as_str() == "annotations" {
                         self.scopes.set_has_future_annotations();
                     }
-                } else if is_reexport {
+                } else if matches!(alias, ImportAlias::SameName(_)) {
                     self.scopes.register_reexport_import(&asname);
                 } else {
                     self.scopes.register_import(&asname);

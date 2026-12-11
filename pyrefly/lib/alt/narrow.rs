@@ -12,17 +12,27 @@ use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::display::TypeDisplayContext;
 use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::facet::UnresolvedFacetChain;
 use pyrefly_types::facet::UnresolvedFacetKind;
+use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::lit_int::LitInt;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::simplify::intersect;
 use pyrefly_types::simplify::simplify_tuples;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_info::JoinStyle;
+use pyrefly_types::type_info::TypeInfo;
+use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::ExtraItems;
+use pyrefly_types::types::CalleeKind;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::visit::Visit;
@@ -61,16 +71,6 @@ use crate::binding::narrow::NarrowSource;
 use crate::binding::narrow::NarrowingSubject;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
-use crate::types::class::ClassType;
-use crate::types::function::FunctionKind;
-use crate::types::lit_int::LitInt;
-use crate::types::literal::Lit;
-use crate::types::tuple::Tuple;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::Restriction;
-use crate::types::types::CalleeKind;
-use crate::types::types::TParams;
-use crate::types::types::Type;
 
 /// Synthesize an `Expr` for an integer index, producing a `NumberLiteral` for
 /// non-negative values and `UnaryOp(USub, NumberLiteral)` for negative values.
@@ -388,7 +388,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Calculate the intersection of a number of types
-    pub fn intersects(&self, ts: &[Type]) -> Type {
+    pub(crate) fn intersects(&self, ts: &[Type]) -> Type {
         match ts {
             [] => self.heap.mk_class_type(self.stdlib.object().clone()),
             [ty] => ty.clone(),
@@ -460,7 +460,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Intersect known type guarantees without erasing concrete information or callable metadata.
-    pub fn intersect_guarantees(&self, ts: &[Type]) -> Type {
+    pub(crate) fn intersect_guarantees(&self, ts: &[Type]) -> Type {
         fn flatten<'a>(ty: &'a Type, members: &mut Vec<&'a Type>) {
             match ty {
                 Type::Intersect(intersection) => {
@@ -562,7 +562,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// This is intentionally incomplete: uncertain type forms return `false` to avoid noisy
     /// diagnostics. Also gates parameter widening in `make_bound_method`, where returning `true`
     /// when unsure would be unsound.
-    pub fn is_provably_disjoint(&self, left: &Type, right: &Type) -> bool {
+    pub(crate) fn is_provably_disjoint(&self, left: &Type, right: &Type) -> bool {
         // Normalize types with a precise nominal runtime class, where disjointness is high signal.
         // Return `None` for structural and gradual forms to avoid noisy invalid-cast diagnostics.
         let runtime_type = |ty: &Type| match ty {
@@ -733,6 +733,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             None
         }
+    }
+
+    /// The types of the elements of a literal container on the right of `in` or `not in`, where a
+    /// bare class name such as `int` is `type[int]`, so that `x in (int, float)` can narrow `x` to
+    /// `type[int] | type[float]`. Returns `None` if an element is unpacked, as in `x in [*y, 1]`,
+    /// or is not a literal, `None`, or a class object, since then the values that the container
+    /// holds are not known statically.
+    fn literal_membership_types(
+        &self,
+        exprs: &[Expr],
+        errors: &ErrorCollector,
+    ) -> Option<Vec<Type>> {
+        if exprs.iter().any(|e| matches!(e, Expr::Starred(_))) {
+            return None;
+        }
+        exprs
+            .iter()
+            .map(|expr| match self.expr_infer(expr, errors) {
+                expr_ty @ (Type::Literal(_) | Type::None) => Some(expr_ty),
+                Type::ClassDef(cls) => Some(Type::type_of(self.promote_silently(&cls))),
+                Type::SpecializedClassDef(cls) => Some(Type::type_of(Type::ClassType(cls))),
+                Type::Type(f) if matches!(&*f, Type::ClassType(_)) => Some(Type::Type(f)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Extract element expressions from a literal container (list, tuple, set)
@@ -1216,6 +1241,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(original, Type::ClassDef(cls) if instance_result == self.promote_silently(cls))
         {
             original.clone()
+        } else if instance_result.is_never() {
+            // No class object is left: the narrowed value cannot exist, rather than being a
+            // class object of no class.
+            instance_result
         } else {
             self.heap.mk_type_of(instance_result)
         }
@@ -1264,7 +1293,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 for q in quantifieds {
                     // The only time it's safe to simplify a quantified away is when the entire intersection is Never.
                     let intersection = narrow(&q.upper_bound(self, self.heap), right.clone());
-                    res.push(if matches!(&intersection, Type::Type(t) if t.is_never()) {
+                    res.push(if intersection.is_never() {
                         intersection
                     } else {
                         intersect(
@@ -1583,7 +1612,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             // If `allow_never_collapse` is not set, we only filter union or overload members
             // to avoid inferring `Never` excessively
-            AtomicNarrowOp::IsInstance(_, _) | AtomicNarrowOp::IsNotInstance(_, _)
+            AtomicNarrowOp::IsInstance(_, _)
+            | AtomicNarrowOp::IsNotInstance(_, _)
+            | AtomicNarrowOp::IsTruthy
+            | AtomicNarrowOp::IsFalsy
                 if base.is_union()
                     || matches!(base, Type::Overloaded(_))
                     || allow_never_collapse =>
@@ -1816,36 +1848,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // container constructor calls (list/tuple/set/frozenset) when
                 // their argument is itself a literal container.
                 if let Some(exprs) = self.literal_membership_exprs(v, errors) {
-                    // Bail out if any element is a starred expression (e.g., `x in [*y, 1]`).
-                    // We can't know all values at compile time when unpacking occurs.
-                    if exprs.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                    let Some(literal_types) = self.literal_membership_types(&exprs, errors) else {
                         return ty.clone();
-                    }
-                    let mut literal_types = Vec::new();
-                    for expr in exprs {
-                        let expr_ty = self.expr_infer(&expr, errors);
-                        match expr_ty {
-                            Type::Literal(_) | Type::None => {
-                                literal_types.push(expr_ty);
-                            }
-                            // Bare class names (e.g., `int`) infer to ClassDef.
-                            // Convert to type[...] so `x in (int, float)` can
-                            // narrow x to type[int] | type[float].
-                            Type::ClassDef(cls) => {
-                                literal_types.push(Type::type_of(self.promote_silently(&cls)));
-                            }
-                            Type::SpecializedClassDef(cls) => {
-                                literal_types.push(Type::type_of(Type::ClassType(cls)));
-                            }
-                            // Already-wrapped type[X] expressions pass through.
-                            Type::Type(ref f) if matches!(&**f, Type::ClassType(_)) => {
-                                literal_types.push(expr_ty);
-                            }
-                            _ => {
-                                return ty.clone();
-                            }
-                        }
-                    }
+                    };
                     return self.intersect(ty, &self.unions(literal_types));
                 }
 
@@ -1896,38 +1901,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // container constructor calls (list/tuple/set/frozenset) when
                 // their argument is itself a literal container.
                 if let Some(exprs) = self.literal_membership_exprs(v, errors) {
-                    // Bail out if any element is a starred expression (e.g., `x not in [*y, 1]`).
-                    // We can't know all values at compile time when unpacking occurs.
-                    if exprs.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                    // Class objects are accepted so that a mixed container like `(int, None)`
+                    // still narrows its other elements, but they are not subtracted below.
+                    let Some(literal_types) = self.literal_membership_types(&exprs, errors) else {
                         return ty.clone();
-                    }
-                    let mut literal_types = Vec::new();
-                    for expr in exprs {
-                        let expr_ty = self.expr_infer(&expr, errors);
-                        match expr_ty {
-                            Type::Literal(_) | Type::None => {
-                                literal_types.push(expr_ty);
-                            }
-                            // Accept class objects so they don't trigger the
-                            // bail-out below — this allows mixed containers
-                            // like `(int, None)` to still narrow the non-class
-                            // elements. Class objects themselves are not
-                            // subtracted in the `not in` case (see comment in
-                            // distribute_over_union below).
-                            Type::ClassDef(cls) => {
-                                literal_types.push(Type::type_of(self.promote_silently(&cls)));
-                            }
-                            Type::SpecializedClassDef(cls) => {
-                                literal_types.push(Type::type_of(Type::ClassType(cls)));
-                            }
-                            Type::Type(ref f) if matches!(&**f, Type::ClassType(_)) => {
-                                literal_types.push(expr_ty);
-                            }
-                            _ => {
-                                return ty.clone();
-                            }
-                        }
-                    }
+                    };
                     return self.distribute_over_union(ty, |t| {
                         let mut result = t.clone();
                         for right in &literal_types {
@@ -2418,7 +2396,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         result
     }
 
-    pub fn narrow(
+    pub(crate) fn narrow(
         &self,
         type_info: &TypeInfo,
         op: &NarrowOp,
@@ -2657,18 +2635,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_info.clone()
                 }
             }
-            NarrowOp::Or(ops) => {
-                let mut branches = ops.map(|op| self.narrow(type_info, op, range, errors));
-                // Unreachable branches would otherwise erase facet narrows in the join.
-                branches.retain(|branch| !branch.ty().is_never());
-                TypeInfo::join(
-                    branches,
-                    &|tys| self.unions(tys),
-                    &|got, want| self.is_subset_eq(got, want),
-                    self,
-                    JoinStyle::NarrowOf(type_info),
-                )
-            }
+            NarrowOp::Or(ops) => TypeInfo::join(
+                ops.map(|op| self.narrow(type_info, op, range, errors)),
+                &|tys| self.unions(tys),
+                &|got, want| self.is_subset_eq(got, want),
+                self,
+                JoinStyle::NarrowOf(type_info),
+                None,
+            ),
         }
     }
 
@@ -2769,17 +2743,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn check_match_exhaustiveness(
+    pub(crate) fn check_match_exhaustiveness(
         &self,
-        subject_idx: &Idx<Key>,
+        subject_idx: Idx<Key>,
         narrowing_subject: Option<&NarrowingSubject>,
         narrow_ops_for_fall_through: &(NarrowOp, TextRange),
-        subject_range: &TextRange,
+        subject_range: TextRange,
         show_subject_expr: bool,
         errors: &ErrorCollector,
     ) {
         let (op, narrow_range) = narrow_ops_for_fall_through;
-        let subject_info = self.with_type_for_exhaustiveness_check(self.get_idx(*subject_idx));
+        let subject_info = self.with_type_for_exhaustiveness_check(self.get_idx(subject_idx));
         let error_kind = if self.is_closed_type_for_exhaustiveness_check(subject_info.ty()) {
             ErrorKind::NonExhaustiveMatch
         } else {
@@ -2803,7 +2777,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_info.with_narrow(resolved_chain.facets(), subject_info.ty().clone());
                 let narrowed =
                     self.narrow(&narrowing_subject_info, op, *narrow_range, &ignore_errors);
-                self.get_facet_chain_type(&narrowed, &resolved_chain, *subject_range)
+                self.get_facet_chain_type(&narrowed, &resolved_chain, subject_range)
             }
         };
         self.expand_mut(&mut remaining_ty);
@@ -2815,25 +2789,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let remaining_display = self.for_display(remaining_ty.clone());
         let ctx = TypeDisplayContext::new(self, &[&subject_display, &remaining_display]);
         let displayed_subject = if show_subject_expr {
-            self.module().code_at(*subject_range).to_owned()
+            self.module().code_at(subject_range).to_owned()
         } else {
             ctx.display(&subject_display).to_string()
         };
         let message = format!("Match on `{displayed_subject}` is not exhaustive");
-        let mut builder = errors.error_builder(*subject_range, error_kind, message);
+        let mut builder = errors.error_builder(subject_range, error_kind, message);
         if let Some(missing_cases) = self.format_missing_cases(&remaining_ty) {
             builder = builder.with_detail(format!("Missing cases: {}", missing_cases));
         }
         builder.emit();
     }
 
-    pub fn check_match_case_reachability(
+    pub(crate) fn check_match_case_reachability(
         &self,
-        subject_idx: &Idx<Key>,
+        subject_idx: Idx<Key>,
         narrowing_subject: Option<&NarrowingSubject>,
         narrow_ops_for_case: &(NarrowOp, TextRange),
         prev_case_negations: Option<&MatchCaseNegations>,
-        case_range: &TextRange,
+        case_range: TextRange,
         errors: &ErrorCollector,
     ) {
         let (op, narrow_range) = narrow_ops_for_case;
@@ -2841,7 +2815,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !can_check_pattern && (narrowing_subject.is_some() || prev_case_negations.is_none()) {
             return;
         }
-        let subject_info = self.with_type_for_exhaustiveness_check(self.get_idx(*subject_idx));
+        let subject_info = self.with_type_for_exhaustiveness_check(self.get_idx(subject_idx));
         let subject_ty = subject_info.ty().clone();
         // Earlier cases can exhaust an expression subject even when the current
         // pattern is unclassifiable. Otherwise, preserve the classifier's veto.
@@ -2859,7 +2833,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 None | Some(NarrowingSubject::Name(_)) => {
                     let narrowed = self.narrow(&subject_info, op, *narrow_range, &ignore_errors);
                     let has_never_trigger_facet =
-                        self.has_never_match_trigger_facet(&narrowed, op, *case_range);
+                        self.has_never_match_trigger_facet(&narrowed, op, case_range);
                     (narrowed, None, has_never_trigger_facet)
                 }
                 Some(NarrowingSubject::Facets(_, facets)) => {
@@ -2890,7 +2864,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         let mut narrowed_ty = match resolved_facet_chain {
             Some(resolved_chain) => {
-                self.get_facet_chain_type(&narrowed_info, &resolved_chain, *case_range)
+                self.get_facet_chain_type(&narrowed_info, &resolved_chain, case_range)
             }
             None => narrowed_info.ty().clone(),
         };
@@ -2910,7 +2884,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let subject_display = self.display(reported_ty);
         self.error(
             errors,
-            *case_range,
+            case_range,
             ErrorKind::UnreachableMatchCase,
             format!("Case pattern can never match subject of type `{subject_display}`"),
         );
@@ -2962,7 +2936,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn resolve_facet_chain(&self, unresolved: UnresolvedFacetChain) -> Option<FacetChain> {
+    pub(crate) fn resolve_facet_chain(
+        &self,
+        unresolved: UnresolvedFacetChain,
+    ) -> Option<FacetChain> {
         let resolved: Option<Vec<FacetKind>> = unresolved
             .facets()
             .iter()
@@ -2971,7 +2948,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         resolved.map(|facets| FacetChain::new(Vec1::try_from_vec(facets).unwrap()))
     }
 
-    pub fn resolve_facet_kind(&self, unresolved: UnresolvedFacetKind) -> Option<FacetKind> {
+    pub(crate) fn resolve_facet_kind(&self, unresolved: UnresolvedFacetKind) -> Option<FacetKind> {
         match unresolved {
             UnresolvedFacetKind::Attribute(name) => Some(FacetKind::Attribute(name)),
             UnresolvedFacetKind::Index(idx) => Some(FacetKind::Index(idx)),
@@ -3081,7 +3058,7 @@ fn classify_match_case_op(op: &NarrowOp) -> (bool, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::classify_match_case_op;
+    use crate::alt::narrow::classify_match_case_op;
     use crate::binding::narrow::AtomicNarrowOp;
     use crate::binding::narrow::NarrowOp;
 

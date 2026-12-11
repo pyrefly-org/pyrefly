@@ -57,7 +57,7 @@ impl ConfigError {
         }
     }
 
-    pub fn version_mismatch(msg: anyhow::Error) -> Self {
+    pub(crate) fn version_mismatch(msg: anyhow::Error) -> Self {
         Self {
             severity: Severity::Error,
             msg,
@@ -80,7 +80,7 @@ impl ConfigError {
         }
     }
 
-    pub fn context(self, context: String) -> Self {
+    pub(crate) fn context(self, context: String) -> Self {
         ConfigError {
             severity: self.severity,
             msg: self.msg.context(context),
@@ -130,8 +130,7 @@ pub type LookupCallback = Arc<dyn Fn(&Path) -> ArcId<ConfigFile> + Send + Sync>;
 
 /// Function that replaces the config found for a Python file with one for that file alone, such
 /// as a PEP 723 script that runs in its own environment.
-pub type FileCallback =
-    Box<dyn Fn(ArcId<ConfigFile>, &ModulePath) -> ArcId<ConfigFile> + Send + Sync>;
+type FileCallback = Box<dyn Fn(ArcId<ConfigFile>, &ModulePath) -> ArcId<ConfigFile> + Send + Sync>;
 
 /// A way to find a config file given a directory or Python file.
 /// Uses a lot of caching.
@@ -277,15 +276,6 @@ impl ConfigFinder {
         for error in self.errors() {
             error.print();
         }
-    }
-
-    /// Get the config file associated with a (non-Python) file. If no config exists
-    /// on disk, return `None`.
-    ///
-    /// When searching for a config for a Python file, prefer [`Self::python_file`],
-    /// which will construct a synthetic config.
-    pub fn file(&self, file: &Path) -> Option<ArcId<ConfigFile>> {
-        self.directory(file.parent()?)
     }
 
     /// Get the config file associated with a directory. If no config exists on disk,

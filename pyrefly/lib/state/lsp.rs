@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -22,6 +23,8 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use itertools::Itertools;
 use lsp_types::CompletionItem;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::deprecated_aliases::is_deprecated_stdlib_alias;
 use pyrefly_python::docstring::DocRanges;
@@ -37,11 +40,17 @@ use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::function::PropertyRole;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::module::ModuleType;
 use pyrefly_types::type_alias::TypeAliasData;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::Type;
 use pyrefly_util::gas::Gas;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::prelude::SliceExt;
@@ -63,8 +72,6 @@ use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Keyword;
 use ruff_python_ast::ModModule;
-use ruff_python_ast::Stmt;
-use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtImportFrom;
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::name::Name;
@@ -78,7 +85,6 @@ use starlark_map::small_map::SmallMap;
 use vec1::Vec1;
 use vec1::vec1;
 
-use crate::ModuleInfo;
 use crate::alt::answers::Index;
 use crate::alt::answers::IndexedAttributeReference;
 use crate::alt::answers_solver::AnswersSolver;
@@ -88,13 +94,13 @@ use crate::alt::call::CallTargetLookup;
 use crate::alt::class::class_field::ClassField;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BranchInfo;
+use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyExport;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::scope::is_constant_name;
-use crate::config::error_kind::ErrorKind;
 use crate::error::error::ErrorQuickFix;
 use crate::error::suppress::detect_line_ending;
 use crate::export::doc_ranges::class_doc_ranges;
@@ -115,17 +121,10 @@ use crate::state::ide::import_regular_import_edit;
 use crate::state::ide::insert_import_edit;
 use crate::state::lsp_attributes::AttributeContext;
 use crate::state::lsp_attributes::definition_from_ast;
-use crate::state::lsp_attributes::expr_matches_name;
 use crate::state::require::Require;
 use crate::state::state::CancellableTransaction;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
-use crate::types::env::TypeEnv;
-use crate::types::literal::Lit;
-use crate::types::module::ModuleType;
-use crate::types::type_var::Restriction;
-use crate::types::types::AnyStyle;
-use crate::types::types::Type;
 
 mod dict_completions;
 mod extra_extensions;
@@ -137,7 +136,7 @@ mod quick_fixes;
 pub(crate) use self::quick_fixes::add_override::override_in_scope;
 pub(crate) use self::quick_fixes::implement_abstract_members::MemberRenderer;
 pub(crate) use self::quick_fixes::line_indent_and_start;
-pub(crate) use self::quick_fixes::move_module::MoveModuleMemberContext;
+use self::quick_fixes::move_module::MoveModuleMemberContext;
 pub(crate) use self::quick_fixes::types::LocalRefactorCodeAction;
 
 #[derive(Debug)]
@@ -163,7 +162,7 @@ pub(crate) struct OperatorCall<'a> {
     /// operand. It holds only the operator, parentheses, and trivia.
     pub(crate) operator_range: TextRange,
     /// The range of the whole operation.
-    pub(crate) range: TextRange,
+    range: TextRange,
     /// The `(receiver, dunder)` pairs that the operator can call, in the order that Python tries
     /// them. It is empty for `is`, `is not`, and `not`, which call no dunder method.
     pub(crate) dunders: Vec<(&'a Expr, Name)>,
@@ -256,7 +255,7 @@ fn default_true() -> bool {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum AllOffPartial {
+pub(crate) enum AllOffPartial {
     All,
     #[default]
     Off,
@@ -265,15 +264,19 @@ pub enum AllOffPartial {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InlayHintConfig {
+pub(crate) struct InlayHintConfig {
     #[serde(default)]
-    pub call_argument_names: AllOffPartial,
+    pub(crate) call_argument_names: AllOffPartial,
     #[serde(default = "default_true")]
-    pub function_return_types: bool,
+    pub(crate) function_return_types: bool,
+    #[expect(
+        dead_code,
+        reason = "Accepted for Pylance compatibility, but has no effect"
+    )]
     #[serde(default)]
-    pub pytest_parameters: bool,
+    pub(crate) pytest_parameters: bool,
     #[serde(default = "default_true")]
-    pub variable_types: bool,
+    pub(crate) variable_types: bool,
 }
 
 /// PEP 610 direct_url.json structure for detecting editable installs.
@@ -308,7 +311,7 @@ impl Default for InlayHintConfig {
 
 #[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum ImportFormat {
+pub(crate) enum ImportFormat {
     #[default]
     Absolute,
     Relative,
@@ -316,7 +319,7 @@ pub enum ImportFormat {
 
 #[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum DisplayTypeErrors {
+pub(crate) enum DisplayTypeErrors {
     #[default]
     Default,
     ForceOff,
@@ -341,7 +344,7 @@ pub enum DisplayTypeErrors {
 /// auto-detection.
 #[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum TypeCheckingMode {
+pub(crate) enum TypeCheckingMode {
     #[default]
     Auto,
     Off,
@@ -368,11 +371,11 @@ impl From<TypeCheckingMode> for pyrefly_config::resolve_unconfigured::Unconfigur
 }
 
 const RESOLVE_EXPORT_INITIAL_GAS: Gas = Gas::new(100);
-pub const MIN_CHARACTERS_TYPED_AUTOIMPORT: usize = 3;
+pub(crate) const MIN_CHARACTERS_TYPED_AUTOIMPORT: usize = 3;
 
 /// Determines what to do when finding definitions. Do we continue searching, or stop somewhere intermediate?
 #[derive(Clone, Copy, Debug)]
-pub enum ImportBehavior {
+pub(crate) enum ImportBehavior {
     /// Stop at all imports (both renamed and non-renamed)
     StopAtEverything,
     /// Stop at renamed imports (e.g., `from foo import bar as baz`), but jump through non-renamed imports
@@ -383,19 +386,19 @@ pub enum ImportBehavior {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct FindPreference {
-    pub import_behavior: ImportBehavior,
+pub(crate) struct FindPreference {
+    pub(crate) import_behavior: ImportBehavior,
     /// controls whether to prioritize finding pyi or py files. if false, we will search all search paths until a .py file is found before
     /// falling back to a .pyi.
-    pub prefer_pyi: bool,
+    pub(crate) prefer_pyi: bool,
     /// Allow conftest navigation without changing parameter identity for reference operations.
-    pub follow_pytest_conftest: bool,
+    pub(crate) follow_pytest_conftest: bool,
     /// When true (the default), if the cursor is on a name/attribute in call
     /// position, resolve through `__init__`/`__new__`/`__call__` dunders
     /// instead of returning the class or variable definition. Set to false
     /// when callers need the raw definition (e.g., call-graph queries that
     /// unwrap decorators like `@lru_cache`).
-    pub resolve_call_dunders: bool,
+    pub(crate) resolve_call_dunders: bool,
     /// Controls whether import lookup can include modules matched by `replace-imports-with-any`.
     pub(crate) replacement_policy: ImportReplacementPolicy,
     /// When true, disable the LSP style fallback behavior. Normally, if a
@@ -404,17 +407,17 @@ pub struct FindPreference {
     /// symbol there. This is useful for go-to-definition in the IDE, but can
     /// cause unwanted side effects in other consumers (e.g., pysa) by pulling
     /// in additional file handles.
-    pub disable_style_fallback: bool,
+    pub(crate) disable_style_fallback: bool,
     /// When true, looking for a `.py` file may also search the interpreter's
     /// standard library. The type checker never resolves imports there, so
     /// the files found may lie outside the project. This suits IDE features,
     /// which can open any file, but not consumers like Glean, which must
     /// target files inside the project.
-    pub include_interpreter_stdlib: bool,
+    pub(crate) include_interpreter_stdlib: bool,
     /// When true (the default), a named import that does not resolve resolves to the import
     /// statement itself, so that features like go-to-definition still land somewhere. Set to
     /// false when an unresolved name must have no definition, as in semantic tokens.
-    pub fall_back_to_unresolved_import: bool,
+    pub(crate) fall_back_to_unresolved_import: bool,
 }
 
 impl Default for FindPreference {
@@ -434,11 +437,11 @@ impl Default for FindPreference {
 
 /// Which reference edges to collect for a definition.
 #[derive(Clone, Copy, Debug)]
-pub struct ReferenceOptions {
+pub(crate) struct ReferenceOptions {
     /// Include the definition itself in the results.
-    pub include_declaration: bool,
+    pub(crate) include_declaration: bool,
     /// Include the corresponding stub declaration when declarations are requested.
-    pub include_interface_declaration: bool,
+    pub(crate) include_interface_declaration: bool,
     /// Include call sites that reach the definition implicitly through the constructor
     /// protocol, e.g. `Foo()` as a reference to `Foo.__init__`.
     ///
@@ -446,23 +449,23 @@ pub struct ReferenceOptions {
     /// only meaningful to consumers that *read* ranges (find-references, document highlight,
     /// call hierarchy). Consumers that *rewrite* them — rename — must set this to false, or
     /// they would turn `Foo()` into `<new name>()`.
-    pub include_constructor_call_sites: bool,
+    pub(crate) include_constructor_call_sites: bool,
     /// Include references to the class members that a member overrides, e.g. `base.f()` as a
     /// reference to `Child.f`, since the call may dispatch to the override. Each overridden
     /// member costs another search, so only find-references and the call hierarchy set this.
-    pub include_overridden_references: bool,
+    pub(crate) include_overridden_references: bool,
     /// Include the implementations of a method in subclasses, e.g. `def f` in a subclass as a
     /// reference to `Base.f`. Only the global search collects them.
-    pub include_child_implementations: bool,
+    pub(crate) include_child_implementations: bool,
     /// Include other assignments to the same symbol and the uses reaching those assignments.
     /// Value-sensitive consumers must disable this to keep references to one definition.
-    pub include_reassignments: bool,
+    pub(crate) include_reassignments: bool,
 }
 
 impl ReferenceOptions {
     /// Every reference edge except references to overridden members, for consumers that only
     /// read the ranges.
-    pub fn all(include_declaration: bool) -> Self {
+    pub(crate) fn all(include_declaration: bool) -> Self {
         Self {
             include_declaration,
             include_interface_declaration: true,
@@ -476,7 +479,7 @@ impl ReferenceOptions {
     /// The options for searching a definition that the original one overrides: calls count, and
     /// so does the overridden declaration where child implementations do, but the constructor
     /// protocol does not.
-    pub fn for_overridden(self) -> Self {
+    pub(crate) fn for_overridden(self) -> Self {
         Self {
             // An overridden declaration relates to the original one as the original relates to
             // its child implementations.
@@ -490,7 +493,7 @@ impl ReferenceOptions {
 
     /// Only edges whose source text is the definition's own name, for consumers that rewrite
     /// the ranges they are given.
-    pub fn textual_only(include_declaration: bool) -> Self {
+    pub(crate) fn textual_only(include_declaration: bool) -> Self {
         Self {
             include_declaration,
             include_interface_declaration: true,
@@ -553,7 +556,7 @@ fn reference_assignment_group<'a>(
         if &name_and_range.0 != expected_name {
             return None;
         }
-        let Binding::Phi(_, branches) = bindings.get(idx) else {
+        let Binding::Phi(_, branches, _) = bindings.get(idx) else {
             unreachable!("An Anywhere binding must merge assignments");
         };
         branches
@@ -564,7 +567,7 @@ fn reference_assignment_group<'a>(
 }
 
 #[derive(Clone, Debug)]
-pub enum DefinitionMetadata {
+pub(crate) enum DefinitionMetadata {
     Attribute,
     Module,
     Variable(Option<SymbolKind>),
@@ -572,7 +575,7 @@ pub enum DefinitionMetadata {
 }
 
 impl DefinitionMetadata {
-    pub fn symbol_kind(&self) -> Option<SymbolKind> {
+    pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
         match self {
             DefinitionMetadata::Attribute => Some(SymbolKind::Attribute),
             DefinitionMetadata::Module => Some(SymbolKind::Module),
@@ -594,14 +597,14 @@ fn class_symbol_kind(solver: &AnswersSolver<TransactionHandle<'_>>, cls: &Class)
 
 /// The classification of an attribute access, shared by hover and semantic tokens.
 pub(crate) struct AttributeSymbol {
-    pub kind: SymbolKind,
+    pub(crate) kind: SymbolKind,
     /// Whether the effective member is a property, independent of its returned value.
-    pub is_property: bool,
+    pub(crate) is_property: bool,
     /// The module that defines the attribute, when the receiver is a module.
-    pub defining_module: Option<ModuleName>,
+    pub(crate) defining_module: Option<ModuleName>,
     /// Whether the attribute is a field that is declared `Final` or has a constant name, or a
     /// property without a setter.
-    pub is_readonly: bool,
+    pub(crate) is_readonly: bool,
 }
 
 /// Whether a class member is a property getter without a setter.
@@ -652,7 +655,7 @@ pub(crate) fn attribute_symbol_kind_from_type(ty: &Type, env: &dyn TypeEnv) -> S
 /// Generic helper to visit keyword arguments with a custom handler.
 /// The handler receives the keyword index and reference, and returns true to stop iteration.
 /// This function will also take in a generic function which is used a filter
-pub(crate) fn visit_keyword_arguments_until_match<F>(call: &ExprCall, mut filter: F) -> bool
+fn visit_keyword_arguments_until_match<F>(call: &ExprCall, mut filter: F) -> bool
 where
     F: FnMut(usize, &Keyword) -> bool,
 {
@@ -666,11 +669,7 @@ where
 
 /// For relative imports (dots > 0), resolve the module name using
 /// the current file's module name as context.
-pub(crate) fn resolve_relative_module_name(
-    handle: &Handle,
-    module_name: ModuleName,
-    dots: u32,
-) -> ModuleName {
+fn resolve_relative_module_name(handle: &Handle, module_name: ModuleName, dots: u32) -> ModuleName {
     if dots > 0 {
         let is_init = handle.path().is_init();
         let suffix = if module_name.as_str().is_empty() {
@@ -692,9 +691,6 @@ pub(crate) enum PatternMatchParameterKind {
     // Name defined using `as`
     // ex: `x` in `case ... as x: ...`, or `x` in `case x: ...`
     AsName,
-    // Name defined using keyword argument pattern
-    // ex: `x` in `case Foo(x=1): ...`
-    KeywordArgName,
     // Name defined using `*` pattern
     // ex: `x` in `case [*x]: ...`
     StarName,
@@ -773,6 +769,9 @@ pub(crate) enum IdentifierContext {
     /// An identifier appeared in a `global` or `nonlocal` statement.
     /// ex: `x` in `global x` or `nonlocal x`.
     MutableCapture,
+    /// An identifier appeared as the attribute name of a keyword in a class pattern.
+    /// ex: `x` in `case Foo(x=1): ...`, which looks up attribute `x` on the matched subject.
+    ClassPatternKeyword,
 }
 
 impl IdentifierContext {
@@ -806,8 +805,10 @@ pub(crate) struct IdentifierWithContext {
 
 /// How the identifier at a position resolves to a type.
 enum ResolutionKind {
-    /// Resolve through a binding key — a reference or a declaration.
+    /// Resolve through a binding key — a declaration.
     Key(Key),
+    /// Resolve through a read's target — a reference.
+    Read(ShortIdentifier),
     /// Prefer a keyword parameter's declaration type, falling back to the caller's signature.
     KeywordParameter(Handle, Key),
     /// A directly-constructed type with no binding key. Only module identifiers.
@@ -820,7 +821,7 @@ enum ResolutionKind {
 }
 
 #[derive(PartialEq, Eq)]
-pub enum AnnotationKind {
+pub(crate) enum AnnotationKind {
     Parameter,
     Return,
     Variable,
@@ -940,7 +941,7 @@ impl IdentifierWithContext {
     fn from_pattern_match_keyword(id: &Identifier) -> Self {
         Self {
             identifier: id.clone(),
-            context: IdentifierContext::PatternMatch(PatternMatchParameterKind::KeywordArgName),
+            context: IdentifierContext::ClassPatternKeyword,
         }
     }
 
@@ -998,19 +999,19 @@ impl IdentifierWithContext {
 }
 
 #[derive(Debug, Clone)]
-pub struct FindDefinitionItemWithDocstring {
-    pub metadata: DefinitionMetadata,
-    pub definition_range: TextRange,
-    pub module: Module,
-    pub doc_ranges: DocRanges,
-    pub display_name: Option<String>,
+pub(crate) struct FindDefinitionItemWithDocstring {
+    pub(crate) metadata: DefinitionMetadata,
+    pub(crate) definition_range: TextRange,
+    pub(crate) module: Module,
+    pub(crate) doc_ranges: DocRanges,
+    pub(crate) display_name: Option<String>,
 }
 
 #[derive(Debug)]
-pub struct FindDefinitionItem {
-    pub metadata: DefinitionMetadata,
-    pub definition_range: TextRange,
-    pub module: Module,
+pub(crate) struct FindDefinitionItem {
+    pub(crate) metadata: DefinitionMetadata,
+    pub(crate) definition_range: TextRange,
+    pub(crate) module: Module,
 }
 
 /// Returns true if any component of the import path starts with an underscore.
@@ -1074,7 +1075,7 @@ impl<'a> Transaction<'a> {
         answers.get_type_at(idx)
     }
 
-    pub fn get_type(&self, handle: &Handle, key: &Key) -> Option<Type> {
+    pub(crate) fn get_type(&self, handle: &Handle, key: &Key) -> Option<Type> {
         self.get_type_for_surface(handle, key)
     }
 
@@ -1082,7 +1083,7 @@ impl<'a> Transaction<'a> {
         self.get_answers(handle)?.get_type_trace(range)
     }
 
-    pub fn get_type_trace(&self, handle: &Handle, range: TextRange) -> Option<Type> {
+    pub(crate) fn get_type_trace(&self, handle: &Handle, range: TextRange) -> Option<Type> {
         self.get_type_trace_for_surface(handle, range)
     }
 
@@ -1320,7 +1321,7 @@ impl<'a> Transaction<'a> {
         let answers = self.get_answers(handle)?;
         let bindings = answers.bindings();
         any_name(&parsed, &|name| {
-            bindings.is_valid_key(&Key::BoundName(ShortIdentifier::expr_name(name)))
+            bindings.read(ShortIdentifier::expr_name(name)).is_some()
         })
         .then_some(parsed)
     }
@@ -1394,12 +1395,9 @@ impl<'a> Transaction<'a> {
                     import_from,
                 ))
             }
-            (
-                Some(AnyNodeRef::Identifier(id)),
-                Some(AnyNodeRef::StmtFunctionDef(stmt)),
-                Some(AnyNodeRef::StmtClassDef(_)),
-                _,
-            ) => {
+            (Some(AnyNodeRef::Identifier(id)), Some(AnyNodeRef::StmtFunctionDef(stmt)), _, _)
+                if Ast::enclosing_class(&covering_nodes[2..]).is_some() =>
+            {
                 // def id(...): ...
                 Some(IdentifierWithContext::from_stmt_method_def(
                     id,
@@ -1541,74 +1539,6 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    fn refine_keyword_argument_definition_for_class(
-        &self,
-        class_def: &StmtClassDef,
-        param_name: &Identifier,
-    ) -> Option<(TextRange, DefinitionMetadata)> {
-        let param_id = param_name.id();
-
-        // Prefer class field annotations/assignments when present.
-        for stmt in &class_def.body {
-            match stmt {
-                Stmt::AnnAssign(assign) if expr_matches_name(assign.target.as_ref(), param_id) => {
-                    return Some((assign.target.range(), DefinitionMetadata::Attribute));
-                }
-                Stmt::Assign(assign) => {
-                    if let Some(target) = assign
-                        .targets
-                        .iter()
-                        .find(|target| expr_matches_name(target, param_id))
-                    {
-                        return Some((target.range(), DefinitionMetadata::Attribute));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Fall back to __init__ parameters if no class field matches.
-        for stmt in &class_def.body {
-            if let Stmt::FunctionDef(function_def) = stmt
-                && function_def.name.id == dunder::INIT
-            {
-                for regular_param in function_def.parameters.args.iter() {
-                    if regular_param.name().id() == param_id {
-                        return Some((
-                            regular_param.name().range(),
-                            DefinitionMetadata::Variable(Some(SymbolKind::Variable)),
-                        ));
-                    }
-                }
-                for kwonly_param in function_def.parameters.kwonlyargs.iter() {
-                    if kwonly_param.name().id() == param_id {
-                        return Some((
-                            kwonly_param.name().range(),
-                            DefinitionMetadata::Variable(Some(SymbolKind::Variable)),
-                        ));
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    fn refine_keyword_argument_definition_for_callee(
-        &self,
-        ast: &ModModule,
-        callee_range: TextRange,
-        param_name: &Identifier,
-    ) -> Option<(TextRange, DefinitionMetadata)> {
-        let covering_nodes = Ast::locate_node(ast, callee_range.start());
-        match (covering_nodes.first(), covering_nodes.get(1)) {
-            (Some(AnyNodeRef::Identifier(_)), Some(AnyNodeRef::StmtClassDef(class_def))) => {
-                self.refine_keyword_argument_definition_for_class(class_def, param_name)
-            }
-            _ => None,
-        }
-    }
-
     fn get_type_at_impl(&self, handle: &Handle, position: TextSize) -> Option<Type> {
         self.get_type_at_impl_with_options(handle, position, true)
     }
@@ -1621,12 +1551,14 @@ impl<'a> Transaction<'a> {
         context: &IdentifierContext,
     ) -> ResolutionKind {
         match context {
-            IdentifierContext::Expr(expr_context) => ResolutionKind::Key(match expr_context {
-                ExprContext::Store => Key::Definition(ShortIdentifier::new(identifier)),
-                ExprContext::Load | ExprContext::Del | ExprContext::Invalid => {
-                    Key::BoundName(ShortIdentifier::new(identifier))
+            IdentifierContext::Expr(expr_context) => match expr_context {
+                ExprContext::Store => {
+                    ResolutionKind::Key(Key::Definition(ShortIdentifier::new(identifier)))
                 }
-            }),
+                ExprContext::Load | ExprContext::Del | ExprContext::Invalid => {
+                    ResolutionKind::Read(ShortIdentifier::new(identifier))
+                }
+            },
             // TODO: Handle relative import (via ModuleName::new_maybe_relative)
             IdentifierContext::ImportedModule { name, .. } => ResolutionKind::Type(Type::Module(
                 ModuleType::new(name.first_component(), OrderedSet::from_iter([*name])),
@@ -1649,6 +1581,9 @@ impl<'a> Transaction<'a> {
             IdentifierContext::MutableCapture => {
                 ResolutionKind::Key(Key::MutableCapture(ShortIdentifier::new(identifier)))
             }
+            IdentifierContext::ClassPatternKeyword => {
+                ResolutionKind::Key(Key::Anon(identifier.range))
+            }
             // A keyword name resolves to the matched parameter's declaration when
             // possible; otherwise it falls back to the selected call signature.
             IdentifierContext::KeywordArgument(callee_kind) => self
@@ -1659,8 +1594,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// The parameter declaration a keyword-argument name resolves to, if it
-    /// matches a parameter of the callee.
+    /// The declaration that a keyword-argument name resolves to, if any.
     fn keyword_argument_resolution(
         &self,
         handle: &Handle,
@@ -1674,20 +1608,14 @@ impl<'a> Transaction<'a> {
             FindPreference::default(),
         )
         .first()
-        .and_then(|item| {
-            let code_at_range = item.module.code_at(item.definition_range);
-            // If refinement failed, definition_range points to the callee itself,
-            // not a matching parameter.
-            if code_at_range != identifier.id.as_str() {
-                return None;
-            }
+        .map(|item| {
             let definition_handle =
                 handle.for_module(item.module.name(), item.module.path().dupe());
-            let id = Identifier::new(Name::new(code_at_range), item.definition_range);
-            Some(ResolutionKind::KeywordParameter(
+            let id = Identifier::new(identifier.id.clone(), item.definition_range);
+            ResolutionKind::KeywordParameter(
                 definition_handle,
                 Key::Definition(ShortIdentifier::new(&id)),
-            ))
+            )
         })
     }
 
@@ -1756,13 +1684,14 @@ impl<'a> Transaction<'a> {
                 // Dependency answers may be evicted, but the caller can still retain its signature.
                 self.get_active_call_argument_type_for_surface(handle, identifier.range.start())
             }
-            ResolutionKind::Key(key) => {
+            ResolutionKind::Key(_) | ResolutionKind::Read(_) => {
                 let answers = self.get_answers(handle)?;
                 let bindings = answers.bindings();
-                if !bindings.is_valid_key(&key) {
-                    return None;
-                }
-                let idx = bindings.key_to_idx(&key);
+                let idx = match kind {
+                    ResolutionKind::Key(key) => bindings.key_to_idx_hashed_opt(Hashed::new(&key)),
+                    ResolutionKind::Read(read) => bindings.read_target(read),
+                    _ => unreachable!("matched above"),
+                }?;
                 let mut ty = if matches!(context, IdentifierContext::Expr(ExprContext::Store)) {
                     answers
                         .get_class_field_type_at_definition(idx)
@@ -1805,7 +1734,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    pub fn get_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
+    pub(crate) fn get_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
         self.get_type_at_impl(handle, position)
     }
 
@@ -1819,7 +1748,7 @@ impl<'a> Transaction<'a> {
     /// intended for clients (such as the TSP `getComputedType` endpoint) that
     /// re-resolve declarations on their side and need the wire type to carry
     /// the original source declaration.
-    pub fn get_type_at_preserving_declaration(
+    pub(crate) fn get_type_at_preserving_declaration(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -1830,7 +1759,11 @@ impl<'a> Transaction<'a> {
     /// Computed type for the TSP `getComputedType` endpoint.
     ///
     /// TSP prefers raw bound types of identifiers since it re-resolves declarations.
-    pub fn get_computed_type_at_range(&self, handle: &Handle, range: TextRange) -> Option<Type> {
+    pub(crate) fn get_computed_type_at_range(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Option<Type> {
         // An empty range is a point query on the declaration-preserving path.
         if range.is_empty() {
             return self.get_type_at_preserving_declaration(handle, range.start());
@@ -1851,6 +1784,7 @@ impl<'a> Transaction<'a> {
             && matches!(
                 &kind,
                 ResolutionKind::Key(_)
+                    | ResolutionKind::Read(_)
                     | ResolutionKind::KeywordParameter(_, _)
                     | ResolutionKind::Type(_)
                     | ResolutionKind::ActiveCallArgument(_)
@@ -1873,7 +1807,7 @@ impl<'a> Transaction<'a> {
     /// prefers the result type over the dunder method signature. Used by the
     /// provide-type endpoint where `+pos` should return `Literal[False]` rather
     /// than the `__pos__` method signature.
-    pub fn get_result_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
+    pub(crate) fn get_result_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
         self.get_result_type_at_impl(handle, position)
     }
 
@@ -1891,7 +1825,7 @@ impl<'a> Transaction<'a> {
     ///    attribute/subscript targets, TypedDict values, yields).
     ///
     /// Returns `None` where neither applies.
-    pub fn get_expected_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
+    pub(crate) fn get_expected_type_at(&self, handle: &Handle, position: TextSize) -> Option<Type> {
         // Call-argument position: predict the active parameter's type from the
         // call signature. Works for not-yet-typed arguments and selects an overload.
         if let Some(ty) = self.get_active_call_argument_type_for_surface(handle, position) {
@@ -2045,17 +1979,57 @@ impl<'a> Transaction<'a> {
                     return Some((hop_handle, name, export));
                 }
                 ExportLocation::OtherModule(module, aliased_name) => {
+                    // `import x` or `import x as name` in `m` binds `name` to the module `x`, and
+                    // `from . import x` in a package binds `x` to its submodule.
+                    let imported_module = self.get_exports_data(&hop_handle).imported_module(&name);
                     if let Some(aliased_name) = aliased_name {
+                        // `from module import x as y` or `import module as y` in `m` defines a new
+                        // name `y`. Unless every import is followed, it is the definition, as a
+                        // renamed import in the importing module is. The symbol kind and deprecation
+                        // come from the end of the chain. Its documentation ranges are offsets in
+                        // another module, so they are dropped.
+                        if !matches!(
+                            preference.import_behavior,
+                            ImportBehavior::JumpThroughEverything
+                        ) {
+                            let location = self
+                                .get_exports_data(&hop_handle)
+                                .definition_range(&name)
+                                .expect("an aliased re-export is defined in its module");
+                            let (_, _, export) = self.resolve_named_import(
+                                handle,
+                                m,
+                                name.clone(),
+                                FindPreference {
+                                    import_behavior: ImportBehavior::JumpThroughEverything,
+                                    ..preference
+                                },
+                            )?;
+                            return Some((
+                                hop_handle,
+                                name,
+                                Export {
+                                    location,
+                                    doc_ranges: DocRanges::default(),
+                                    ..export
+                                },
+                            ));
+                        }
                         name = aliased_name;
                     }
-                    if module == m && hop_handle.path().is_init() {
-                        let submodule = m.append(&name);
-                        let sub_handle =
-                            self.import_handle_with_preference(&hop_handle, submodule, preference)?;
-                        let doc_ranges =
-                            DocRanges::of_docstring(self.get_module_docstring_range(&sub_handle));
+                    if let Some(imported_module) = imported_module.or_else(|| {
+                        (module == m && hop_handle.path().is_init()).then(|| m.append(&name))
+                    }) {
+                        let module_handle = self.import_handle_with_preference(
+                            &hop_handle,
+                            imported_module,
+                            preference,
+                        )?;
+                        let doc_ranges = DocRanges::of_docstring(
+                            self.get_module_docstring_range(&module_handle),
+                        );
                         return Some((
-                            sub_handle,
+                            module_handle,
                             name,
                             Export {
                                 location: TextRange::default(),
@@ -2158,12 +2132,7 @@ impl<'a> Transaction<'a> {
                 }
                 Some((handle.dupe(), export))
             }
-            IntermediateDefinition::NamedImport(
-                import_key,
-                module_name,
-                name,
-                original_name_range,
-            ) => {
+            IntermediateDefinition::NamedImport(import_key, module_name, name, alias) => {
                 let Some((def_handle, _, export)) =
                     self.resolve_named_import(handle, module_name, name.clone(), preference)
                 else {
@@ -2193,7 +2162,9 @@ impl<'a> Transaction<'a> {
                 };
                 let should_stop_at_import = match preference.import_behavior {
                     ImportBehavior::StopAtEverything => true,
-                    ImportBehavior::StopAtRenamedImports => original_name_range.is_some(),
+                    ImportBehavior::StopAtRenamedImports => {
+                        matches!(alias, ImportAlias::Renamed(_))
+                    }
                     ImportBehavior::JumpThroughEverything => false,
                 };
                 if should_stop_at_import {
@@ -2248,11 +2219,7 @@ impl<'a> Transaction<'a> {
     /// ranges read from current class metadata: a `Class` keeps the `Module` from when its type
     /// was solved, and a module is not rechecked when a dependency only moves code around.
     fn class_module(&self, handle: &Handle, cls: &Class) -> Option<Module> {
-        self.get_module_info(&self.imported_handle(
-            handle,
-            cls.module_name(),
-            cls.module_path().dupe(),
-        ))
+        self.get_module_info(&self.imported_handle(handle, cls.module_key()))
     }
 
     /// The references in `references_by_module` that point at the definition at `definition_range`
@@ -2449,14 +2416,16 @@ impl<'a> Transaction<'a> {
         Some((module, range, doc_ranges))
     }
 
-    pub fn key_to_export(
+    /// The export the key `idx` of `handle`'s bindings (a key of the main table, or a read's
+    /// target) leads to.
+    pub(crate) fn key_to_export(
         &self,
         handle: &Handle,
-        key: &Key,
+        idx: Idx<Key>,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         self.ad_hoc_solve(handle, "key_to_export", |solver| {
-            self.key_to_export_with_solver(&solver, handle, key, preference)
+            self.key_to_export_with_solver(&solver, handle, idx, preference)
         })
         .flatten()
     }
@@ -2593,12 +2562,12 @@ impl<'a> Transaction<'a> {
         &self,
         solver: &AnswersSolver<TransactionHandle<'_>>,
         handle: &Handle,
-        key: &Key,
+        idx: Idx<Key>,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         let answers = solver.current();
         let bindings = answers.bindings();
-        let def_key = find_definition_key_from(bindings, key)?;
+        let def_key = find_definition_key_from(bindings, idx)?;
         let intermediate_definition = create_intermediate_definition_from(bindings, def_key)?;
         let (definition_handle, mut export) =
             self.resolve_intermediate_definition(handle, intermediate_definition, preference)?;
@@ -2609,7 +2578,7 @@ impl<'a> Transaction<'a> {
             export.symbol_kind = Some(SymbolKind::Parameter);
         }
         if let Some(symbol_kind) = export.symbol_kind
-            && let Some(info) = answers.get_idx(bindings.key_to_idx(key))
+            && let Some(info) = answers.get_idx(idx)
         {
             let symbol_kind = match (symbol_kind, info.ty()) {
                 // A name bound to a bound method, like `choice = _inst.choice` in `random`, is
@@ -2682,14 +2651,34 @@ impl<'a> Transaction<'a> {
         key: &Key,
         preference: FindPreference,
     ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
+        self.find_export_at(handle, preference, |bindings| {
+            bindings.key_to_idx_hashed_opt(Hashed::new(key))
+        })
+    }
+
+    fn find_export_for_read(
+        &self,
+        handle: &Handle,
+        read: ShortIdentifier,
+        preference: FindPreference,
+    ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
+        self.find_export_at(handle, preference, |bindings| bindings.read_target(read))
+    }
+
+    /// The export of the key of `handle`'s bindings that `idx` finds, if it finds one.
+    fn find_export_at(
+        &self,
+        handle: &Handle,
+        preference: FindPreference,
+        idx: impl FnOnce(&Bindings) -> Option<Idx<Key>>,
+    ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
         let answers = self
             .get_answers(handle)
             .ok_or(EmptyResponseReason::AnswersNotFound)?;
-        let bindings = answers.bindings();
-        if !bindings.is_valid_key(key) {
+        let Some(idx) = idx(answers.bindings()) else {
             return Ok(None);
-        }
-        Ok(self.key_to_export(handle, key, preference))
+        };
+        Ok(self.key_to_export(handle, idx, preference))
     }
 
     fn find_definition_for_name_def(
@@ -2699,7 +2688,15 @@ impl<'a> Transaction<'a> {
         preference: FindPreference,
     ) -> Result<Option<FindDefinitionItemWithDocstring>, EmptyResponseReason> {
         let def_key = Key::Definition(ShortIdentifier::new(name));
-        let Some((
+        self.find_export_for_key(handle, &def_key, preference)?
+            .map(|export| self.name_definition_item(export, name))
+            .transpose()
+    }
+
+    /// The definition of `name` at `export`, in the module of its handle.
+    fn name_definition_item(
+        &self,
+        (
             handle,
             Export {
                 location,
@@ -2707,29 +2704,27 @@ impl<'a> Transaction<'a> {
                 doc_ranges,
                 ..
             },
-        )) = self.find_export_for_key(handle, &def_key, preference)?
-        else {
-            return Ok(None);
-        };
+        ): (Handle, Export),
+        name: &Identifier,
+    ) -> Result<FindDefinitionItemWithDocstring, EmptyResponseReason> {
         let module_info = self
             .get_module_info(&handle)
             .ok_or(EmptyResponseReason::ModuleInfoNotFound)?;
-        Ok(Some(FindDefinitionItemWithDocstring {
+        Ok(FindDefinitionItemWithDocstring {
             metadata: DefinitionMetadata::VariableOrAttribute(symbol_kind),
             definition_range: location,
             module: module_info,
             doc_ranges,
             display_name: Some(name.id.to_string()),
-        }))
+        })
     }
 
-    pub fn find_definition_for_name_use(
+    pub(crate) fn find_definition_for_name_use(
         &self,
         handle: &Handle,
         name: &Identifier,
         preference: FindPreference,
     ) -> Result<Option<FindDefinitionItemWithDocstring>, EmptyResponseReason> {
-        let use_key = Key::BoundName(ShortIdentifier::new(name));
         let Some((
             handle,
             Export {
@@ -2738,7 +2733,7 @@ impl<'a> Transaction<'a> {
                 doc_ranges,
                 ..
             },
-        )) = self.find_export_for_key(handle, &use_key, preference)?
+        )) = self.find_export_for_read(handle, ShortIdentifier::new(name), preference)?
         else {
             return Ok(None);
         };
@@ -3118,26 +3113,34 @@ impl<'a> Transaction<'a> {
         Ok(Some(defs))
     }
 
-    /// Return the declared TypedDict and key when the cursor is on a string subscript.
-    fn typed_dict_key_at(
+    /// Return the declared TypedDict and the key when the cursor is on a string key of a
+    /// subscript or a dict display whose type is that TypedDict.
+    fn typed_dict_key_at<'n>(
         &self,
         handle: &Handle,
-        position: TextSize,
-        covering_nodes: &[AnyNodeRef],
-    ) -> Option<(ClassType, Name)> {
-        let subscript = covering_nodes.iter().find_map(|node| match node {
-            AnyNodeRef::ExprSubscript(subscript) => Some(subscript),
+        covering_nodes: &[AnyNodeRef<'n>],
+    ) -> Option<(ClassType, &'n ExprStringLiteral)> {
+        let (key, parent) = covering_nodes.windows(2).find_map(|nodes| match nodes {
+            [AnyNodeRef::ExprStringLiteral(key), parent] => Some((*key, *parent)),
             _ => None,
         })?;
-        let Expr::StringLiteral(key) = subscript.slice.as_ref() else {
-            return None;
+        let typed_dict_range = match parent {
+            AnyNodeRef::ExprSubscript(subscript) if subscript.slice.range() == key.range() => {
+                subscript.value.range()
+            }
+            AnyNodeRef::ExprDict(dict)
+                if dict.items.iter().any(|item| {
+                    item.key
+                        .as_ref()
+                        .is_some_and(|item_key| item_key.range() == key.range())
+                }) =>
+            {
+                dict.range()
+            }
+            _ => return None,
         };
-        if !key.range().contains(position) {
-            return None;
-        }
 
-        let name = Name::new(key.value.to_str());
-        let base_type = self.get_type_trace(handle, subscript.value.range())?;
+        let base_type = self.get_type_trace(handle, typed_dict_range)?;
         let (Type::ClassType(typed_dict) | Type::PartialTypedDict(typed_dict)) = &base_type else {
             return None;
         };
@@ -3147,7 +3150,7 @@ impl<'a> Transaction<'a> {
         {
             return None;
         }
-        Some((typed_dict.clone(), name))
+        Some((typed_dict.clone(), key))
     }
 
     /// Resolve a TypedDict key to its field declaration.
@@ -3188,7 +3191,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn find_definition_for_attribute(
+    pub(crate) fn find_definition_for_attribute(
         &self,
         handle: &Handle,
         base_range: TextRange,
@@ -3329,62 +3332,108 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    /// Like `find_definition_for_keyword_argument`, but gets the callee module's AST from `get_ast`.
+    /// Like `find_definition_for_keyword_argument`, but gets a declaration's module AST from
+    /// `get_ast`.
+    ///
+    /// A keyword names a parameter of what the call invokes: the `__init__` or `__new__` of a
+    /// class, or the `__call__` of an instance. If none of them takes the keyword, as with the
+    /// `__call__(*args, **kwargs)` of a decorator wrapper, the keyword names a parameter of the
+    /// callee's own declaration. A class whose `__init__` or `__new__` in the MRO is synthesized
+    /// takes its fields instead, which an attribute lookup finds through the MRO. A keyword that
+    /// no declaration takes, such as one that only `**kwargs` accepts, names nothing.
     pub(crate) fn find_definition_for_keyword_argument_with_ast(
         &self,
         handle: &Handle,
         identifier: &Identifier,
         callee_kind: &CalleeKind,
         preference: FindPreference,
-        get_ast: impl Fn(&ModuleInfo) -> Arc<ModModule>,
+        get_ast: impl Fn(&Module) -> Arc<ModModule>,
     ) -> Vec<FindDefinitionItem> {
-        // NOTE(grievejia): There might be a better way to compute this that doesn't require 2 containing node
-        // traversal, once we gain access to the callee function def from callee_kind directly.
-        let callee_locations = self.get_callee_location(handle, callee_kind, preference);
-        if callee_locations.is_empty() {
-            return vec![];
-        }
-
-        // Group all locations by their containing module, so later we could avoid reparsing
-        // the same module multiple times.
-        let location_count = callee_locations.len();
-        let mut modules_to_ranges: SmallMap<Module, Vec<TextRange>> =
-            SmallMap::with_capacity(location_count);
-        for TextRangeWithModule { module, range } in callee_locations.into_iter() {
-            modules_to_ranges.entry(module).or_default().push(range)
-        }
-
-        let mut results: Vec<FindDefinitionItem> = Vec::with_capacity(location_count);
-        for (module_info, ranges) in modules_to_ranges.into_iter() {
-            let ast = get_ast(&module_info);
-
-            for range in ranges.into_iter() {
-                let (metadata, definition_range) = if let Some((definition_range, metadata)) = self
-                    .refine_keyword_argument_definition_for_callee(ast.as_ref(), range, identifier)
-                {
-                    (metadata, definition_range)
-                } else if let Some(param_range) =
-                    self.refine_param_location_for_callee(ast.as_ref(), range, identifier)
-                {
-                    (
-                        DefinitionMetadata::Variable(Some(SymbolKind::Parameter)),
-                        param_range,
-                    )
-                } else {
-                    // TODO(grievejia): Should we filter out unrefinable ranges here?
-                    (
-                        DefinitionMetadata::Variable(Some(SymbolKind::Variable)),
-                        range,
-                    )
-                };
-                results.push(FindDefinitionItem {
-                    metadata,
-                    definition_range,
-                    module: module_info.dupe(),
+        let callee_range = match callee_kind {
+            CalleeKind::Function(name) => name.range,
+            CalleeKind::Method(base_range, name) => base_range.cover(name.range),
+            CalleeKind::Unknown => return Vec::new(),
+        };
+        let parameters = |targets: Vec<FindDefinitionItemWithDocstring>| {
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let definition_range = self.refine_param_location_for_callee(
+                        get_ast(&target.module).as_ref(),
+                        target.definition_range,
+                        identifier,
+                    )?;
+                    Some(FindDefinitionItem {
+                        metadata: DefinitionMetadata::Variable(Some(SymbolKind::Parameter)),
+                        definition_range,
+                        module: target.module,
+                    })
                 })
-            }
+                .collect::<Vec<_>>()
+        };
+        let callee_type = self.get_type_trace(handle, callee_range);
+        let call_target_parameters = parameters(callee_type.clone().map_or_else(Vec::new, |ty| {
+            self.find_call_target_definitions(handle, preference, ty)
+        }));
+        if !call_target_parameters.is_empty() {
+            return call_target_parameters;
         }
-        results
+        if let Some(Type::ClassDef(cls)) = &callee_type
+            && self.synthesized_constructor_takes_field(handle, cls, identifier.id())
+        {
+            return self
+                .find_attribute_definition_for_base_type(
+                    handle,
+                    preference,
+                    Type::ClassDef(cls.dupe()),
+                    identifier.id(),
+                )
+                .map_or_else(
+                    |_| Vec::new(),
+                    |fields| {
+                        fields
+                            .into_iter()
+                            .map(|field| FindDefinitionItem {
+                                metadata: field.metadata,
+                                definition_range: field.definition_range,
+                                module: field.module,
+                            })
+                            .collect()
+                    },
+                );
+        }
+        parameters(match callee_kind {
+            CalleeKind::Function(name) => self
+                .find_definition_for_name_use(handle, name, preference)
+                .unwrap_or(None)
+                .into_iter()
+                .collect(),
+            CalleeKind::Method(base_range, name) => self
+                .find_definition_for_attribute(handle, *base_range, name.id(), preference)
+                .map_or_else(|_| Vec::new(), Vec1::into_vec),
+            CalleeKind::Unknown => unreachable!("an unknown callee returns early"),
+        })
+    }
+
+    /// Whether the `__init__` or `__new__` that the MRO of `cls` gives is synthesized, as for a
+    /// dataclass, a `NamedTuple`, or a TypedDict, and takes the field `name` as a keyword. The
+    /// type checker records each such keyword as a reference to the field.
+    fn synthesized_constructor_takes_field(
+        &self,
+        handle: &Handle,
+        cls: &Class,
+        name: &Name,
+    ) -> bool {
+        self.ad_hoc_solve(handle, "synthesized_constructor_takes_field", |solver| {
+            [dunder::INIT, dunder::NEW].iter().any(|dunder| {
+                solver.get_class_member(cls, dunder).is_some_and(|member| {
+                    matches!(
+                        member.ty().toplevel_func_metadata().map(|meta| &meta.kind),
+                        Some(FunctionKind::Synthesized(_))
+                    )
+                })
+            }) && solver.synthesized_constructor_takes_field(cls, name)
+        }) == Some(true)
     }
 
     /// Return the cached AST for a module, parsing its contents if unavailable.
@@ -3392,33 +3441,11 @@ impl<'a> Transaction<'a> {
     pub(crate) fn get_ast_or_parse_module(
         &self,
         handle: &Handle,
-        module: &ModuleInfo,
+        module: &Module,
     ) -> Arc<ModModule> {
         let module_handle = handle.for_module(module.name(), module.path().dupe());
         self.get_ast(&module_handle)
             .unwrap_or_else(|| Ast::parse(module.contents(), module.source_type()).0.into())
-    }
-
-    fn get_callee_location(
-        &self,
-        handle: &Handle,
-        callee_kind: &CalleeKind,
-        preference: FindPreference,
-    ) -> Vec<TextRangeWithModule> {
-        let defs = match callee_kind {
-            CalleeKind::Function(name) => self
-                .find_definition_for_name_use(handle, name, preference)
-                .unwrap_or(None)
-                .map_or(vec![], |item| vec![item]),
-            CalleeKind::Method(base_range, name) => self
-                .find_definition_for_attribute(handle, *base_range, name.id(), preference)
-                .map(Vec1::into_vec)
-                .unwrap_or_default(),
-            CalleeKind::Unknown => vec![],
-        };
-        defs.into_iter()
-            .map(|item| TextRangeWithModule::new(item.module, item.definition_range))
-            .collect()
     }
 
     fn setattr_name_literal_at(
@@ -3435,7 +3462,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Find the definition, metadata and optionally the docstring for the given position.
-    pub fn find_definition(
+    pub(crate) fn find_definition(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -3565,17 +3592,13 @@ impl<'a> Transaction<'a> {
                             && let Some(AnyNodeRef::ExprCall(call)) = covering_nodes.get(1)
                             && call.func.range() == id.range
                             && let Some(answers) = self.get_answers(handle)
+                            && let Some(idx) =
+                                answers.bindings().read_target(ShortIdentifier::new(&id))
+                            && let Some(ty) = answers.get_type_at(idx)
                         {
-                            let bindings = answers.bindings();
-                            let key = Key::BoundName(ShortIdentifier::new(&id));
-                            if bindings.is_valid_key(&key)
-                                && let Some(ty) = answers.get_type_at(bindings.key_to_idx(&key))
-                            {
-                                let defs =
-                                    self.find_call_target_definitions(handle, preference, ty);
-                                if let Ok(defs) = Vec1::try_from_vec(defs) {
-                                    return Ok(defs);
-                                }
+                            let defs = self.find_call_target_definitions(handle, preference, ty);
+                            if let Ok(defs) = Vec1::try_from_vec(defs) {
+                                return Ok(defs);
                             }
                         }
                         // This is a usage of the variable
@@ -3652,14 +3675,27 @@ impl<'a> Transaction<'a> {
                         name_after_import,
                     },
             }) => {
-                match self.find_definition_for_name_def(handle, &name_after_import, preference)? {
+                let definition = if identifier.range == name_after_import.range {
+                    self.find_definition_for_name_def(handle, &identifier, preference)?
+                } else {
+                    let import = IntermediateDefinition::NamedImport(
+                        identifier.range,
+                        resolve_relative_module_name(handle, module_name, dots),
+                        identifier.id.clone(),
+                        ImportAlias::NoAlias,
+                    );
+                    self.resolve_intermediate_definition(handle, import, preference)
+                        .map(|export| self.name_definition_item(export, &identifier))
+                        .transpose()?
+                };
+                match definition {
                     Some(item) => self.remap_find_definition_non_python_import_file(
                         item,
                         handle,
                         preference,
                         module_name,
                         dots,
-                        name_after_import,
+                        &identifier,
                     ),
                     None => Err(EmptyResponseReason::DefinitionNotFound {
                         name: identifier.id.to_string(),
@@ -3826,6 +3862,33 @@ impl<'a> Transaction<'a> {
             }
             Some(IdentifierWithContext {
                 identifier,
+                context: IdentifierContext::ClassPatternKeyword,
+            }) => {
+                let answers = self
+                    .get_answers(handle)
+                    .ok_or(EmptyResponseReason::AnswersNotFound)?;
+                let bindings = answers.bindings();
+                let key = Key::Anon(identifier.range);
+                if bindings.is_valid_key(&key)
+                    && let Binding::PatternMatchClassKeyword(pattern) =
+                        bindings.get(bindings.key_to_idx(&key))
+                    && let Some(subject_type) = answers.get_type_at(pattern.2)
+                {
+                    self.find_attribute_definition_for_base_type(
+                        handle,
+                        preference,
+                        subject_type,
+                        identifier.id(),
+                    )
+                } else {
+                    Err(EmptyResponseReason::DefinitionNotFound {
+                        name: identifier.id.to_string(),
+                        context: DefinitionContext::Attribute,
+                    })
+                }
+            }
+            Some(IdentifierWithContext {
+                identifier,
                 context: IdentifierContext::MutableCapture,
             }) => {
                 // `global x` or `nonlocal x` — resolve through the MutableCapture
@@ -3876,9 +3939,8 @@ impl<'a> Transaction<'a> {
                         }),
                     };
                 }
-                if let Some((typed_dict, name)) =
-                    self.typed_dict_key_at(handle, position, &covering_nodes)
-                {
+                if let Some((typed_dict, key)) = self.typed_dict_key_at(handle, &covering_nodes) {
+                    let name = Name::new(key.value.to_str());
                     return match self.find_definition_for_typed_dict_key(handle, &typed_dict, &name)
                     {
                         Some(definition) => Ok(vec1![definition]),
@@ -3930,7 +3992,7 @@ impl<'a> Transaction<'a> {
         Ok(Vec1::try_from_vec(defs).ok())
     }
 
-    pub fn goto_definition(
+    pub(crate) fn goto_definition(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -3954,7 +4016,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Finds ancestor declarations directly from class fields and the MRO.
-    pub fn parent_declarations(
+    pub(crate) fn parent_declarations(
         &self,
         handle: &Handle,
         range: TextRange,
@@ -4010,7 +4072,7 @@ impl<'a> Transaction<'a> {
         .unwrap_or_default()
     }
 
-    pub fn goto_declaration(
+    pub(crate) fn goto_declaration(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -4057,11 +4119,7 @@ impl<'a> Transaction<'a> {
         };
 
         if let Some(func_id) = metadata.kind.as_func_def_id() {
-            let def_handle = self.imported_handle(
-                handle,
-                func_id.module_name(),
-                func_id.module_key().path().dupe(),
-            );
+            let def_handle = self.imported_handle(handle, func_id.module_key());
             // The binding table already holds the `def` name, so this stays a
             // read-only lookup with nothing to solve.
             let Some(answers) = self.get_answers(&def_handle) else {
@@ -4111,7 +4169,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    pub fn goto_type_definition(
+    pub(crate) fn goto_type_definition(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -4198,7 +4256,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Produce code actions that makes edits local to the file.
-    pub fn local_quickfix_code_actions_sorted(
+    pub(crate) fn local_quickfix_code_actions_sorted(
         &self,
         handle: &Handle,
         range: TextRange,
@@ -4661,7 +4719,7 @@ impl<'a> Transaction<'a> {
         });
     }
 
-    pub fn redundant_cast_fix_all_edits(
+    pub(crate) fn redundant_cast_fix_all_edits(
         &self,
         handle: &Handle,
     ) -> Option<Vec<(Module, TextRange, String)>> {
@@ -4692,7 +4750,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    pub fn pytest_fixture_type_annotation_code_actions(
+    pub(crate) fn pytest_fixture_type_annotation_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4706,7 +4764,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn extract_function_code_actions(
+    pub(crate) fn extract_function_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4714,7 +4772,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::extract_function::extract_function_code_actions(self, handle, selection)
     }
 
-    pub fn extract_field_code_actions(
+    pub(crate) fn extract_field_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4722,7 +4780,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::extract_field::extract_field_code_actions(self, handle, selection)
     }
 
-    pub fn extract_variable_code_actions(
+    pub(crate) fn extract_variable_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4730,7 +4788,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::extract_variable::extract_variable_code_actions(self, handle, selection)
     }
 
-    pub fn invert_boolean_code_actions(
+    pub(crate) fn invert_boolean_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4738,7 +4796,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::invert_boolean::invert_boolean_code_actions(self, handle, selection)
     }
 
-    pub fn extract_superclass_code_actions(
+    pub(crate) fn extract_superclass_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4746,7 +4804,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::extract_superclass::extract_superclass_code_actions(self, handle, selection)
     }
 
-    pub fn implement_abstract_members_code_actions(
+    pub(crate) fn implement_abstract_members_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4760,7 +4818,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn pull_members_up_code_actions(
+    pub(crate) fn pull_members_up_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4768,7 +4826,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::move_members::pull_members_up_code_actions(self, handle, selection)
     }
 
-    pub fn push_members_down_code_actions(
+    pub(crate) fn push_members_down_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4776,7 +4834,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::move_members::push_members_down_code_actions(self, handle, selection)
     }
 
-    pub fn move_module_member_code_actions(
+    pub(crate) fn move_module_member_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4804,7 +4862,7 @@ impl<'a> Transaction<'a> {
         context: &MoveModuleMemberContext,
         target_handle: &Handle,
         import_format: ImportFormat,
-    ) -> Option<Vec1<(ModuleInfo, TextRange, String)>> {
+    ) -> Option<Vec1<(Module, TextRange, String)>> {
         quick_fixes::move_module::build_module_member_move_edits(
             self,
             handle,
@@ -4814,7 +4872,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn make_local_function_top_level_code_actions(
+    pub(crate) fn make_local_function_top_level_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4828,7 +4886,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn inline_variable_code_actions(
+    pub(crate) fn inline_variable_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4836,7 +4894,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::inline_variable::inline_variable_code_actions(self, handle, selection)
     }
 
-    pub fn inline_method_code_actions(
+    pub(crate) fn inline_method_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4844,7 +4902,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::inline_method::inline_method_code_actions(self, handle, selection)
     }
 
-    pub fn inline_parameter_code_actions(
+    pub(crate) fn inline_parameter_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4852,7 +4910,14 @@ impl<'a> Transaction<'a> {
         quick_fixes::inline_parameter::inline_parameter_code_actions(self, handle, selection)
     }
 
-    pub fn safe_delete_code_actions(
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Not wired into the server yet: https://github.com/pyrefly-org/pyrefly/issues/5938"
+        )
+    )]
+    pub(crate) fn safe_delete_code_actions(
         &mut self,
         handle: &Handle,
         selection: TextRange,
@@ -4860,14 +4925,14 @@ impl<'a> Transaction<'a> {
         quick_fixes::safe_delete::safe_delete_code_actions(self, handle, selection)
     }
 
-    pub fn introduce_parameter_code_actions(
+    pub(crate) fn introduce_parameter_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
     ) -> Option<Vec<LocalRefactorCodeAction>> {
         quick_fixes::introduce_parameter::introduce_parameter_code_actions(self, handle, selection)
     }
-    pub fn convert_star_import_code_actions(
+    pub(crate) fn convert_star_import_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4875,7 +4940,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::convert_star_import::convert_star_import_code_actions(self, handle, selection)
     }
 
-    pub fn convert_dict_code_actions(
+    pub(crate) fn convert_dict_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -4883,7 +4948,7 @@ impl<'a> Transaction<'a> {
         quick_fixes::convert_dict::convert_dict_code_actions(self, handle, selection)
     }
 
-    pub fn change_signature_code_actions(
+    pub(crate) fn change_signature_code_actions(
         &self,
         handle: &Handle,
         selection: TextRange,
@@ -5020,7 +5085,7 @@ impl<'a> Transaction<'a> {
         paths
     }
 
-    pub fn prepare_rename(&self, handle: &Handle, position: TextSize) -> Option<TextRange> {
+    pub(crate) fn prepare_rename(&self, handle: &Handle, position: TextSize) -> Option<TextRange> {
         let identifier_context = self.identifier_at(handle, position);
         let symbol_literal_range = if identifier_context.is_none()
             && let Some(answers) = self.get_answers(handle)
@@ -5040,35 +5105,51 @@ impl<'a> Transaction<'a> {
                     return None;
                 }
             }
-            entry.map(|entry| entry.range).or_else(|| {
-                bindings
-                    .dunder_slots_entry_at(position)
-                    .map(|entry| entry.name.range)
-            })
+            entry
+                .map(|entry| entry.range)
+                .or_else(|| {
+                    bindings
+                        .dunder_slots_entry_at(position)
+                        .map(|entry| entry.name.range)
+                })
+                .or_else(|| {
+                    let ast = self.get_ast(handle)?;
+                    let (_, key) =
+                        self.typed_dict_key_at(handle, &Ast::locate_node(&ast, position))?;
+                    Some(key.as_single_part_string()?.content_range())
+                })
         } else {
             None
         };
 
-        let definitions = self
-            .find_definition(
-                handle,
-                position,
-                FindPreference {
-                    import_behavior: ImportBehavior::StopAtRenamedImports,
-                    resolve_call_dunders: false,
-                    ..Default::default()
-                },
-            )
-            .map(Vec1::into_vec)
-            .unwrap_or_default();
+        let definitions = match self.find_definition(
+            handle,
+            position,
+            FindPreference {
+                import_behavior: ImportBehavior::StopAtRenamedImports,
+                resolve_call_dunders: false,
+                ..Default::default()
+            },
+        ) {
+            Ok(definitions) => definitions.into_vec(),
+            // Answers can be evicted, as after the SCIP hook, and rename computes them again. A
+            // string is renamed only with answers, so `symbol_literal_range` is `None` here.
+            Err(EmptyResponseReason::AnswersNotFound) => Vec::new(),
+            // Rename makes no edits for a name with no definition.
+            Err(_) => return None,
+        };
 
-        if symbol_literal_range.is_some()
-            && (definitions.is_empty()
-                || definitions
-                    .iter()
-                    .any(|definition| definition.module.path().is_bundled()))
-        {
-            return None;
+        // Renaming a string rewrites its text, so each definition must spell that same text. A
+        // field of a functional TypedDict is declared by a string literal, quotes included.
+        if let Some(literal_range) = symbol_literal_range {
+            let module = self.get_module_info(handle)?;
+            let literal = module.code_at(literal_range);
+            if definitions.iter().any(|definition| {
+                definition.module.path().is_bundled()
+                    || definition.module.code_at(definition.definition_range) != literal
+            }) {
+                return None;
+            }
         }
 
         for FindDefinitionItemWithDocstring {
@@ -5106,7 +5187,7 @@ impl<'a> Transaction<'a> {
             .or(symbol_literal_range)
     }
 
-    pub fn find_local_references(
+    pub(crate) fn find_local_references(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -5125,7 +5206,11 @@ impl<'a> Transaction<'a> {
 
     /// Finds textual occurrences of the symbol at `position` without resolving class calls
     /// through their constructor dunders.
-    pub fn find_local_occurrences(&self, handle: &Handle, position: TextSize) -> Vec<TextRange> {
+    pub(crate) fn find_local_occurrences(
+        &self,
+        handle: &Handle,
+        position: TextSize,
+    ) -> Vec<TextRange> {
         self.find_local_references_with_preference(
             handle,
             position,
@@ -5186,14 +5271,11 @@ impl<'a> Transaction<'a> {
 
         // An import resolves to a module or to a name that its module exports, so resolving
         // this file's imports cannot find a class member, for example.
-        let is_importable = matches!(definition_metadata, DefinitionMetadata::Module)
-            || matches!(
-                self.get_exports(&handle.for_module(module.name(), module.path().dupe()))
-                    .get(definition_name),
-                Some(ExportLocation::ThisModule(export))
-                    if matches_definition(export.location, definition_name.as_str())
-            );
-        if is_importable {
+        if matches!(definition_metadata, DefinitionMetadata::Module)
+            || self
+                .get_exports(&handle.for_module(module.name(), module.path().dupe()))
+                .contains_key(definition_name)
+        {
             for ((imported_module_name, imported_name), ranges) in index
                 .externally_defined_variable_references
                 .iter()
@@ -5203,7 +5285,10 @@ impl<'a> Transaction<'a> {
                     handle,
                     *imported_module_name,
                     imported_name.clone(),
-                    FindPreference::default(),
+                    FindPreference {
+                        import_behavior: ImportBehavior::StopAtRenamedImports,
+                        ..Default::default()
+                    },
                 ) && imported_handle.path().as_path() == module.path().as_path()
                     && matches_definition(export.location, resolved_name.as_str())
                 {
@@ -5330,22 +5415,75 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         definition_range: TextRange,
     ) -> Option<TextRange> {
-        let answers = self.get_answers(handle)?;
-        let bindings = answers.bindings();
-        let name = Name::new(bindings.module().code_at(definition_range));
-        let (canonical_range, branches) =
-            reference_assignment_group(bindings, &name, definition_range)?;
+        let (canonical_range, declarations) = self.declaration_group(handle, definition_range)?;
         // A static declaration need not be recorded in the assignment group, such as a
         // parameter bound before the body's static scope is initialized.
-        if !branches
-            .iter()
-            .any(|branch| bindings.idx_to_key(branch.value_key).range() == canonical_range)
-        {
+        if !declarations.contains(&canonical_range) {
             return None;
         }
         let key = Key::Definition(ShortIdentifier::from_text_range(canonical_range));
         self.local_definition_range(handle, &key)?;
         Some(canonical_range)
+    }
+
+    /// The declarations that are one symbol with the declaration at `range`, and the static one
+    /// among them, which other modules resolve to. These are the assignments to one name in its
+    /// scope, and the occurrences that the binder links to one of them, such as the parameter of
+    /// each signature in an `@overload` chain, or a `global` name.
+    fn declaration_group(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Option<(TextRange, Vec<TextRange>)> {
+        let answers = self.get_answers(handle)?;
+        let bindings = answers.bindings();
+        let module = bindings.module();
+        let links = bindings.linked_definitions();
+        let name = Name::new(module.code_at(range));
+        let assignments = |range: TextRange| {
+            let (static_range, branches) = reference_assignment_group(bindings, &name, range)?;
+            let ranges = branches
+                .iter()
+                .map(|branch| bindings.idx_to_key(branch.value_key))
+                .filter(|key| self.local_definition_range(handle, key).is_some())
+                .map(Ranged::range)
+                .filter(|range| module.code_at(*range) == name.as_str())
+                .collect::<Vec<_>>();
+            Some((static_range, ranges))
+        };
+        let mut declarations = vec![range];
+        let mut next = 0;
+        while let Some(&declaration) = declarations.get(next) {
+            next += 1;
+            let members = links
+                .get(&declaration)
+                .copied()
+                .into_iter()
+                .chain(
+                    links
+                        .iter()
+                        .filter(|(_, definition)| **definition == declaration)
+                        .map(|(occurrence, _)| *occurrence),
+                )
+                .chain(assignments(declaration).map_or_else(Vec::new, |(_, ranges)| ranges))
+                .collect::<Vec<_>>();
+            for member in members {
+                if !declarations.contains(&member) {
+                    declarations.push(member);
+                }
+            }
+        }
+        // Each link goes to a definition that has no link of its own, so a group has at most one
+        // link target.
+        let static_range = match declarations
+            .iter()
+            .find_map(|declaration| links.get(declaration))
+        {
+            Some(&definition) => assignments(definition).map_or(definition, |(range, _)| range),
+            None => assignments(range)?.0,
+        };
+        declarations.sort_by_key(|declaration| declaration.start());
+        Some((static_range, declarations))
     }
 
     /// The references in `handle` to the definition at `definition_range` in `module`. If
@@ -5362,14 +5500,25 @@ impl<'a> Transaction<'a> {
         dispatch_ancestors: Option<&HashSet<Class>>,
     ) -> Option<Vec<TextRange>> {
         let requested_range = definition_range;
-        if options.include_reassignments
-            && handle.path() == module.path()
-            && let Some(canonical_range) = self.canonical_reference_range(handle, definition_range)
-        {
-            definition_range = canonical_range;
-            if matches!(definition_metadata, DefinitionMetadata::Attribute) {
+        if handle.path() == module.path() {
+            let canonical_range = options
+                .include_reassignments
+                .then(|| self.canonical_reference_range(handle, definition_range))
+                .flatten();
+            // A reassigned class field and a module variable, such as `f` in `lib.f`, are also
+            // variables of their scope, where plain names refer to them.
+            if matches!(definition_metadata, DefinitionMetadata::Attribute)
+                && (canonical_range.is_some()
+                    || matches!(
+                        self.get_exports(handle).get(&Name::new(module.code_at(definition_range))),
+                        Some(ExportLocation::ThisModule(export)) if export.location == definition_range
+                    ))
+            {
                 definition_metadata =
                     DefinitionMetadata::VariableOrAttribute(Some(SymbolKind::Attribute));
+            }
+            if let Some(canonical_range) = canonical_range {
+                definition_range = canonical_range;
             }
         }
         let definition_name = Name::new(module.code_at(definition_range));
@@ -5446,8 +5595,10 @@ impl<'a> Transaction<'a> {
                 .and_then(|solutions| solutions.get_index())
         {
             let index = index.lock();
-            for attribute_references in [&index.slot_references, &index.keyword_argument_references]
-            {
+            for attribute_references in [
+                &index.string_literal_references,
+                &index.keyword_argument_references,
+            ] {
                 references.extend(self.recorded_attribute_references(
                     handle,
                     attribute_references,
@@ -5469,7 +5620,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Returns implicit constructor-protocol references to a definition in `handle`.
-    pub(crate) fn constructor_references_from_definition(
+    fn constructor_references_from_definition(
         &self,
         handle: &Handle,
         definition_metadata: &DefinitionMetadata,
@@ -5644,42 +5795,46 @@ impl<'a> Transaction<'a> {
     fn keyword_argument_references_from_parameter_definition(
         &self,
         handle: &Handle,
-        definition_module: &ModuleInfo,
+        definition_module: &Module,
         definition_range: TextRange,
         expected_name: &Name,
     ) -> Vec<TextRange> {
-        let keyword_args = self.collect_local_keyword_arguments_by_name(handle, expected_name);
-        if keyword_args.is_empty() {
+        let keywords = self.collect_local_keyword_arguments_by_name(handle, expected_name);
+        if keywords.is_empty() {
             return Vec::new();
         }
-
-        let definition_ast = self.get_ast_or_parse_module(handle, definition_module);
-
-        let mut references = Vec::new();
-        for (kw_identifier, callee_kind) in keyword_args {
-            let callee_locations =
-                self.get_callee_location(handle, &callee_kind, FindPreference::default());
-
-            for TextRangeWithModule {
-                module,
-                range: callee_def_range,
-            } in callee_locations
-            {
-                if module.path() == definition_module.path() {
-                    // Refine to get the actual parameter location.
-                    if let Some(param_range) = self.refine_param_location_for_callee(
-                        definition_ast.as_ref(),
-                        callee_def_range,
-                        &kw_identifier,
-                    ) && param_range == definition_range
-                    {
-                        references.push(kw_identifier.range);
-                    }
-                }
-            }
-        }
-
-        references
+        let declarations = if handle.path() == definition_module.path()
+            && let Some((_, declarations)) = self.declaration_group(handle, definition_range)
+        {
+            declarations
+        } else {
+            vec![definition_range]
+        };
+        // Many keywords resolve through the same modules, so parse each module once.
+        let asts: RefCell<HashMap<ModulePath, Arc<ModModule>>> = RefCell::default();
+        keywords
+            .into_iter()
+            .filter(|(keyword, callee_kind)| {
+                self.find_definition_for_keyword_argument_with_ast(
+                    handle,
+                    keyword,
+                    callee_kind,
+                    FindPreference::default(),
+                    |module| {
+                        asts.borrow_mut()
+                            .entry(module.path().dupe())
+                            .or_insert_with(|| self.get_ast_or_parse_module(handle, module))
+                            .dupe()
+                    },
+                )
+                .iter()
+                .any(|definition| {
+                    definition.module.path() == definition_module.path()
+                        && declarations.contains(&definition.definition_range)
+                })
+            })
+            .map(|(keyword, _)| keyword.range)
+            .collect()
     }
 
     fn local_variable_references_from_local_definition(
@@ -5692,22 +5847,10 @@ impl<'a> Transaction<'a> {
         let mut references = Vec::new();
         if let Some(mod_module) = self.get_ast(handle) {
             let mut definition_ranges = HashSet::from([definition_range]);
-            if include_reassignments && let Some(answers) = self.get_answers(handle) {
-                let bindings = answers.bindings();
-                if let Some((_, branches)) =
-                    reference_assignment_group(bindings, expected_name, definition_range)
-                {
-                    definition_ranges.extend(
-                        branches
-                            .iter()
-                            .map(|branch| bindings.idx_to_key(branch.value_key))
-                            .filter(|key| self.local_definition_range(handle, key).is_some())
-                            .map(Ranged::range)
-                            .filter(|range| {
-                                bindings.module().code_at(*range) == expected_name.as_str()
-                            }),
-                    );
-                }
+            if include_reassignments
+                && let Some((_, declarations)) = self.declaration_group(handle, definition_range)
+            {
+                definition_ranges.extend(declarations);
             }
             references.extend(
                 definition_ranges
@@ -5729,9 +5872,21 @@ impl<'a> Transaction<'a> {
                     .then_some(entry.range)
                 }));
             }
+            let preference = FindPreference {
+                import_behavior: ImportBehavior::StopAtRenamedImports,
+                prefer_pyi: false,
+                ..Default::default()
+            };
             let is_valid_use = |x: &ExprName| {
                 x.id() == expected_name
-                    && is_valid_key(&Key::BoundName(ShortIdentifier::expr_name(x)))
+                    && self
+                        .find_export_for_read(handle, ShortIdentifier::expr_name(x), preference)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(def_handle, export)| {
+                            def_handle.path() == handle.path()
+                                && definition_ranges.contains(&export.location)
+                        })
             };
             let module_info = self.get_module_info(handle);
             // Only strings that mention the name can hold a forward reference to it.
@@ -5769,7 +5924,7 @@ impl<'a> Transaction<'a> {
 
     // Kept for backwards compatibility - used by external callers who don't need the
     // is_incomplete flag.
-    pub fn completion(
+    pub(crate) fn completion(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -5792,7 +5947,7 @@ impl<'a> Transaction<'a> {
     }
 
     // Returns the completions, and true if they are incomplete so client will keep asking for more completions
-    pub fn completion_with_incomplete(
+    pub(crate) fn completion_with_incomplete(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -5810,7 +5965,7 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    pub fn completion_with_incomplete_mru<F>(
+    pub(crate) fn completion_with_incomplete_mru<F>(
         &self,
         handle: &Handle,
         position: TextSize,
@@ -5940,7 +6095,7 @@ impl<'a> Transaction<'a> {
             )
     }
 
-    pub fn search_exports_exact(
+    pub(crate) fn search_exports_exact(
         &self,
         name: &str,
         custom_thread_pool: Option<&ThreadPool>,
@@ -6043,7 +6198,7 @@ impl<'a> Transaction<'a> {
         results
     }
 
-    pub fn search_exports_fuzzy(
+    pub(crate) fn search_exports_fuzzy(
         &self,
         pattern: &str,
         custom_thread_pool: Option<&ThreadPool>,
@@ -6070,7 +6225,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Fuzzy-search module exports and cached nested symbols for names that match `pattern`.
-    pub fn search_workspace_symbols_fuzzy(
+    pub(crate) fn search_workspace_symbols_fuzzy(
         &self,
         pattern: &str,
         custom_thread_pool: Option<&ThreadPool>,
@@ -6153,22 +6308,22 @@ struct ExportMatch {
 
 /// The immediate parent of a nested workspace symbol.
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub struct ImmediateParent {
-    pub name: Name,
-    pub range: TextRange,
+pub(crate) struct ImmediateParent {
+    pub(crate) name: Name,
+    pub(crate) range: TextRange,
 }
 
 /// One fuzzy match for `workspace/symbol`. Export and nested matches share one ranking.
 #[derive(Clone)]
-pub struct SymbolMatch {
-    pub score: i64,
+pub(crate) struct SymbolMatch {
+    pub(crate) score: i64,
     /// The module that the name resolves to, where `range` points.
-    pub handle: Handle,
-    pub name: Name,
-    pub kind: Option<SymbolKind>,
+    pub(crate) handle: Handle,
+    pub(crate) name: Name,
+    pub(crate) kind: Option<SymbolKind>,
     /// The range of the name, used as the navigation target.
-    pub range: TextRange,
-    pub immediate_parent: Option<ImmediateParent>,
+    pub(crate) range: TextRange,
+    pub(crate) immediate_parent: Option<ImmediateParent>,
 }
 
 fn compare_symbol_matches(left: &SymbolMatch, right: &SymbolMatch) -> Ordering {
@@ -6756,7 +6911,7 @@ fn find_global_references_from_definition_impl<T: RdepTransaction>(
 
 impl<'a> Transaction<'a> {
     /// Returns all references (including child implementations) for the definition.
-    pub fn find_global_references_from_definition(
+    pub(crate) fn find_global_references_from_definition(
         &mut self,
         sys_info: SysInfo,
         definition_kind: DefinitionMetadata,
@@ -6774,14 +6929,14 @@ impl<'a> Transaction<'a> {
 }
 
 /// Ancestor declarations and child implementations for one method.
-pub struct OverrideTargets {
-    pub parents: Vec<TextRangeWithModule>,
-    pub implementations: Vec<TextRangeWithModule>,
+pub(crate) struct OverrideTargets {
+    pub(crate) parents: Vec<TextRangeWithModule>,
+    pub(crate) implementations: Vec<TextRangeWithModule>,
 }
 
 impl<'a> CancellableTransaction<'a> {
     /// See `find_global_references_by_handle_impl`.
-    pub fn find_global_references_by_handle(
+    pub(crate) fn find_global_references_by_handle(
         &mut self,
         sys_info: SysInfo,
         definition_kind: DefinitionMetadata,
@@ -6792,7 +6947,7 @@ impl<'a> CancellableTransaction<'a> {
     }
 
     /// Batches override navigation for one document into one reverse-dependency search.
-    pub fn override_code_lens_targets(
+    pub(crate) fn override_code_lens_targets(
         &mut self,
         handle: &Handle,
         ranges: &[TextRange],
@@ -6899,7 +7054,7 @@ impl<'a> CancellableTransaction<'a> {
     }
 
     /// Returns Err if the request is canceled in the middle of a run.
-    pub fn find_global_references_from_definition(
+    pub(crate) fn find_global_references_from_definition(
         &mut self,
         sys_info: SysInfo,
         definition_kind: DefinitionMetadata,
@@ -6919,7 +7074,7 @@ impl<'a> CancellableTransaction<'a> {
     /// This searches through transitive reverse dependencies to find all child classes that
     /// implement the method.
     /// Returns Err if the request is canceled in the middle of a run.
-    pub fn find_global_implementations_from_definition(
+    pub(crate) fn find_global_implementations_from_definition(
         &mut self,
         sys_info: SysInfo,
         definition: TextRangeWithModule,
@@ -6971,24 +7126,24 @@ mod tests {
     use pyrefly_python::symbol_kind::SymbolKind;
     use pyrefly_python::sys_info::SysInfo;
     use pyrefly_types::callable::Callable;
+    use pyrefly_types::callable::Param;
+    use pyrefly_types::callable::Required;
     use pyrefly_types::function::FuncMetadata;
     use pyrefly_types::function::Function;
     use pyrefly_types::heap::TypeHeap;
     use pyrefly_types::test_type_env::TestTypeEnv;
+    use pyrefly_types::types::Type;
     use ruff_python_ast::name::Name;
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
 
-    use super::ImmediateParent;
-    use super::SymbolMatch;
-    use super::Transaction;
-    use super::attribute_symbol_kind_from_type;
-    use super::reduce_symbol_matches;
+    use crate::state::lsp::ImmediateParent;
+    use crate::state::lsp::SymbolMatch;
+    use crate::state::lsp::attribute_symbol_kind_from_type;
+    use crate::state::lsp::reduce_symbol_matches;
+    use crate::state::state::Transaction;
     use crate::test::python_env::PythonTestWorkspace;
     use crate::test::python_env::TestPackage;
-    use crate::types::callable::Param;
-    use crate::types::callable::Required;
-    use crate::types::types::Type;
 
     fn symbol_match_with_path(
         score: i64,

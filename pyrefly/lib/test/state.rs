@@ -18,10 +18,16 @@ use std::time::Duration;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_build::source_db::LiveSourceDatabase;
 use pyrefly_build::source_db::ModuleEnumerator;
 use pyrefly_build::source_db::SourceDatabase;
 use pyrefly_build::source_db::map_db::MapDatabase;
+use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::ConfigSource;
+use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
@@ -29,6 +35,8 @@ use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::sys_info::PythonPlatform;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::class::Class;
+use pyrefly_types::types::Type;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::events::CategorizedEvents;
@@ -48,18 +56,12 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyExport;
 use crate::binding::binding::KeyTParams;
 use crate::commands::config_finder::default_config_finder;
-use crate::config::config::ConfigFile;
-use crate::config::config::ConfigSource;
-use crate::config::error_kind::ErrorKind;
-use crate::config::error_kind::Severity;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::Error;
 use crate::error::error::print_errors;
 use crate::lsp::non_wasm::module_helpers::handle_from_module_path;
 use crate::lsp::wasm::hover::get_hover;
 use crate::module::bundled::BundledStub;
 use crate::module::bundled::set_readonly;
-use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
 use crate::module::finder::find_import;
 use crate::module::typeshed::typeshed;
@@ -72,8 +74,6 @@ use crate::state::state::State;
 use crate::state::state::Transaction;
 use crate::test::util::TestEnv;
 use crate::tsp::type_conversion::resolve_export_location;
-use crate::types::class::Class;
-use crate::types::types::Type;
 
 #[test]
 fn test_private_module_wildcard_visibility_changes() {
@@ -498,6 +498,141 @@ fn test_fallback_search_path_relative_import_emits_dedicated_diagnostic() {
         errors[0]
             .msg()
             .contains("not found on the search path or the site package path")
+    );
+}
+
+/// Checks the files at `checked` in a project made of `files`, and returns its errors as
+/// `path:line: message`, sorted.
+fn project_errors(files: &[(&str, &str)], checked: &[&str]) -> Vec<String> {
+    let tdir = TempDir::new().unwrap();
+    let root = tdir.path();
+    for (path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let (mut config, _) = ConfigFile::from_file(&root.join(ConfigFile::PYPROJECT_FILE_NAME));
+    config.python_environment.set_empty_to_default();
+    config.interpreters.skip_interpreter_query = true;
+    config.configure();
+    let config = ArcId::new(config);
+    let handles =
+        checked.map(|path| config.handle_from_module_path(ModulePath::filesystem(root.join(path))));
+    let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+    let mut transaction = state.new_transaction(Require::Errors, None);
+
+    transaction.run(&handles, Require::Errors, None);
+    let mut errors = transaction
+        .get_errors(&handles)
+        .collect_display_errors()
+        .map(|e| {
+            format!(
+                "{}:{}: {}",
+                e.path_string_with_fragment(root).replace('\\', "/"),
+                e.display_range().start.line_within_file(),
+                e.msg_header()
+            )
+        });
+    errors.sort();
+    errors
+}
+
+/// A test package beside `src/` keeps its relative imports once the project has a config file.
+/// Absolute imports of it still fail, because its folder is not an import root.
+#[test]
+fn test_relative_import_resolves_outside_import_root() {
+    let errors = project_errors(
+        &[
+            ("pyproject.toml", "[tool.pyrefly]\n"),
+            ("src/mypkg/__init__.py", ""),
+            ("src/mypkg/core.py", "import tests.sub.helpers\n"),
+            ("tests/__init__.py", ""),
+            ("tests/test_b.py", "from .sub.helpers import X\n"),
+            ("tests/sub/__init__.py", ""),
+            ("tests/sub/helpers.py", "X = 1\n"),
+            (
+                "tests/sub/test_a.py",
+                "from .helpers import X\nimport helpers\nimport tests.sub.helpers\n",
+            ),
+        ],
+        &[
+            "src/mypkg/core.py",
+            "tests/test_b.py",
+            "tests/sub/test_a.py",
+        ],
+    );
+
+    assert_eq!(
+        errors,
+        [
+            "src/mypkg/core.py:1: Cannot find module `tests.sub.helpers`",
+            "tests/sub/test_a.py:2: Cannot find module `helpers`",
+            "tests/sub/test_a.py:3: Cannot find module `tests.sub.helpers`",
+        ]
+    );
+}
+
+/// The same holds with `enable-fallback-search-path`, which also searches the importing file's
+/// ancestor directories outside any package.
+#[test]
+fn test_relative_import_resolves_outside_import_root_with_fallback_search_path() {
+    let errors = project_errors(
+        &[
+            (
+                "pyproject.toml",
+                "[tool.pyrefly]\nenable-fallback-search-path = true\n",
+            ),
+            ("src/mypkg/__init__.py", ""),
+            ("tests/__init__.py", ""),
+            ("tests/factories.py", "X = 1\n"),
+            (
+                "tests/test_a.py",
+                "from .factories import X\nfrom . import factories\nimport tests.factories\n",
+            ),
+        ],
+        &["tests/test_a.py"],
+    );
+
+    assert_eq!(
+        errors,
+        [
+            // `tests/` isn't an import root, so only the fallback search path finds an absolute
+            // import of it, with its warning. The relative imports above it need no warning.
+            "tests/test_a.py:3: Import `tests.factories` was resolved relative to the importing file because it was not found on the search path or the site package path",
+        ]
+    );
+}
+
+/// A package outside the import root that is also installed on the site package path. The
+/// absolute import finds the installed copy, so both imports should name the same class.
+#[test]
+fn test_relative_import_outside_import_root_of_installed_package() {
+    let errors = project_errors(
+        &[
+            (
+                "pyproject.toml",
+                "[tool.pyrefly]\nsite-package-path = [\"site\"]\n",
+            ),
+            ("src/mypkg/__init__.py", ""),
+            ("pkg/__init__.py", ""),
+            ("pkg/a.py", "class C: ...\n"),
+            (
+                "pkg/b.py",
+                "from .a import C\nfrom pkg.a import C as C2\ndef f(x: C2) -> None: ...\nf(C())\n",
+            ),
+            ("site/pkg/__init__.py", ""),
+            ("site/pkg/a.py", "class C: ...\n"),
+        ],
+        &["pkg/b.py"],
+    );
+
+    assert_eq!(
+        errors,
+        [
+            // bug: the relative import names `pkg/a.py` from the config root, while the absolute
+            // import finds the installed copy, so the same class has two names.
+            "pkg/b.py:4: Argument `<project>.pkg.a.C` is not assignable to parameter `x` with type `pkg.a.C` in function `f`",
+        ]
     );
 }
 
@@ -2291,6 +2426,176 @@ fn test_crash_on_cross_module_type_alias_ref() {
     transaction.run(&[handle], Require::Everything, None);
 }
 
+#[test]
+fn test_shared_tuple_alias_updates_importing_consumer() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let provider = root.join("provider.py");
+    let consumer = root.join("consumer.py");
+    let source = |leaf| {
+        let mut source = format!("type T0 = tuple[{leaf}]\n");
+        for i in 1..=12 {
+            let child = i - 1;
+            source.push_str(&format!("type T{i} = tuple[T{child}, T{child}]\n"));
+        }
+        source
+    };
+    let indexes = "[0]".repeat(13);
+    fs::write(
+        &consumer,
+        format!("from provider import T12\ndef f(x: T12) -> None:\n    leaf: int = x{indexes}\n    print(leaf)\n"),
+    )
+    .unwrap();
+    fs::write(root.join("pyrefly.toml"), "skip-interpreter-query = true\n").unwrap();
+    fs::write(&provider, source("int")).unwrap();
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let handle = Handle::new(
+        ModuleName::from_str("consumer"),
+        ModulePath::filesystem(consumer),
+        SysInfo::new(PythonVersion::default(), PythonPlatform::linux()),
+    );
+    let check = |events| {
+        let mut transaction = state.new_committable_transaction(Require::Everything, None);
+        transaction.as_mut().invalidate_events(&events);
+        transaction
+            .as_mut()
+            .run(&[handle.dupe()], Require::Everything, None);
+        let errors = transaction
+            .as_mut()
+            .get_errors([&handle])
+            .collect_display_errors();
+        state.commit_transaction(transaction, None);
+        errors
+    };
+    assert!(check(CategorizedEvents::default()).is_empty());
+    fs::write(&provider, source("str")).unwrap();
+    let errors = check(CategorizedEvents {
+        modified: vec![provider],
+        ..Default::default()
+    });
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].error_kind(), ErrorKind::BadAssignment);
+}
+
+#[test]
+fn test_deep_linear_tuple_alias_subtyping() {
+    fn aliases(source: &mut String, prefix: &str, depth: usize, leaf: &str) {
+        source.push_str(&format!("type {prefix}0 = tuple[{leaf}]\n"));
+        for i in 1..=depth {
+            let child = i - 1;
+            source.push_str(&format!("type {prefix}{i} = tuple[{prefix}{child}]\n"));
+        }
+    }
+
+    let depth = 128;
+    for leaf in ["int", "object"] {
+        let mut source = String::new();
+        aliases(&mut source, "Got", depth, "int");
+        aliases(&mut source, "Want", depth, leaf);
+        source.push_str(&format!(
+            "def check(x: Got{depth}) -> Want{depth}:\n    return x\n"
+        ));
+        let env = TestEnv::one("main", &source);
+        let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+        let handle = Handle::new(
+            ModuleName::from_str("main"),
+            ModulePath::memory(PathBuf::from("main.py")),
+            env.sys_info(),
+        );
+        let mut transaction = state.new_transaction(Require::Everything, None);
+        transaction.set_memory(env.get_memory());
+        transaction.run(&[handle.dupe()], Require::Everything, None);
+        let errors = transaction.get_errors([&handle]).collect_display_errors();
+        assert!(errors.is_empty(), "leaf {leaf}: {errors:?}");
+    }
+}
+
+#[test]
+fn test_compact_tuple_alias_protocol_comparison() {
+    let mut source = String::from("from typing import Protocol\n");
+    for (name, depth) in [("T", 70), ("U", 67), ("W", 68)] {
+        source.push_str(&format!("type {name}0 = tuple[int]\n"));
+        for i in 1..=depth {
+            let child = i - 1;
+            source.push_str(&format!(
+                "type {name}{i} = tuple[{name}{child}, {name}{child}]\n"
+            ));
+        }
+    }
+    source.push_str(
+        r#"
+class P(Protocol):
+    def __getitem__(self, i: int, /) -> U67: ...
+type W69 = tuple[P, W68]
+type W70 = tuple[W69, W69]
+def check(x: T70) -> W70:
+    return x
+"#,
+    );
+    let errors = alias_comparison_errors(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+// Orthogonal groups make the two graphs visit every pair of their distinct leaf aliases.
+#[test]
+fn test_compact_tuple_alias_comparison_pair_budget() {
+    const WIDTH: usize = 14;
+    fn tuple(items: impl Iterator<Item = String>) -> String {
+        format!("tuple[{}]", items.collect::<Vec<_>>().join(", "))
+    }
+    fn grid(items: &[String], transpose: bool) -> String {
+        tuple(items.iter().map(|item| {
+            if transpose {
+                tuple(items.iter().cloned())
+            } else {
+                tuple(std::iter::repeat_n(item.clone(), WIDTH))
+            }
+        }))
+    }
+    let mut source = String::new();
+    for (name, transpose) in [("A", false), ("B", true)] {
+        let leaves = (0..WIDTH * WIDTH)
+            .map(|i| format!("{name}L{i}"))
+            .collect::<Vec<_>>();
+        for leaf in &leaves {
+            source.push_str(&format!("type {leaf} = tuple[int]\n"));
+        }
+        let groups = (0..WIDTH)
+            .map(|i| format!("{name}G{i}"))
+            .collect::<Vec<_>>();
+        for (group, leaves) in groups.iter().zip(leaves.chunks(WIDTH)) {
+            source.push_str(&format!("type {group} = {}\n", grid(leaves, transpose)));
+        }
+        source.push_str(&format!("type {name}Top = {}\n", grid(&groups, transpose)));
+        source.push_str(&format!("type {name}Root = tuple[{name}Top, {name}Top]\n"));
+    }
+    source.push_str("def check(x: ARoot) -> BRoot:\n    return x\n");
+    assert_eq!(
+        alias_comparison_errors(&source),
+        vec![ErrorKind::TypeAliasTooComplex]
+    );
+}
+
+fn alias_comparison_errors(source: &str) -> Vec<ErrorKind> {
+    let env = TestEnv::one("main", source);
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        env.sys_info(),
+    );
+    let mut transaction = state.new_transaction(Require::Everything, None);
+    transaction.set_memory(env.get_memory());
+    transaction.run(&[handle.dupe()], Require::Everything, None);
+    transaction
+        .get_errors([&handle])
+        .collect_display_errors()
+        .iter()
+        .map(|error| error.error_kind())
+        .collect()
+}
+
 /// A change to a file in a config's `extends` chain reloads the config, including when the file
 /// was missing when the config was first loaded.
 #[test]
@@ -2345,6 +2650,93 @@ fn test_extended_config_change_reloads_config() {
             ..Default::default()
         }),
         0
+    );
+}
+
+/// An import used several times in one module resolves anew after a file that shadows it is
+/// created or removed, or the search path changes.
+#[test]
+fn test_import_resolution_follows_search_path_changes() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let config = root.join(ConfigFile::PYREFLY_FILE_NAME);
+    let write_config = |search_path: &str| {
+        fs::write(
+            &config,
+            format!("search-path = {search_path}\nskip-interpreter-query = true\n"),
+        )
+        .unwrap();
+    };
+    write_config(r#"["first", "second"]"#);
+    fs::create_dir_all(root.join("first")).unwrap();
+    fs::create_dir_all(root.join("second")).unwrap();
+    fs::write(root.join("second/foo.py"), "x: int = 1\n").unwrap();
+    let shadow = root.join("first/foo.py");
+    fs::write(
+        root.join("main.py"),
+        "import foo\nfrom foo import x\na: int = foo.x\nb: str = foo.x\nc: int = x\n",
+    )
+    .unwrap();
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let sys_info = SysInfo::new(PythonVersion::default(), PythonPlatform::linux());
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::filesystem(root.join("main.py")),
+        sys_info,
+    );
+    let error_lines_after = |events: CategorizedEvents| {
+        let mut transaction = state.new_committable_transaction(Require::Everything, None);
+        transaction.as_mut().invalidate_events(&events);
+        transaction
+            .as_mut()
+            .run(&[handle.dupe()], Require::Everything, None);
+        let lines = transaction
+            .as_mut()
+            .get_errors([&handle])
+            .collect_display_errors()
+            .iter()
+            .map(|error| error.display_range().start.line_within_file().get())
+            .collect::<Vec<_>>();
+        state.commit_transaction(transaction, None);
+        lines
+    };
+    // `foo` from `second` has an `int`, and from `first` a `str`.
+    let from_second = vec![4];
+    let from_first = vec![3, 5];
+
+    assert_eq!(error_lines_after(CategorizedEvents::default()), from_second);
+    fs::write(&shadow, "x: str = ''\n").unwrap();
+    assert_eq!(
+        error_lines_after(CategorizedEvents {
+            created: vec![shadow.clone()],
+            ..Default::default()
+        }),
+        from_first
+    );
+    fs::remove_file(&shadow).unwrap();
+    assert_eq!(
+        error_lines_after(CategorizedEvents {
+            removed: vec![shadow.clone()],
+            ..Default::default()
+        }),
+        from_second
+    );
+    fs::write(&shadow, "x: str = ''\n").unwrap();
+    assert_eq!(
+        error_lines_after(CategorizedEvents {
+            created: vec![shadow],
+            ..Default::default()
+        }),
+        from_first
+    );
+    write_config(r#"["second", "first"]"#);
+    assert_eq!(
+        error_lines_after(CategorizedEvents {
+            modified: vec![config.clone()],
+            ..Default::default()
+        }),
+        from_second
     );
 }
 

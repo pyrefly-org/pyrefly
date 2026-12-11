@@ -5,10 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::iter;
 use std::sync::Arc;
 
 use dupe::Dupe;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
@@ -16,20 +18,64 @@ use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::annotation::Annotation;
+use pyrefly_types::annotation::Qualifier;
+use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Required;
+use pyrefly_types::class::AttrsFieldSpecifierKind;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::gradual_size;
+use pyrefly_types::display::TypeDisplayContext;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::literal::LitStyle;
+use pyrefly_types::module::ModuleType;
+use pyrefly_types::param_spec::ParamSpec;
+use pyrefly_types::quantified::AnchorIndex;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedIdentity;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::QuantifiedOrigin;
+use pyrefly_types::quantified::TParamDecl;
+use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::sentinel::Sentinel;
 use pyrefly_types::shaped_array::IntTuple;
+use pyrefly_types::simplify::widen_loop_tuples;
+use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_alias::TypeAlias;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_alias::TypeAliasIndex;
 use pyrefly_types::type_alias::TypeAliasRef;
+use pyrefly_types::type_alias::TypeAliasStyle;
 use pyrefly_types::type_info::JoinStyle;
+use pyrefly_types::type_info::TypeInfo;
+use pyrefly_types::type_info::WrittenFacets;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::type_var::TypeVar;
+use pyrefly_types::type_var_tuple::TypeVarTuple;
 use pyrefly_types::typed_dict::ANONYMOUS_TYPED_DICT;
 use pyrefly_types::typed_dict::ExtraItems;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::BoundMethodType;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::OverloadType;
+use pyrefly_types::types::SuperObj;
+use pyrefly_types::types::SuperReceiver;
+use pyrefly_types::types::TArgs;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::TParamsSource;
+use pyrefly_types::types::Type;
 use pyrefly_types::types::UnpackKind;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::pluralize;
@@ -59,6 +105,7 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
+use crate::alt::alias_expansion::mark_compact_tuple_refs;
 use crate::alt::answers::AttributeReferenceKind;
 use crate::alt::answers::IndexedAttribute;
 use crate::alt::answers::LookupAnswer;
@@ -133,6 +180,7 @@ use crate::binding::binding::KeyTParams;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::KeyUndecoratedFunction;
 use crate::binding::binding::Keyed;
+use crate::binding::binding::LabelPath;
 use crate::binding::binding::LastPath;
 use crate::binding::binding::LastStmt;
 use crate::binding::binding::LegacyTypeParamSource;
@@ -153,13 +201,13 @@ use crate::binding::binding::TParamRestrictionSyntax;
 use crate::binding::binding::TypeAliasParams;
 use crate::binding::binding::TypeParameter;
 use crate::binding::binding::UnpackedPosition;
+use crate::binding::binding::WrittenFacetsId;
 use crate::binding::bindings::UnsetNodeId;
 use crate::binding::narrow::FacetSubject;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
 use crate::binding::shape_type::BoundShapeComment;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
@@ -173,47 +221,143 @@ use crate::solver::solver::SubsetError;
 use crate::solver::solver::TypeVarSpecializationError;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
-use crate::types::annotation::Annotation;
-use crate::types::annotation::Qualifier;
-use crate::types::callable::Callable;
-use crate::types::callable::Param;
-use crate::types::callable::ParamList;
-use crate::types::callable::Required;
-use crate::types::class::AttrsFieldSpecifierKind;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::display::TypeDisplayContext;
-use crate::types::env::TypeEnv;
-use crate::types::literal::Lit;
-use crate::types::literal::LitStyle;
-use crate::types::module::ModuleType;
-use crate::types::param_spec::ParamSpec;
-use crate::types::quantified::AnchorIndex;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedAnchor;
-use crate::types::quantified::QuantifiedIdentity;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::QuantifiedOrigin;
-use crate::types::quantified::TParamDecl;
-use crate::types::quantified::TypeVarLike;
-use crate::types::special_form::SpecialForm;
-use crate::types::tuple::Tuple;
-use crate::types::type_alias::TypeAlias;
-use crate::types::type_alias::TypeAliasStyle;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::type_var::Restriction;
-use crate::types::type_var::TypeVar;
-use crate::types::type_var_tuple::TypeVarTuple;
-use crate::types::types::AnyStyle;
-use crate::types::types::BoundMethodType;
-use crate::types::types::Forallable;
-use crate::types::types::OverloadType;
-use crate::types::types::SuperObj;
-use crate::types::types::SuperReceiver;
-use crate::types::types::TParams;
-use crate::types::types::TParamsSource;
-use crate::types::types::Type;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AliasTooComplex;
+
+/// Shared by all copies made while expanding one declaration, not reset per dependency.
+pub(crate) struct AliasExpansionBudget {
+    remaining: usize,
+    deepest: usize,
+    recursive_indices: SmallSet<TypeAliasIndex>,
+}
+
+impl AliasExpansionBudget {
+    pub(crate) const MAX_NODES: usize = 8_192;
+    pub(crate) const MAX_DEPTH: usize = 128;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: Self::MAX_NODES,
+            deepest: 0,
+            recursive_indices: SmallSet::new(),
+        }
+    }
+
+    fn spend(&mut self, nodes: usize) -> Result<(), AliasTooComplex> {
+        self.remaining = self.remaining.checked_sub(nodes).ok_or(AliasTooComplex)?;
+        Ok(())
+    }
+
+    fn check_depth(depth: usize) -> Result<(), AliasTooComplex> {
+        if depth > Self::MAX_DEPTH {
+            Err(AliasTooComplex)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Check the borrowed tree before cloning it or traversing it mutably. A mutable
+    /// traversal can also copy subtrees stored in shared class type arguments.
+    pub(crate) fn charge(&mut self, ty: &Type, depth: usize) -> Result<usize, AliasTooComplex> {
+        Self::check_depth(depth)?;
+        self.deepest = self.deepest.max(depth);
+        self.spend(1)?;
+        let mut deepest = depth;
+        let mut child = |child| {
+            deepest = deepest.max(self.charge(child, depth + 1)?);
+            Ok(())
+        };
+        match ty {
+            Type::Tuple(Tuple::Concrete(members)) => {
+                for member in members {
+                    child(member)?;
+                }
+            }
+            Type::Tuple(Tuple::Unpacked(members)) => {
+                let (prefix, middle, suffix) = members.parts();
+                for member in prefix.iter().chain(iter::once(middle)).chain(suffix) {
+                    child(member)?;
+                }
+            }
+            Type::ClassType(cls) | Type::SpecializedClassDef(cls) | Type::SelfType(cls)
+                if !cls.targs().has_instance_specialization() =>
+            {
+                for arg in cls.targs().as_slice() {
+                    child(arg)?;
+                }
+            }
+            Type::Union(union) => {
+                for member in &union.members {
+                    child(member)?;
+                }
+            }
+            Type::Annotated(inner, metadata) => {
+                child(inner)?;
+                // Metadata is included in a clone but not in the ordinary type visitor.
+                for item in metadata {
+                    child(item)?;
+                }
+            }
+            _ => {
+                let mut result = Ok(());
+                ty.recurse(&mut |ty| result = result.and_then(|()| child(ty)));
+                result?;
+            }
+        }
+        Ok(deepest)
+    }
+
+    /// `ty` must be an alias body, not a reference on which arguments should be stored.
+    pub(crate) fn substitute(
+        &mut self,
+        ty: &mut Type,
+        args: &TArgs,
+        depth: usize,
+    ) -> Result<(), AliasTooComplex> {
+        self.substitute_prefix(ty, args.tparams(), args.as_slice(), depth)
+    }
+
+    pub(crate) fn substitute_prefix(
+        &mut self,
+        ty: &mut Type,
+        params: &TParams,
+        args: &[Type],
+        depth: usize,
+    ) -> Result<(), AliasTooComplex> {
+        self.spend(args.len())?;
+        let substitutions: SmallMap<_, _> = params.iter().zip(args).collect();
+        if substitutions.is_empty() {
+            return Ok(());
+        }
+        // A mutable traversal may copy shared subtrees. Charge the traversal and
+        // use the deepest body node as a bound on every argument's insertion depth.
+        let deepest = self.charge(ty, depth)?;
+        let mut result = Ok(());
+        ty.subst_mut_fn(&mut |param| {
+            let arg = *substitutions.get(param)?;
+            result = result.and_then(|()| self.charge(arg, deepest).map(|_| ()));
+            result.is_ok().then(|| arg.clone())
+        });
+        result
+    }
+
+    pub(crate) fn gradual_default(
+        &mut self,
+        param: &Quantified,
+        env: &dyn TypeEnv,
+    ) -> Result<Type, AliasTooComplex> {
+        param.try_as_gradual_type(env, &mut |default, depth| {
+            if let Some(default) = default {
+                self.charge(default, depth)
+            } else {
+                Self::check_depth(depth)?;
+                self.spend(1)?;
+                Ok(depth)
+            }
+        })
+    }
+}
 
 /// Collects each legacy type parameter once, retaining its declaration range for ordering.
 /// The alias anchor keeps quantifications of the same variable in different aliases distinct.
@@ -258,7 +402,7 @@ impl LegacyTypeParamCollector {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TypeFormContext<'a> {
+pub(crate) enum TypeFormContext<'a> {
     /// A type expression parsed without an enclosing annotation context.
     TypeExpression,
     /// Expression in a base class list
@@ -325,7 +469,7 @@ pub(crate) enum UntypeContext {
 }
 
 impl TypeFormContext<'_> {
-    pub fn quantified_kind_default(x: QuantifiedKind) -> TypeFormContext<'static> {
+    pub(crate) fn quantified_kind_default(x: QuantifiedKind) -> TypeFormContext<'static> {
         match x {
             QuantifiedKind::TypeVar => TypeFormContext::TypeVarDefault,
             QuantifiedKind::IntVar => TypeFormContext::IntVarDefault,
@@ -335,12 +479,12 @@ impl TypeFormContext<'_> {
     }
 
     /// A type argument parsed without an enclosing annotation context.
-    pub const fn type_argument() -> TypeFormContext<'static> {
+    pub(crate) const fn type_argument() -> TypeFormContext<'static> {
         TypeFormContext::TypeArgument(&TypeFormContext::TypeExpression)
     }
 
     /// Is this special form valid as an un-parameterized annotation anywhere?
-    pub fn is_valid_unparameterized_annotation(self, x: SpecialForm) -> bool {
+    pub(crate) fn is_valid_unparameterized_annotation(self, x: SpecialForm) -> bool {
         match x {
             SpecialForm::Protocol | SpecialForm::TypedDict => {
                 matches!(self, TypeFormContext::BaseClassList)
@@ -375,7 +519,7 @@ impl TypeFormContext<'_> {
 }
 
 #[derive(Debug)]
-pub enum Iterable {
+pub(crate) enum Iterable {
     OfType(Type),
     FixedLen(Vec<Type>),
     Unpacked {
@@ -488,7 +632,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// the definition uses, so it is unique per (definition, TypeVar) pair: two functions that
     /// both use an imported `T` get `Quantified`s with different identities even though they
     /// share the same module-level `TypeVar` declaration.
-    pub fn solve_legacy_tparam(
+    pub(crate) fn solve_legacy_tparam(
         &self,
         binding: &BindingLegacyTypeParam,
     ) -> LegacyTypeParameterLookup {
@@ -509,7 +653,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class_metadata(
+    pub(crate) fn solve_class_metadata(
         &self,
         binding: &BindingClassMetadata,
         errors: &ErrorCollector,
@@ -541,14 +685,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class_mro(&self, binding: &BindingClassMro, errors: &ErrorCollector) -> ClassMro {
+    pub(crate) fn solve_class_mro(
+        &self,
+        binding: &BindingClassMro,
+        errors: &ErrorCollector,
+    ) -> ClassMro {
         match &self.get_idx(binding.class_idx).0 {
             None => ClassMro::recursive().clone(),
             Some(cls) => self.calculate_class_mro(cls, errors),
         }
     }
 
-    pub fn solve_class_disjoint_base(
+    pub(crate) fn solve_class_disjoint_base(
         &self,
         binding: &BindingClassDisjointBase,
         errors: &ErrorCollector,
@@ -559,7 +707,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_abstract_members(
+    pub(crate) fn solve_abstract_members(
         &self,
         cls: &Class,
         errors: &ErrorCollector,
@@ -603,7 +751,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         abstract_members
     }
 
-    pub fn solve_annotation(
+    pub(crate) fn solve_annotation(
         &self,
         binding: &BindingAnnotation,
         errors: &ErrorCollector,
@@ -730,28 +878,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Check that got is assignable to want
-    pub fn is_subset_eq(&self, got: &Type, want: &Type) -> bool {
+    pub(crate) fn is_subset_eq(&self, got: &Type, want: &Type) -> bool {
         self.is_subset_eq_with_reason(got, want).is_ok()
     }
 
-    pub fn is_subset_eq_with_reason(&self, got: &Type, want: &Type) -> Result<(), SubsetError> {
+    pub(crate) fn is_subset_eq_with_reason(
+        &self,
+        got: &Type,
+        want: &Type,
+    ) -> Result<(), SubsetError> {
         self.solver()
             .is_subset_eq(got, want, self.type_order(), None)
     }
 
-    pub fn is_consistent(&self, got: &Type, want: &Type) -> bool {
+    pub(crate) fn is_consistent(&self, got: &Type, want: &Type) -> bool {
         self.solver()
             .is_consistent(got, want, self.type_order())
             .is_ok()
     }
 
-    pub fn is_equivalent(&self, got: &Type, want: &Type) -> bool {
+    pub(crate) fn is_equivalent(&self, got: &Type, want: &Type) -> bool {
         self.solver()
             .is_equivalent(got, want, self.type_order())
             .is_ok()
     }
 
-    pub fn finish_quantified(
+    pub(crate) fn finish_quantified(
         &self,
         vs: QuantifiedHandle,
         infer_with_first_use: bool,
@@ -760,7 +912,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .finish_quantified(vs, infer_with_first_use, self)
     }
 
-    pub fn expr_class_keyword(&self, x: &Expr, errors: &ErrorCollector) -> Annotation {
+    pub(crate) fn expr_class_keyword(&self, x: &Expr, errors: &ErrorCollector) -> Annotation {
         // For now, we happen to know that ReadOnly is the only qualifier we support here, so we can
         // make some simplifying assumptions about what patterns we need to match. We swallow
         // errors from expr_qualifier() because expr_infer will produce the same errors anyway.
@@ -874,7 +1026,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Extract metadata items from an `Annotated` subscript expression.
     /// Returns the metadata items (skipping the first element which is the type).
     /// Returns an empty Vec if the expression is not `Annotated[...]`.
-    pub fn get_annotated_metadata(
+    pub(crate) fn get_annotated_metadata(
         &self,
         expr: &Expr,
         type_form_context: TypeFormContext<'_>,
@@ -1144,7 +1296,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///
     /// Returns a Vec of length 1 unless the iterable is a union, in which case the
     /// caller must handle each case.
-    pub fn iterate(
+    pub(crate) fn iterate(
         &self,
         iterable: &Type,
         range: TextRange,
@@ -1430,7 +1582,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Given a type, determine the async iteration type; this is the type
     /// of `x` if we were to loop using `async for x in iterable`.
-    pub fn async_iterate(
+    pub(crate) fn async_iterate(
         &self,
         iterable: &Type,
         range: TextRange,
@@ -1455,7 +1607,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn get_produced_type(&self, iterables: Vec<Iterable>) -> Type {
+    pub(crate) fn get_produced_type(&self, iterables: Vec<Iterable>) -> Type {
         let mut produced_types = Vec::new();
         for iterable in iterables {
             match iterable {
@@ -1657,14 +1809,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !self.has_valid_annotation_syntax(expr, errors) {
             return TypeAlias::error(name.clone(), style);
         }
-        // Preserve annotation metadata and exact class expressions through alias chains.
-        let ty = if let Type::TypeAlias(alias) = &ty
-            && let value @ (Type::Annotated(..) | Type::SpecializedClassDef(_)) =
-                self.get_type_alias(alias).as_type_ref().clone()
-        {
-            value
-        } else {
-            ty
+        // Inspect the unspecialized body. Ordinary references stay symbolic until
+        // expansion; merely testing for metadata must not instantiate a generic alias.
+        let prepared = (|| {
+            let mut budget = AliasExpansionBudget::new();
+            let ty = if let Type::TypeAlias(data) = &ty
+                && let Some(alias) = self.get_raw_type_alias(data)
+                && let value @ (Type::Annotated(..)
+                | Type::SpecializedClassDef(_)
+                | Type::LiteralAlias(_)) = alias.as_type_ref()
+            {
+                budget.charge(value, 0)?;
+                let mut value = value.clone();
+                if let TypeAliasData::Ref(r) = data.as_ref()
+                    && let Some(args) = &r.args
+                {
+                    budget.substitute(&mut value, args, 0)?;
+                }
+                value
+            } else {
+                ty
+            };
+            // `untype_opt` takes ownership, but the source type is still needed
+            // for an invalid-type-form diagnostic. Bound that copy and metadata.
+            budget.charge(&ty, 0)?;
+            if let Type::Annotated(_, metadata) = &ty {
+                for ty in metadata {
+                    budget.charge(ty, 1)?;
+                }
+            }
+            Ok(ty)
+        })();
+        let Ok::<_, AliasTooComplex>(ty) = prepared else {
+            self.error(
+                errors,
+                range,
+                ErrorKind::TypeAliasTooComplex,
+                format!("Type alias `{name}` exceeds the checker's expansion complexity limit"),
+            );
+            return TypeAlias::error(name.clone(), style);
         };
         let annotated_metadata = match &ty {
             Type::Annotated(_, metadata) => Some(metadata.clone()),
@@ -1675,6 +1858,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .map(|shape| vec![Lit::Str(shape.into()).to_implicit_type()].into_boxed_slice()),
         };
         let is_specialized_class = matches!(&ty, Type::SpecializedClassDef(_));
+        let is_literal_alias =
+            style != TypeAliasStyle::Scoped && matches!(&ty, Type::LiteralAlias(_));
         let untyped = self.untype_opt(ty.clone(), range, errors);
         let ty = if let Some(untyped) = untyped {
             let validated =
@@ -1699,6 +1884,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // been interpreted as a shape in this declaration.
         let stored_ty = if let Some(metadata) = annotated_metadata {
             Type::Annotated(Box::new(ty), metadata)
+        } else if is_literal_alias {
+            Type::LiteralAlias(Box::new(ty))
         } else if is_specialized_class && let Type::ClassType(cls) = ty {
             Type::SpecializedClassDef(cls)
         } else {
@@ -1737,8 +1924,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::Type(inner) => inner.as_ref(),
             _ => return false,
         };
-        let is_self_ref =
-            |ty: &Type| matches!(ty, Type::UntypedAlias(ta) if names.contains(ta.name()));
+        let is_self_ref = |ty: &Type| {
+            matches!(ty, Type::UntypedAlias(ta)
+                if !matches!(ta.as_ref(), TypeAliasData::Ref(r) if r.compact_tuple)
+                    && names.contains(ta.name()))
+        };
 
         fn collect_tuple_members(tuple: &Tuple) -> Vec<&Type> {
             match tuple {
@@ -1811,31 +2001,56 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn wrap_type_alias(
         &self,
         name: &Name,
-        mut ta: TypeAlias,
+        ta: Cow<'_, TypeAlias>,
         params: &TypeAliasParams,
         current_index: Option<TypeAliasIndex>,
         range: TextRange,
         errors: &ErrorCollector,
     ) -> Type {
-        if ta.as_type().is_error() {
+        if ta.as_type_ref().is_error() {
             return self.heap.mk_any_error();
         }
-
-        // Step 1: Expand non-recursive UntypedAlias(Ref(...)) nodes by
-        // inlining the referenced alias's body. Only runs for binding-time
-        // aliases (current_index is Some); implicit legacy aliases detected
-        // at solve time skip expansion.
+        // Only binding-time aliases have raw local references to expand.
         let mut cyclic_names = SmallSet::new();
         cyclic_names.insert(name.clone());
-        if let Some(index) = current_index {
-            cyclic_names.extend(self.expand_type_alias_refs(ta.as_type_mut(), index));
-        }
+        let mut budget = AliasExpansionBudget::new();
+        let expansion = (|| {
+            budget.charge(ta.as_type_ref(), 0)?;
+            let mut ta = ta.into_owned();
+            if let Some(index) = current_index {
+                if self.should_compact_tuple_alias(index) {
+                    mark_compact_tuple_refs(ta.as_type_mut());
+                    return Ok((ta, true));
+                }
+                let mut visiting = SmallSet::new();
+                visiting.insert(index);
+                self.expand_type_alias_refs(
+                    ta.as_type_mut(),
+                    &mut visiting,
+                    &mut cyclic_names,
+                    &mut budget,
+                    0,
+                )?;
+            }
+            Ok((ta, false))
+        })();
+        let Ok::<_, AliasTooComplex>((mut ta, validated_dag)) = expansion else {
+            let (name, range) = current_index
+                .and_then(|index| self.repeated_tuple_limit_origin(index))
+                .unwrap_or((name, range));
+            return self.error(
+                errors,
+                range,
+                ErrorKind::TypeAliasTooComplex,
+                format!("Type alias `{name}` exceeds the checker's expansion complexity limit"),
+            );
+        };
 
         // Step 2: Check for cyclic self-references after expansion.
         // If a cycle is found, replace the body with an error type to prevent
         // infinite recursion when downstream operations (e.g. attribute lookup,
         // subset checks) try to resolve the alias.
-        if self.type_alias_has_cyclic_reference(&cyclic_names, &ta) {
+        if !validated_dag && self.type_alias_has_cyclic_reference(&cyclic_names, &ta) {
             return self.error(
                 errors,
                 range,
@@ -1926,7 +2141,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Create TParams for a recursive reference to a type alias. This is essentially a
     /// slimmed-down version of `wrap_type_alias` that skips most validation (because the
     /// validation will be done by `wrap_type_alias`).
-    pub fn create_type_alias_params_recursive(
+    pub(crate) fn create_type_alias_params_recursive(
         &self,
         tparams: &TypeAliasParams,
         index: TypeAliasIndex,
@@ -1979,96 +2194,172 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .collect()
     }
 
-    /// Expand non-recursive `UntypedAlias(Ref(...))` nodes in a type by
-    /// inlining the referenced alias's raw body from `KeyTypeAlias`.
-    /// Recursive references (detected via a visiting set) are left in place.
-    /// `current_index` is the alias being defined — pre-seeded in the
-    /// visiting set so self-references are immediately recognized as recursive.
-    /// Returns the names of aliases left in place as recursive references.
-    /// A cycle can be reachable from the alias being resolved without that
-    /// alias taking part in it (`type T1 = T2` where `type T2 = T2`), so those
-    /// names also count as self-references for `type_alias_has_cyclic_reference`.
+    /// Identify the first overflowing declaration in a chain of repeated tuple
+    /// aliases. This is only evidence for deduplication, never for accepting a type.
+    /// If the tail has an edge back to any wrapper, its eager expansion depends on
+    /// the starting alias and we cannot attribute the errors to one declaration.
+    fn repeated_tuple_limit_origin(&self, root: TypeAliasIndex) -> Option<(&Name, TextRange)> {
+        let mut chain = Vec::new();
+        let mut visiting = SmallSet::new();
+        let mut index = root;
+        let mut remaining = AliasExpansionBudget::MAX_NODES;
+        let module = self.module().key().exact();
+        let terminal = loop {
+            if self.has_active_scc() || !visiting.insert(index) {
+                return None;
+            }
+            let idx = self
+                .bindings()
+                .key_to_idx_hashed_opt(Hashed::new(&KeyTypeAlias(index)))?;
+            let BindingTypeAlias::Scoped {
+                name,
+                expr,
+                has_type_params: false,
+                ..
+            } = self.bindings().get(idx)
+            else {
+                return None;
+            };
+            let (raw, published) = self.force_idx(idx);
+            if !published || self.has_active_scc() {
+                return None;
+            }
+            let ty = raw.as_type_ref();
+            let Type::Type(body) = ty else { return None };
+            let Type::Tuple(Tuple::Concrete(members)) = body.as_ref() else {
+                break ty;
+            };
+            let Some(Type::UntypedAlias(data)) = members.first() else {
+                break ty;
+            };
+            let TypeAliasData::Ref(child) = data.as_ref() else {
+                break ty;
+            };
+            if members.len() < 2 || child.args.is_some() || child.module_key().exact() != module {
+                break ty;
+            }
+            remaining = remaining.checked_sub(members.len())?;
+            if !members.iter().all(|member| {
+                matches!(member, Type::UntypedAlias(data)
+                if matches!(data.as_ref(), TypeAliasData::Ref(r) if r.args.is_none()
+                    && r.module_key().exact() == module && r.index == child.index))
+            }) {
+                break ty;
+            }
+            chain.push((index, members.len(), name, expr.range()));
+            index = child.index;
+        };
+        if chain.len() < 2 {
+            return None;
+        }
+        let mut budget = AliasExpansionBudget::new();
+        budget.charge(terminal, 0).ok()?;
+        let mut ty = terminal.clone();
+        self.expand_type_alias_refs(&mut ty, &mut visiting, &mut SmallSet::new(), &mut budget, 0)
+            .ok()?;
+        if chain
+            .iter()
+            .any(|(index, ..)| budget.recursive_indices.contains(index))
+        {
+            return None;
+        }
+        let mut nodes = AliasExpansionBudget::MAX_NODES - budget.remaining;
+        let mut depth = budget.deepest;
+        for (index, arity, name, range) in chain.into_iter().rev() {
+            // The raw body contains a type wrapper, a fixed tuple, and one Ref per
+            // member. Each Ref independently copies the same child expansion.
+            nodes = 2 + arity + arity * nodes;
+            depth += 3;
+            if nodes > AliasExpansionBudget::MAX_NODES || depth > AliasExpansionBudget::MAX_DEPTH {
+                return (!self.should_compact_tuple_alias(index)).then_some((name, range));
+            }
+        }
+        None
+    }
+
+    /// Inline raw references, leaving only recursive or non-local references in place.
+    /// A cycle that is merely reachable can also cause an invalid alias.
     fn expand_type_alias_refs(
         &self,
         ty: &mut Type,
-        current_index: TypeAliasIndex,
-    ) -> SmallSet<Name> {
-        let mut visiting = SmallSet::new();
-        visiting.insert((self.module().name(), current_index));
-        let mut recursive_refs = SmallSet::new();
-        self.expand_type_alias_refs_inner(ty, &mut visiting, &mut recursive_refs);
-        recursive_refs
-    }
-
-    /// Inner recursive walker for `expand_type_alias_refs`. Matches
-    /// `UntypedAlias(Ref(...))` nodes for same-module aliases, looks up
-    /// the raw body from `KeyTypeAlias`, and inlines it. Cross-module
-    /// refs are left untouched (they resolve through the exports table).
-    fn expand_type_alias_refs_inner(
-        &self,
-        ty: &mut Type,
-        visiting: &mut SmallSet<(ModuleName, TypeAliasIndex)>,
+        visiting: &mut SmallSet<TypeAliasIndex>,
         recursive_refs: &mut SmallSet<Name>,
-    ) -> Option<Box<[Type]>> {
+        budget: &mut AliasExpansionBudget,
+        depth: usize,
+    ) -> Result<Option<Box<[Type]>>, AliasTooComplex> {
+        AliasExpansionBudget::check_depth(depth)?;
         match ty {
             Type::Annotated(inner, metadata) => {
                 if let Some(inner_metadata) =
-                    self.expand_type_alias_refs_inner(inner, visiting, recursive_refs)
+                    self.expand_type_alias_refs(inner, visiting, recursive_refs, budget, depth + 1)?
                 {
+                    budget.spend(inner_metadata.len() + metadata.len())?;
                     let mut merged = inner_metadata.into_vec();
                     merged.extend(std::mem::take(metadata).into_vec());
                     *metadata = merged.into_boxed_slice();
                 }
-                None
+                Ok(None)
             }
             Type::UntypedAlias(f)
                 if let TypeAliasData::Ref(r) = &**f
-                    && r.module_name == self.module().name() =>
+                    && r.module_key().exact() == self.module().key().exact() =>
             {
-                let key = (r.module_name, r.index);
-                if visiting.contains(&key) {
-                    // Recursive reference — leave as Ref for cycle detection,
-                    // and record the name so the caller treats it as a
-                    // self-reference even when the cycle does not include the
-                    // alias currently being resolved.
+                if !visiting.insert(r.index) {
                     recursive_refs.insert(r.name.clone());
-                    return None;
+                    budget.recursive_indices.insert(r.index);
+                    return Ok(None);
                 }
-                let key_type_alias = KeyTypeAlias(r.index);
-                let idx = self
-                    .bindings()
-                    .key_to_idx_hashed_opt(Hashed::new(&key_type_alias))
-                    .expect("same-module TypeAliasRef must have a corresponding KeyTypeAlias");
-                let mut aliased = self.get_idx(idx).as_type();
-                // Keep the wrapper during expansion so nested Annotated metadata can be
-                // collected without resolving aliases earlier than the cycle check.
-                if !matches!(aliased, Type::Type(_) | Type::Annotated(..)) {
-                    return None;
-                }
-                visiting.insert(key);
-                self.expand_type_alias_refs_inner(&mut aliased, visiting, recursive_refs);
-                visiting.shift_remove(&key);
-                // Apply type arguments if the reference was parameterized.
+                let key = KeyTypeAlias(r.index);
+                let raw = self.get(&key);
+                let added_wrapper = match raw.as_type_ref() {
+                    Type::Type(_) | Type::Annotated(..) | Type::LiteralAlias(_) => 0,
+                    Type::SpecializedClassDef(_) => 1,
+                    _ => {
+                        visiting.shift_remove(&r.index);
+                        return Ok(None);
+                    }
+                };
+                budget.spend(added_wrapper)?;
+                budget.charge(raw.as_type_ref(), depth + 1 + added_wrapper)?;
+                let mut aliased = raw.as_type();
+                self.expand_type_alias_refs(
+                    &mut aliased,
+                    visiting,
+                    recursive_refs,
+                    budget,
+                    depth + 1,
+                )?;
+                visiting.shift_remove(&r.index);
                 if let Some(args) = &r.args {
-                    args.substitute_into_mut(&mut aliased);
+                    budget.substitute(&mut aliased, args, depth + 1)?;
                 }
                 match aliased {
                     Type::Type(inner) => {
                         *ty = *inner;
-                        None
+                        Ok(None)
                     }
                     Type::Annotated(inner, metadata) => {
                         *ty = *inner;
-                        Some(metadata)
+                        Ok(Some(metadata))
                     }
                     _ => unreachable!("validated alias body must have a type wrapper"),
                 }
             }
             _ => {
+                let mut result = Ok(());
                 ty.recurse_mut(&mut |child: &mut Type| {
-                    self.expand_type_alias_refs_inner(child, visiting, recursive_refs);
+                    result = result.and_then(|()| {
+                        self.expand_type_alias_refs(
+                            child,
+                            visiting,
+                            recursive_refs,
+                            budget,
+                            depth + 1,
+                        )
+                        .map(|_| ())
+                    });
                 });
-                None
+                result.map(|()| None)
             }
         }
     }
@@ -2284,7 +2575,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Evaluate a type parameter's bound or constraints. Separate from building the
     /// parameter so that building one does not analyse the classes its bound names.
-    pub fn solve_tparam_restriction(
+    pub(crate) fn solve_tparam_restriction(
         &self,
         binding: &BindingTParamRestriction,
         errors: &ErrorCollector,
@@ -2325,7 +2616,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Evaluate and validate a type parameter's default. Both the shape-DSL special cases and
     /// the validation need the restriction the default has to satisfy, so this forces that
     /// parameter's restriction; forcing a restriction does not force the default.
-    pub fn solve_tparam_default(
+    pub(crate) fn solve_tparam_default(
         &self,
         binding: &BindingTParamDefault,
         errors: &ErrorCollector,
@@ -2428,7 +2719,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// type variable other than a type parameter before it in the same definition. A definition
     /// whose legacy type parameters declare no default costs only a look at its type parameters,
     /// which solving the module computes anyway.
-    pub fn check_legacy_tparam_defaults(&self, errors: &ErrorCollector) {
+    pub(crate) fn check_legacy_tparam_defaults(&self, errors: &ErrorCollector) {
         let bindings = self.bindings();
         for idx in bindings.keys::<KeyTParams>() {
             let range = bindings.get(idx).name.range;
@@ -2525,7 +2816,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn scoped_type_params(&self, x: Option<&TypeParams>) -> Vec<Quantified> {
+    pub(crate) fn scoped_type_params(&self, x: Option<&TypeParams>) -> Vec<Quantified> {
         match x {
             Some(x) => {
                 let mut params = Vec::new();
@@ -2554,7 +2845,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Validates `tparams` and returns a validated `TParams`. Only reads which parameters
     /// declare defaults, not the defaults themselves, so computing a definition's type parameters
     /// never evaluates a default.
-    pub fn validated_tparams(
+    pub(crate) fn validated_tparams(
         &self,
         range: TextRange,
         tparams: Vec<Quantified>,
@@ -2616,7 +2907,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         TParams::new(tparams)
     }
 
-    pub fn solve_binding(
+    pub(crate) fn solve_binding(
         &self,
         binding: &Binding,
         range: TextRange,
@@ -2729,7 +3020,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// target takes its value from, if the binding records one. This is the causal span of
     /// an `unknown-from-error` report, so a root error in the expression explains the target's
     /// inferred type even when the diagnostic highlights the target.
-    pub fn target_value_range(&self, binding: &Binding) -> Option<TextRange> {
+    pub(crate) fn target_value_range(&self, binding: &Binding) -> Option<TextRange> {
         match binding {
             Binding::IterableValueLoop(_, e, _, _, _)
             | Binding::IterableValueComprehension(e, _, _, _)
@@ -2800,7 +3091,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Force the outermost type, without deep-forcing. Without this, narrowing behavior
     /// is unpredictable and has undesirable behavior particularly in loop recursion.
-    pub fn force_for_narrowing(
+    pub(crate) fn force_for_narrowing(
         &self,
         ty: &Type,
         range: TextRange,
@@ -2824,7 +3115,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn expand_mut(&self, ty: &mut Type) {
+    pub(crate) fn expand_mut(&self, ty: &mut Type) {
         // Replace any solved recursive variables with their answers.
         self.solver().expand_mut(ty, self);
     }
@@ -3189,19 +3480,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn binding_before_narrowing(&self, name: &ExprName) -> Idx<Key> {
         let mut idx = self
             .bindings()
-            .key_to_idx(&Key::BoundName(ShortIdentifier::expr_name(name)));
+            .read_target(ShortIdentifier::expr_name(name))
+            .expect("a name read in a solved binding has a read");
         while let Binding::Forward(next)
         | Binding::ForwardToFirstUse(next)
         | Binding::PromoteForward(next)
         | Binding::Narrow(next, ..)
-        | Binding::Phi(JoinStyle::NarrowOf(next), _) = self.bindings().get(idx)
+        | Binding::Phi(JoinStyle::NarrowOf(next), ..) = self.bindings().get(idx)
         {
             idx = *next;
         }
         idx
     }
 
-    pub fn solve_expectation(
+    pub(crate) fn solve_expectation(
         &self,
         binding: &BindingExpect,
         range: TextRange,
@@ -3422,10 +3714,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 subject_range,
                 show_subject_expr,
             } => self.check_match_exhaustiveness(
-                subject_idx,
+                *subject_idx,
                 narrowing_subject.as_ref(),
                 narrow_ops_for_fall_through.as_ref(),
-                subject_range,
+                *subject_range,
                 *show_subject_expr,
                 errors,
             ),
@@ -3436,11 +3728,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 prev_case_negations,
                 case_range,
             } => self.check_match_case_reachability(
-                subject_idx,
+                *subject_idx,
                 narrowing_subject.as_ref(),
                 narrow_ops_for_case.as_ref(),
                 prev_case_negations.as_deref(),
-                case_range,
+                *case_range,
                 errors,
             ),
             BindingExpect::GatedSuiteReachability { gates, end } => {
@@ -3693,7 +3985,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         EmptyAnswer
     }
 
-    pub fn solve_type_alias(
+    pub(crate) fn solve_type_alias(
         &self,
         binding: &BindingTypeAlias,
         errors: &ErrorCollector,
@@ -3859,11 +4151,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ),
             )
         } else {
-            // Python mangles a private name using the innermost enclosing class.
+            // Python mangles a private name using the innermost enclosing class, after stripping
+            // leading underscores from the class name. The access is allowed when the first class
+            // in the innermost class's MRO that defines the name strips to the same name.
             if let Some(owner) = owners.first()
                 && self
-                    .get_class_fields(owner)
-                    .is_some_and(|f| f.contains(&expect.attr.id))
+                    .get_class_member_with_defining_class(owner, &expect.attr.id)
+                    .is_some_and(|member| {
+                        member
+                            .defining_class
+                            .name(self)
+                            .as_str()
+                            .trim_start_matches('_')
+                            == owner.name(self).as_str().trim_start_matches('_')
+                    })
                 && self.is_subset_eq(
                     &value_type,
                     &self.union(
@@ -3893,7 +4194,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Without an `__all__` export, binding `_sub` in a package's `__init__.py` makes
     /// `pkg._sub` private, even though a from-import can resolve the same submodule
     /// directly. `solve_import` therefore has different exclusions.
-    pub(super) fn check_private_module_attribute_access(
+    pub(crate) fn check_private_module_attribute_access(
         &self,
         base: &Type,
         attr: &Identifier,
@@ -3986,7 +4287,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// The checks share one `EmptyAnswer` key so class diagnostics can be forced without
     /// allocating separate pure side-effect bindings. The order has no semantic dependency;
     /// override checks run first to match the previous diagnostic order.
-    pub fn solve_class_checks(
+    pub(crate) fn solve_class_checks(
         &self,
         binding: &BindingClassChecks,
         errors: &ErrorCollector,
@@ -4276,7 +4577,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class(&self, cls: &BindingClass) -> NoneIfRecursive<Class> {
+    pub(crate) fn solve_class(&self, cls: &BindingClass) -> NoneIfRecursive<Class> {
         let def_index = match cls {
             BindingClass::ClassDef(x) => x.def_index,
             BindingClass::FunctionalClassDef(def_index, _) => *def_index,
@@ -4284,7 +4585,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         NoneIfRecursive(Some(self.class_definition(def_index)))
     }
 
-    pub fn solve_tparams(&self, binding: &BindingTParams, errors: &ErrorCollector) -> TParams {
+    pub(crate) fn solve_tparams(
+        &self,
+        binding: &BindingTParams,
+        errors: &ErrorCollector,
+    ) -> TParams {
         if binding.legacy_tparams.is_empty() {
             self.calculate_class_tparams_no_legacy(
                 &binding.name,
@@ -4302,7 +4607,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class_base_type(
+    pub(crate) fn solve_class_base_type(
         &self,
         binding: &BindingClassBaseType,
         errors: &ErrorCollector,
@@ -4313,7 +4618,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class_field(
+    pub(crate) fn solve_class_field(
         &self,
         field: &BindingClassField,
         errors: &ErrorCollector,
@@ -4336,7 +4641,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_class_synthesized_fields(
+    pub(crate) fn solve_class_synthesized_fields(
         &self,
         errors: &ErrorCollector,
         binding: &BindingClassSynthesizedFields,
@@ -4382,7 +4687,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_variance_binding(
+    pub(crate) fn solve_variance_binding(
         &self,
         variance_info: &BindingVariance,
         _errors: &ErrorCollector,
@@ -4584,7 +4889,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn check_final_reassignment(
+    pub(crate) fn check_final_reassignment(
         &self,
         annot: &AnnotationWithTarget,
         range: TextRange,
@@ -5032,7 +5337,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let ta = self.as_type_alias(name, TypeAliasStyle::LegacyImplicit, ty, expr, errors);
             self.wrap_type_alias(
                 name,
-                ta,
+                Cow::Owned(ta),
                 &TypeAliasParams::Legacy(legacy_tparams.clone()),
                 None,
                 expr.range(),
@@ -6603,7 +6908,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if has_declaration {
                 self.error(
                     errors,
-                    x.original_name_range.unwrap_or(range),
+                    x.alias.original_name_range().unwrap_or(range),
                     ErrorKind::ProtectedAccess,
                     format!(
                         "Private name `{name}` is used outside of the module where it is defined"
@@ -6751,9 +7056,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(FindError::MissingSource(..) | FindError::MissingSourceForStubs(..)) => {
                 diagnostic.is_optional_import || never_runs
             }
+            Some(FindError::FallbackSearchPathRelativeImport(..)) => diagnostic.is_relative_import,
             Some(
-                FindError::FallbackSearchPathRelativeImport(..)
-                | FindError::UntypedImport(..)
+                FindError::UntypedImport(..)
                 | FindError::UntypedImportNoStubs(..)
                 | FindError::Ignored,
             )
@@ -6795,6 +7100,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     // Helper functions for binding_to_type_info
     // -------------------------------------------------------------------------
 
+    /// Whether a path reaches its label: unless its termination key is `Never`.
+    #[inline]
+    fn label_path_reaches(&self, path: LabelPath) -> bool {
+        self.bindings().label(path.label).paths[path.path as usize]
+            .is_none_or(|key| !self.get_idx(key).ty().is_never())
+    }
+
     /// Handle `Binding::Phi` in binding_to_type_info - join multiple branches.
     /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
     #[inline(never)]
@@ -6802,26 +7114,90 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         join_style: &JoinStyle<Idx<Key>>,
         branches: &[BranchInfo],
+        written_facets: Option<WrittenFacetsId>,
     ) -> TypeInfo {
         // A single branch is its own answer, without solving the base of the join.
         if let [branch] = branches {
             return self.get_idx(branch.value_key).clone();
         }
-        TypeInfo::join(
+        self.join_phi_answers(
             self.phi_branch_answers(branches)
                 .map(|(_, answer)| answer.clone())
                 .collect(),
+            join_style.map(|idx| self.get_idx(*idx)),
+            written_facets,
+        )
+    }
+
+    /// Join the answers of a phi's branches, given the answer of its base and the writes to the
+    /// facets of its name that the branches made since the base. The facets the writes wrote, with
+    /// their chains resolved as the writes' own answers resolve them, join as reassignments.
+    /// The `#[inline(never)]` annotation is intentional: solving a phi solves the phis before it,
+    /// so the stack frame of `binding_to_type_info_phi` repeats down long chains of phis.
+    #[inline(never)]
+    fn join_phi_answers(
+        &self,
+        answers: Vec<TypeInfo>,
+        base: JoinStyle<&TypeInfo>,
+        written_facets: Option<WrittenFacetsId>,
+    ) -> TypeInfo {
+        let written_facets = written_facets.map(|id| {
+            let mut written = WrittenFacets::default();
+            for write in self.bindings().written_facets(id) {
+                let target = match self.bindings().get(*write) {
+                    Binding::AssignToAttribute(x) => Expr::Attribute(x.attr.clone()),
+                    Binding::AssignToSubscript(x) => Expr::Subscript(x.0.clone()),
+                    Binding::Delete(x) => (**x).clone(),
+                    Binding::ClearFacets(x) => {
+                        match &x.1 {
+                            Some(attributes) => {
+                                for attribute in attributes {
+                                    written
+                                        .add(&Vec1::new(FacetKind::Attribute(attribute.clone())));
+                                }
+                            }
+                            None => written.add_all(),
+                        }
+                        continue;
+                    }
+                    binding => unreachable!(
+                        "a write to a facet is an assignment, a `del` or a `ClearFacets`, not {binding:?}"
+                    ),
+                };
+                if let Some((_, chain)) = identifier_and_chain_for_expr(&target)
+                    && let Some(chain) = self.resolve_facet_chain(chain)
+                {
+                    written.add(chain.facets());
+                } else if let Some((_, prefix)) = identifier_and_chain_prefix_for_expr(&target) {
+                    // A chain with an unknown index writes every index and key of the prefix
+                    // before it.
+                    let prefix = prefix
+                        .into_iter()
+                        .map_while(|facet| self.resolve_facet_kind(facet))
+                        .collect::<Vec<_>>();
+                    written.add_items(&prefix);
+                }
+            }
+            written
+        });
+        TypeInfo::join(
+            answers,
             &|ts| self.unions(ts),
             &|got, want| self.is_subset_eq(got, want),
             self,
-            join_style.map(|idx| self.get_idx(*idx)),
+            base,
+            written_facets.as_ref(),
         )
     }
 
     /// The answers of the branches that a `Phi` joins, each with its branch. A single branch is
-    /// always joined. Otherwise a branch is left out when its termination key solves to `Never`
-    /// (such as a `NoReturn` call), or when it is an `@overload` signature other than the one
-    /// that accumulates all of them.
+    /// always joined. Otherwise a branch is left out when its path of the merge's label does not
+    /// reach the merge (its termination key solves to `Never`, such as after a `NoReturn` call),
+    /// or when it is an `@overload` signature other than the one that accumulates all of them.
+    ///
+    /// Each branch's value, and then the termination key of its path, are solved branch by branch
+    /// in order. The label's other paths are those on which the name is unset: they carry no value
+    /// to join, so their keys are left alone.
     pub(crate) fn phi_branch_answers<'b>(
         &'b self,
         branches: &'b [BranchInfo],
@@ -6831,9 +7207,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let answer = self.get_idx(branch.value_key);
             let joined = !filtered
                 || (branch
-                    .termination_key
-                    .is_none_or(|key| !self.get_idx(key).ty().is_never())
-                    && (matches!(answer.ty(), Type::Overload(_)) || !answer.ty().is_overload()));
+                    .reach
+                    .is_none_or(|path| self.label_path_reaches(path))
+                    && (!matches!(answer.ty(), Type::Function(_) | Type::Forall(_))
+                        || !answer.ty().is_overload()));
             joined.then_some((branch, answer))
         })
     }
@@ -6858,7 +7235,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let t = self.get_idx(*k);
                     // Filter out all `@overload`-decorated types except the one that
                     // accumulates all signatures into a Type::Overload.
-                    if matches!(t.ty(), Type::Overload(_)) || !t.ty().is_overload() {
+                    if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
+                        || !t.ty().is_overload()
+                    {
                         Some(t.clone())
                     } else {
                         None
@@ -6867,10 +7246,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .collect::<Vec<_>>();
             TypeInfo::join(
                 type_infos,
-                &|ts| self.unions(ts),
+                &|ts| widen_loop_tuples(self.unions(ts), self, self.heap),
                 &|got, want| self.is_subset_eq(got, want),
                 self,
                 JoinStyle::SimpleMerge,
+                None,
             )
         }
     }
@@ -6918,9 +7298,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Note that the value we are doing `self.get` on is the same one we did in infer_expr, which is a bit sad.
             // But avoiding the duplicate get/clone would require us to duplicate some of infer_expr here, which might
             // fall out of sync.
-            let mut type_info = self
-                .get(&Key::BoundName(ShortIdentifier::new(&identifier)))
-                .clone();
+            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
             type_info.update_for_assignment(chain.facets(), res.narrowed);
             type_info
         } else if let Some((identifier, unresolved_facets)) =
@@ -6937,9 +7315,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     break;
                 }
             }
-            let mut type_info = self
-                .get(&Key::BoundName(ShortIdentifier::new(&identifier)))
-                .clone();
+            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
             type_info.invalidate_all_indexes_for_assignment(&facets);
             type_info
         } else {
@@ -6979,9 +7355,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             identifier_and_chain_for_expr(&Expr::Subscript(subscript.clone()))
             && let Some(chain) = self.resolve_facet_chain(unresolved_chain)
         {
-            let mut type_info = self
-                .get(&Key::BoundName(ShortIdentifier::new(&identifier)))
-                .clone();
+            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
             type_info.update_for_assignment(chain.facets(), narrowed);
             type_info
         } else if let Some((identifier, unresolved_facets)) =
@@ -6998,9 +7372,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     break;
                 }
             }
-            let mut type_info = self
-                .get(&Key::BoundName(ShortIdentifier::new(&identifier)))
-                .clone();
+            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
             type_info.invalidate_all_indexes_for_assignment(&facets);
             type_info
         } else {
@@ -7092,9 +7464,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             return TypeInfo::of_ty(self.heap.mk_any_implicit());
         };
-        let mut type_info = self
-            .get(&Key::BoundName(ShortIdentifier::new(&identifier)))
-            .clone();
+        let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
         match update {
             DeleteFacetUpdate::Clear(facets) => type_info.update_for_assignment(&facets, None),
             DeleteFacetUpdate::InvalidateIndexes(facets) => {
@@ -7239,10 +7609,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Binding::Narrow(k, op, range) => {
                 self.narrow(self.get_idx(*k), op, range.range(), errors)
             }
-            Binding::Phi(join_style, branches) => {
-                self.binding_to_type_info_phi(join_style, branches)
+            Binding::Phi(join_style, branches, written_facets) => {
+                self.binding_to_type_info_phi(join_style, branches, *written_facets)
             }
-            Binding::LoopPhi(phi) => self.binding_to_type_info_loop_phi(phi.0, &phi.1),
+            Binding::LoopPhi(phi) => self.binding_to_type_info_loop_phi(phi.prior, &phi.branches),
             Binding::NameAssign(x) => {
                 // Receiver-constrained class assignments behave like
                 // annotated names: the implicit class receiver pins the
@@ -7405,6 +7775,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> (Type, Type) {
         let base = self.expr_infer(&subscript.value, errors);
+        self.record_typed_dict_key_index(&base, &subscript.slice);
         let slice_ty = self.expr_infer(&subscript.slice, errors);
         let assigned_ty = self.distribute_over_union(&base, |base| {
             self.distribute_over_union(&slice_ty, |key| {
@@ -7672,6 +8043,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match ty {
             Type::SpecializedClassDef(_)
             | Type::Type(_)
+            | Type::LiteralAlias(_)
             | Type::TypeVar(_)
             | Type::ParamSpec(_)
             | Type::TypeVarTuple(_)
@@ -7864,6 +8236,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // TODO: check that value matches class
                 // TODO: check against duplicate keys (optional)
                 let binding = self.get_idx(x.2);
+                self.record_attribute_definition_index(
+                    binding.ty(),
+                    &x.1.id,
+                    x.1.range,
+                    AttributeReferenceKind::KeywordArgument,
+                );
                 self.attr_infer(binding, &x.1.id, x.1.range, errors, None)
                     .into_ty()
             }
@@ -8008,7 +8386,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let index = self.bindings().idx_to_key(x.key_type_alias).0;
                 self.wrap_type_alias(
                     &x.name,
-                    (*self.get_idx(x.key_type_alias)).clone(),
+                    Cow::Borrowed(self.get_idx(x.key_type_alias)),
                     &x.tparams,
                     Some(index),
                     x.range,
@@ -8019,6 +8397,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let index = self.bindings().idx_to_key(x.key_type_alias).0;
                 let r = TypeAliasRef {
                     name: x.name.clone(),
+                    compact_tuple: false,
                     args: None,
                     module_name: self.module().name(),
                     module_path: self.module().path().clone(),
@@ -8076,7 +8455,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_decorator(&self, x: &BindingDecorator, errors: &ErrorCollector) -> Decorator {
+    pub(crate) fn solve_decorator(
+        &self,
+        x: &BindingDecorator,
+        errors: &ErrorCollector,
+    ) -> Decorator {
         let mut ty = self.expr_infer(&x.expr, errors);
         self.pin_all_placeholder_types(&mut ty, true, x.expr.range(), errors);
         self.expand_mut(&mut ty);
@@ -8088,7 +8471,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Decorator { ty, deprecation }
     }
 
-    pub fn solve_decorated_function(
+    pub(crate) fn solve_decorated_function(
         &self,
         x: &BindingDecoratedFunction,
         errors: &ErrorCollector,
@@ -8098,7 +8481,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.decorated_function_type(def, b, errors)
     }
 
-    pub fn solve_undecorated_function(
+    pub(crate) fn solve_undecorated_function(
         &self,
         x: &BindingUndecoratedFunction,
         errors: &ErrorCollector,
@@ -8126,7 +8509,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_yield(&self, x: &BindingYield, errors: &ErrorCollector) -> YieldResult {
+    pub(crate) fn solve_yield(&self, x: &BindingYield, errors: &ErrorCollector) -> YieldResult {
         match x {
             BindingYield::Yield {
                 annot,
@@ -8206,7 +8589,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn solve_yield_from(
+    pub(crate) fn solve_yield_from(
         &self,
         x: &BindingYieldFrom,
         errors: &ErrorCollector,
@@ -8295,7 +8678,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Unwraps a type, originally evaluated as a value, so that it can be used as a type annotation.
     /// For example, in `def f(x: int): ...`, we evaluate `int` as a value, getting its type as
     /// `type[int]`, then call `untype(type[int])` to get the `int` annotation.
-    pub fn untype(&self, ty: Type, range: TextRange, errors: &ErrorCollector) -> Type {
+    pub(crate) fn untype(&self, ty: Type, range: TextRange, errors: &ErrorCollector) -> Type {
         if let Some(t) = self.untype_opt(ty.clone(), range, errors) {
             t
         } else {
@@ -8315,7 +8698,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls.is(KnownClass::ShapeExtensionsIntTuple)
     }
 
-    pub(crate) fn is_int_tuples_class(&self, cls: &Class) -> bool {
+    fn is_int_tuples_class(&self, cls: &Class) -> bool {
         cls.is(KnownClass::ShapeExtensionsIntTuples)
     }
 
@@ -8325,7 +8708,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )))
     }
 
-    pub(crate) fn bare_int_tuples(&self) -> Type {
+    fn bare_int_tuples(&self) -> Type {
         self.heap.mk_tuple(Tuple::Unbounded(Box::new(
             self.heap.mk_int_tuple(IntTuple::shapeless()),
         )))
@@ -8382,7 +8765,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Type::SelfType(self.as_class_type_unchecked(cls))
     }
 
-    pub fn untype_opt(&self, ty: Type, range: TextRange, errors: &ErrorCollector) -> Option<Type> {
+    pub(crate) fn untype_opt(
+        &self,
+        ty: Type,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
         self.untype_opt_with_context(ty, range, errors, UntypeContext::Type)
     }
 
@@ -8532,6 +8920,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 Some(self.validate_untyped_type_var_context(*t, range, errors, context))
             }
+            Type::LiteralAlias(inner) => Some(*inner),
             _ => None,
         }
     }
@@ -8584,14 +8973,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn untype_alias(&self, ta: &TypeAliasData) -> Type {
-        let ty = self.get_type_alias(ta).as_type();
+    pub(crate) fn untype_alias(&self, ta: &TypeAliasData) -> Type {
+        let mut ty = self.get_type_alias(ta).as_type();
+        if matches!(ta, TypeAliasData::Ref(r) if r.compact_tuple) {
+            mark_compact_tuple_refs(&mut ty);
+        }
         // We already validated the type when creating the type alias.
         self.untype(ty, TextRange::default(), &self.error_swallower())
     }
 
     // Approximate the result of calling `type()` on something of type T.
-    pub fn type_of(&self, ty: Type) -> Type {
+    pub(crate) fn type_of(&self, ty: Type) -> Type {
         match ty {
             Type::ClassType(ref cls) if self.is_typed_dict_class(cls.class_object()) => {
                 self.heap.mk_class_def(*self.stdlib.dict_object())
@@ -8617,6 +9009,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.unions(ts)
             }
             Type::TypeAlias(ta) => self.type_of(self.get_type_alias(&ta).as_type()),
+            Type::UntypedAlias(ta) if matches!(ta.as_ref(), TypeAliasData::Ref(r) if r.compact_tuple) => {
+                self.type_of(self.untype_alias(&ta))
+            }
             Type::CallWithMetadata(call) => self.type_of(call.return_ty),
             Type::Any(style) => self.heap.mk_type_of(style.propagate()),
             Type::ClassDef(cls) => self.heap.mk_type_of(
@@ -8630,7 +9025,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub fn validate_type_form(
+    pub(crate) fn validate_type_form(
         &self,
         ty: Type,
         range: TextRange,
@@ -8836,6 +9231,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Expr::Subscript(x) => {
                 let base = self.expr_infer(&x.value, errors);
+                self.record_typed_dict_key_index(&base, &x.slice);
                 let slice_ty = self.expr_infer(&x.slice, errors);
                 self.map_over_union(&base, |base| {
                     self.map_over_union(&slice_ty, |key| match (base, key) {
@@ -8920,7 +9316,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.validate_type_form(ty, x.range(), context, errors)
     }
 
-    pub fn expr_untype(
+    pub(crate) fn expr_untype(
         &self,
         x: &Expr,
         type_form_context: TypeFormContext<'_>,
@@ -9046,7 +9442,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Try to evaluate a string literal as a forward-reference type form
     /// by resolving the name through the module's exports (PEP 747).
     /// Returns `Some(TypeForm[T])` for valid type names, `None` otherwise.
-    pub fn try_string_literal_as_typeform(
+    pub(crate) fn try_string_literal_as_typeform(
         &self,
         x: &Expr,
         hint: &Type,

@@ -12,7 +12,9 @@ use pyrefly_build::handle::Handle;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::module::TextRangeWithModule;
+use pyrefly_types::callable::Param;
 use pyrefly_types::literal::Lit;
+use pyrefly_types::types::Type;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
@@ -45,24 +47,22 @@ use crate::state::lsp::InlayHintConfig;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::state::CancellableTransaction;
 use crate::state::state::Transaction;
-use crate::types::callable::Param;
-use crate::types::types::Type;
 
-pub struct InlayHintData {
-    pub position: TextSize,
+pub(crate) struct InlayHintData {
+    pub(crate) position: TextSize,
     /// Label parts with optional location info for click-to-navigate
-    pub label_parts: Vec<(String, Option<TextRangeWithModule>)>,
+    pub(crate) label_parts: Vec<(String, Option<TextRangeWithModule>)>,
     /// Edits to apply when inserting the hint, or `None` when it is display-only.
-    pub edits: Option<InlayHintEdits>,
+    pub(crate) edits: Option<InlayHintEdits>,
     /// The parameter that a parameter-name hint names, or `None` for other hints.
-    pub parameter: Option<ParameterHint>,
+    pub(crate) parameter: Option<ParameterHint>,
 }
 
 /// Identifies the parameter behind a parameter-name hint, so that `inlayHint/resolve` can add
 /// its documentation as the tooltip. Inlay hints leave that documentation out because one
 /// request covers every call in the file.
 #[derive(Serialize, Deserialize)]
-pub struct ParameterHint {
+pub(crate) struct ParameterHint {
     /// The start offset of the callee expression.
     callee_start: u32,
     /// The end offset of the callee expression.
@@ -71,23 +71,23 @@ pub struct ParameterHint {
     name: Name,
 }
 
-pub struct InlayHintEdits {
-    pub annotation: String,
-    pub imports: Vec<(TextSize, String)>,
+pub(crate) struct InlayHintEdits {
+    pub(crate) annotation: String,
+    pub(crate) imports: Vec<(TextSize, String)>,
 }
 
 #[derive(Debug)]
-pub struct ParameterAnnotation {
-    pub text_size: TextSize,
-    pub has_annotation: bool,
-    pub ty: Option<Type>,
+pub(crate) struct ParameterAnnotation {
+    pub(crate) text_size: TextSize,
+    pub(crate) has_annotation: bool,
+    pub(crate) ty: Option<Type>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ParamNameMatch<'param> {
-    pub name: &'param Name,
-    pub is_vararg: bool,
-    pub is_vararg_repeat: bool,
+pub(crate) struct ParamNameMatch<'param> {
+    pub(crate) name: &'param Name,
+    pub(crate) is_vararg: bool,
+    pub(crate) is_vararg_repeat: bool,
 }
 
 impl<'param> ParamNameMatch<'param> {
@@ -131,7 +131,7 @@ impl<'a> Transaction<'a> {
         .flatten()
     }
 
-    pub fn inlay_hints(
+    pub(crate) fn inlay_hints(
         &self,
         handle: &Handle,
         inlay_hint_config: InlayHintConfig,
@@ -144,7 +144,7 @@ impl<'a> Transaction<'a> {
     ///
     /// Types outside `range` are not rendered. Code actions use this so a cursor
     /// request does not format every hint in the file.
-    pub fn inlay_hints_in_range(
+    pub(crate) fn inlay_hints_in_range(
         &self,
         handle: &Handle,
         inlay_hint_config: InlayHintConfig,
@@ -482,7 +482,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// The documentation of the parameter behind a parameter-name hint.
-    pub fn parameter_hint_documentation(
+    pub(crate) fn parameter_hint_documentation(
         &self,
         handle: &Handle,
         hint: &ParameterHint,
@@ -707,7 +707,7 @@ impl<'a> Transaction<'a> {
         Vec::new()
     }
 
-    pub fn infer_parameter_annotations(
+    pub(crate) fn infer_parameter_annotations(
         &self,
         handle: &Handle,
         cancellable_transaction: &mut CancellableTransaction,
@@ -805,7 +805,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    pub fn inferred_types(
+    pub(crate) fn inferred_types(
         &self,
         handle: &Handle,
         return_types: bool,
@@ -878,13 +878,13 @@ impl<'a> Transaction<'a> {
 
 #[cfg(test)]
 mod tests {
+    use pyrefly_types::callable::Param;
+    use pyrefly_types::callable::Required;
     use pyrefly_types::heap::TypeHeap;
+    use pyrefly_types::types::Type;
     use ruff_python_ast::name::Name;
 
-    use super::Transaction;
-    use crate::types::callable::Param;
-    use crate::types::callable::Required;
-    use crate::types::types::Type;
+    use crate::state::state::Transaction;
 
     fn any_type() -> Type {
         TypeHeap::new().mk_any_explicit()

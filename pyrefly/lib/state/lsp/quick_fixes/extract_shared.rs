@@ -12,6 +12,9 @@ use pyrefly_build::handle::Handle;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::symbol_kind::SymbolKind;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::type_output::AnnotationPart;
+use pyrefly_types::types::Type;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::Expr;
@@ -31,21 +34,17 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use vec1::Vec1;
 
-use crate::ModuleInfo;
 use crate::state::ide::prepare_import_insertion;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::lsp::Transaction;
-use crate::types::env::TypeEnv;
-use crate::types::type_output::AnnotationPart;
-use crate::types::types::Type;
 
 pub(crate) const DEFAULT_INDENT: &str = "    ";
 
 /// Visits referenced calls in a root expression's callee chain. Their argument ranges are
 /// disjoint, unlike references nested inside an enclosing call's arguments.
-pub(crate) fn visit_referenced_calls(
+fn visit_referenced_calls(
     ast: &ModModule,
     references: &HashSet<TextRange>,
     mut visit: impl FnMut(&ExprCall),
@@ -258,14 +257,14 @@ pub(crate) fn reference_in_disallowed_scope(ast: &ModModule, reference: TextRang
 /// - A Store-context reference to the name is found
 /// - A Load-context reference appears inside a lambda or comprehension
 pub(crate) struct NameRefCollector {
-    pub name: String,
-    pub load_refs: Vec<TextRange>,
-    pub invalid: bool,
+    pub(crate) name: String,
+    pub(crate) load_refs: Vec<TextRange>,
+    pub(crate) invalid: bool,
 }
 
 impl NameRefCollector {
     /// Creates a new collector for the given identifier name.
-    pub fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self {
             name,
             load_refs: Vec::new(),
@@ -274,7 +273,7 @@ impl NameRefCollector {
     }
 
     /// Collects references from statements, skipping nested function/class definitions.
-    pub fn visit_stmts(&mut self, stmts: &[Stmt]) {
+    pub(crate) fn visit_stmts(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
             if self.invalid {
                 return;
@@ -368,23 +367,23 @@ pub(crate) fn is_local_scope_stmt(stmt: &Stmt) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct MethodInfo {
     /// Name of the class containing the method.
-    pub class_name: String,
+    pub(crate) class_name: String,
     /// Name of the receiver parameter (typically `self` or `cls`).
-    pub receiver_name: String,
+    pub(crate) receiver_name: String,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct MethodContext {
-    pub info: MethodInfo,
-    pub is_staticmethod: bool,
-    pub is_classmethod: bool,
+    pub(crate) info: MethodInfo,
+    pub(crate) is_staticmethod: bool,
+    pub(crate) is_classmethod: bool,
 }
 
 /// A function definition, with its method context when it is defined directly in a class body.
 #[derive(Clone, Debug)]
 pub(crate) struct FunctionContext<'a> {
-    pub function_def: &'a StmtFunctionDef,
-    pub method: Option<MethodContext>,
+    pub(crate) function_def: &'a StmtFunctionDef,
+    pub(crate) method: Option<MethodContext>,
 }
 
 /// Finds the innermost function definition that contains `selection`.
@@ -397,8 +396,8 @@ pub(crate) fn find_function_context(
         if let AnyNodeRef::StmtFunctionDef(function_def) = node
             && function_def.range().contains_range(selection)
         {
-            let method = match covering_nodes.get(idx + 1) {
-                Some(AnyNodeRef::StmtClassDef(class_def)) => Some(MethodContext {
+            let method = match Ast::enclosing_class(&covering_nodes[idx + 1..]) {
+                Some(class_def) => Some(MethodContext {
                     info: MethodInfo {
                         class_name: class_def.name.id.to_string(),
                         receiver_name: first_parameter_name(&function_def.parameters)?,
@@ -406,7 +405,7 @@ pub(crate) fn find_function_context(
                     is_staticmethod: function_has_decorator(function_def, "staticmethod"),
                     is_classmethod: function_has_decorator(function_def, "classmethod"),
                 }),
-                _ => None,
+                None => None,
             };
             return Some(FunctionContext {
                 function_def,
@@ -424,7 +423,7 @@ pub(crate) fn find_function_context(
 pub(crate) fn build_callsite_edits(
     transaction: &Transaction<'_>,
     handle: &Handle,
-    module_info: &ModuleInfo,
+    module_info: &Module,
     function_def: &StmtFunctionDef,
     mut rewrite: impl FnMut(&ExprCall, &str) -> Option<(TextRange, String)>,
 ) -> Option<Vec<(Module, TextRange, String)>> {
@@ -498,7 +497,7 @@ pub(crate) fn code_at_range<'a>(source: &'a str, range: TextRange) -> Option<&'a
     }
 }
 
-pub(super) fn type_to_annotation(env: &dyn TypeEnv, ty: Type) -> Option<String> {
+pub(crate) fn type_to_annotation(env: &dyn TypeEnv, ty: Type) -> Option<String> {
     let ty = ty.promote(env.stdlib());
     if ty.is_any() {
         return None;
@@ -514,7 +513,7 @@ pub(super) fn type_to_annotation(env: &dyn TypeEnv, ty: Type) -> Option<String> 
     )
 }
 
-pub(super) fn has_existing_from_import(ast: &ModModule, module_name: &str, name: &str) -> bool {
+pub(crate) fn has_existing_from_import(ast: &ModModule, module_name: &str, name: &str) -> bool {
     ast.body.iter().any(|stmt| match stmt {
         Stmt::ImportFrom(import_from) => {
             if let Some(module) = &import_from.module
@@ -537,7 +536,7 @@ pub(super) fn has_existing_from_import(ast: &ModModule, module_name: &str, name:
     })
 }
 
-pub(super) fn build_from_import_line(
+pub(crate) fn build_from_import_line(
     ast: &ModModule,
     module_name: &str,
     names: &[&str],
@@ -557,7 +556,7 @@ pub(super) fn build_from_import_line(
     ))
 }
 
-pub(super) fn build_from_import_edit(
+pub(crate) fn build_from_import_edit(
     module_info: &Module,
     ast: &ModModule,
     module_name: &str,
@@ -643,7 +642,7 @@ pub(crate) fn target_insertion_point(
 }
 
 /// Return the `pass` statement if the class body contains only a docstring and a single `pass`.
-pub(crate) fn replaceable_pass_stmt(class_def: &StmtClassDef) -> Option<&Stmt> {
+fn replaceable_pass_stmt(class_def: &StmtClassDef) -> Option<&Stmt> {
     let mut non_docstring = class_def
         .body
         .iter()
@@ -752,7 +751,7 @@ pub(crate) fn find_local_definition(
     transaction: &Transaction<'_>,
     handle: &Handle,
     position: TextSize,
-    module_info: &ModuleInfo,
+    module_info: &Module,
     kind_filter: impl Fn(Option<SymbolKind>) -> bool,
 ) -> Option<FindDefinitionItemWithDocstring> {
     transaction

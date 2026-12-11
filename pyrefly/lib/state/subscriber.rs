@@ -24,7 +24,7 @@ use crate::state::steps::Step;
 
 /// Controls which progress bar style to use during type checking.
 #[derive(Clone, Debug, ValueEnum, Default, PartialEq, Eq)]
-pub enum ProgressBarStyle {
+pub(crate) enum ProgressBarStyle {
     /// Show an interactive progress bar (default).
     #[default]
     Interactive,
@@ -36,7 +36,7 @@ pub enum ProgressBarStyle {
 
 impl ProgressBarStyle {
     /// Create a subscriber matching this style, or `None` if progress reporting is disabled.
-    pub fn make_subscriber(&self) -> Option<Box<dyn Subscriber>> {
+    pub(crate) fn make_subscriber(&self) -> Option<Box<dyn Subscriber>> {
         match self {
             ProgressBarStyle::Interactive => Some(Box::new(ProgressBarSubscriber::new())),
             ProgressBarStyle::Simple => Some(Box::new(SimpleProgressBarSubscriber::new())),
@@ -75,8 +75,8 @@ pub trait Subscriber: Sync {
 /// Per-module tracking info for TestSubscriber.
 #[derive(Debug, Clone)]
 pub struct TestModuleInfo {
-    pub start_count: usize,
-    pub load: Option<Arc<Load>>,
+    pub(crate) start_count: usize,
+    pub(crate) load: Option<Arc<Load>>,
     /// The highest step computed for this module.
     pub last_step: Option<Step>,
 }
@@ -144,7 +144,8 @@ impl TestSubscriber {
 
     /// For each handle, return a pair of (the number of times each handle started, the final load state).
     /// Panics if any handle was started but not finished.
-    pub fn finish(self) -> SmallMap<Handle, (usize, Option<Arc<Load>>)> {
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> SmallMap<Handle, (usize, Option<Arc<Load>>)> {
         mem::take(&mut *self.0.lock())
             .into_iter()
             .map(|(h, info)| (h, (info.start_count, info.load)))
@@ -159,7 +160,7 @@ impl TestSubscriber {
 
 /// Progress bar subscriber that shows the progress of the computation.
 /// Slightly tweaked to never show decreasing percentages.
-pub struct ProgressBarSubscriber {
+struct ProgressBarSubscriber {
     /// The actual progress bar drawn to the screen.
     progress_bar: ProgressBar,
     /// The mutable data we have.
@@ -227,7 +228,7 @@ impl Drop for ProgressBarSubscriber {
 }
 
 impl ProgressBarSubscriber {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let progress_bar = ProgressBar::new(0);
         progress_bar.set_style(
             ProgressStyle::with_template("[{elapsed_precise}] {wide_bar:.yellow/red} {msg}")
@@ -250,12 +251,12 @@ impl ProgressBarSubscriber {
 /// A simple progress bar subscriber that prints log-style progress messages.
 /// Suitable for non-interactive environments (e.g., when output is piped to a file
 /// or when pyrefly is invoked by another tool like pysa).
-pub struct SimpleProgressBarSubscriber {
+struct SimpleProgressBarSubscriber {
     state: Mutex<ProgressBarState>,
 }
 
 impl SimpleProgressBarSubscriber {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(ProgressBarState {
                 last_progress: 0,
@@ -286,11 +287,11 @@ impl Subscriber for SimpleProgressBarSubscriber {
     }
 }
 
-pub struct PublishDiagnosticsSubscriber<F>
+pub(crate) struct PublishDiagnosticsSubscriber<F>
 where
     F: Fn(&Transaction<'_>, &Handle, bool) + Send + Sync,
 {
-    pub publish_callback: F,
+    pub(crate) publish_callback: F,
 }
 
 impl<F> Subscriber for PublishDiagnosticsSubscriber<F>

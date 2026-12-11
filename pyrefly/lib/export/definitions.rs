@@ -14,13 +14,20 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::function::Deprecation;
+use pyrefly_types::globals::ImplicitGlobal;
 use pyrefly_util::visit::Visit;
+use ruff_python_ast::Comprehension;
 use ruff_python_ast::ExceptHandler;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprCall;
+use ruff_python_ast::ExprContext;
+use ruff_python_ast::ExprDictComp;
+use ruff_python_ast::ExprGenerator;
+use ruff_python_ast::ExprListComp;
 use ruff_python_ast::ExprName;
+use ruff_python_ast::ExprSetComp;
 use ruff_python_ast::ExprStarred;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Operator;
@@ -45,10 +52,9 @@ use crate::export::deprecation::parse_deprecation;
 use crate::export::doc_ranges::class_doc_ranges;
 use crate::export::doc_ranges::function_doc_ranges;
 use crate::export::special::SpecialExport;
-use crate::types::globals::ImplicitGlobal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum MutableCaptureKind {
+pub(crate) enum MutableCaptureKind {
     /// Mutable capture coming from a `global` statement
     Global,
     /// Mutable capture coming from a `nonlocal` statement
@@ -61,7 +67,7 @@ pub enum MutableCaptureKind {
 /// This type is ordered - if there are multiple statements defining
 /// the name, then the minimal style is the one we track.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DefinitionStyle {
+pub(crate) enum DefinitionStyle {
     /// A name defined by a mutable capture. In valid code, the current scope
     /// must be nested in some enclosing scope that defines the name.
     MutableCapture(MutableCaptureKind),
@@ -74,6 +80,8 @@ pub enum DefinitionStyle {
     /// Imported with an alias, e.g. `from x import y as z`
     /// Name is the previous name before the alias
     ImportAs(ModuleName, Name),
+    /// Imported directly with an alias, e.g. `import x.y as z` (which adds `z` for `x.y`)
+    ImportModuleAs(ModuleName),
     /// Imported with an alias, where the alias is identical, e.g. `from x import y as y`
     ImportAsEq(ModuleName),
     /// Imported from another module, e.g. `from x import y`
@@ -89,10 +97,11 @@ pub enum DefinitionStyle {
 
 impl DefinitionStyle {
     /// Returns true if this definition style represents an import from another module.
-    pub fn is_import(&self) -> bool {
+    pub(crate) fn is_import(&self) -> bool {
         matches!(
             self,
             DefinitionStyle::ImportAs(..)
+                | DefinitionStyle::ImportModuleAs(..)
                 | DefinitionStyle::ImportAsEq(..)
                 | DefinitionStyle::Import(..)
                 | DefinitionStyle::ImportModule(..)
@@ -101,34 +110,34 @@ impl DefinitionStyle {
 }
 
 #[derive(Debug, Clone)]
-pub struct Definition {
+pub(crate) struct Definition {
     /// If the definition occurs multiple times, the lowest `DefinitionStyle` is used (e.g. prefer `Local`).
-    pub style: DefinitionStyle,
+    pub(crate) style: DefinitionStyle,
     /// A location where the name is defined. Always matches the source of `self.style`.
-    pub range: TextRange,
+    pub(crate) range: TextRange,
     /// Does this definition require an `Anywhere` binding at binding time? Typically yes if there
     /// are multiple definitions, but mutable captures and `del` both require special handling.
-    pub needs_anywhere: bool,
+    pub(crate) needs_anywhere: bool,
     /// The documentation of a class or function definition.
-    pub doc_ranges: DocRanges,
+    pub(crate) doc_ranges: DocRanges,
     /// The range of the textually first site that defines this name. Unlike `range`, which follows
     /// the preferred style, this does not depend on the kinds of the definitions.
-    pub first_range: TextRange,
+    pub(crate) first_range: TextRange,
     /// The range of the textually last site that assigns or rebinds this name, including an
     /// `import foo.bar` that rebinds an alias bound by `import foo as <alias>`. When there is
     /// only one definition, this equals `range`. Used to determine if a variable is
     /// reassigned after a given point (e.g. after a nested function definition).
-    pub last_range: TextRange,
+    pub(crate) last_range: TextRange,
     /// True while every definition site is inside an `if __name__ == "__main__":` body.
     /// Such names resolve in-module but are not importable, so the export surface excludes them.
-    pub main_guard_only: bool,
+    pub(crate) main_guard_only: bool,
     /// Whether the definition sites bind a value to the name.
-    pub sites: DefinitionSites,
+    pub(crate) sites: DefinitionSites,
 }
 
 /// Whether a name's definition sites bind a value to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DefinitionSites {
+pub(crate) enum DefinitionSites {
     /// No site binds a value: each one declares the name (`global`, `nonlocal`, or a bare
     /// `x: int`) or deletes it.
     NoValue,
@@ -154,6 +163,7 @@ impl DefinitionSites {
             DefinitionStyle::Annotated(..)
             | DefinitionStyle::Unannotated(..)
             | DefinitionStyle::ImportAs(..)
+            | DefinitionStyle::ImportModuleAs(..)
             | DefinitionStyle::ImportAsEq(..)
             | DefinitionStyle::Import(..)
             | DefinitionStyle::ImportModule(..) => Self::SomeValue,
@@ -165,7 +175,7 @@ impl DefinitionSites {
     }
 
     /// Combines the sites of two definitions of the same name.
-    pub fn merge(self, other: Self) -> Self {
+    pub(crate) fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::OnlyDefOrClass, Self::OnlyDefOrClass) => Self::OnlyDefOrClass,
             (Self::NoValue, Self::NoValue) => Self::NoValue,
@@ -173,13 +183,13 @@ impl DefinitionSites {
         }
     }
 
-    pub fn binds_value(self) -> bool {
+    pub(crate) fn binds_value(self) -> bool {
         self != Self::NoValue
     }
 }
 
 impl Definition {
-    pub fn annotation(&self) -> Option<ShortIdentifier> {
+    pub(crate) fn annotation(&self) -> Option<ShortIdentifier> {
         match &self.style {
             DefinitionStyle::Annotated(_, ann) => Some(*ann),
             _ => None,
@@ -225,53 +235,53 @@ impl Definition {
 
 /// What the export step records about a name marked `Final`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FinalName {
+pub(crate) struct FinalName {
     /// The assigned value, if it is a string literal (e.g. `X: Final = "x"`), used to resolve
     /// Final variable references in synthesized class field names.
-    pub string_value: Option<String>,
+    pub(crate) string_value: Option<String>,
     /// Whether the name's type is declared rather than inferred: `Final[T]` gives the type, and
     /// a bare `Final` assigned a literal has the literal's type.
-    pub has_declared_type: bool,
+    pub(crate) has_declared_type: bool,
 }
 
 /// Find the definitions available in a scope. Does not traverse inside classes/functions,
 /// since they are separate scopes.
 #[derive(Debug, Clone, Default)]
-pub struct Definitions {
+pub(crate) struct Definitions {
     /// All the names defined in this scope, including mutable captures
     /// (`global` and `nonlocal` declarations)
-    pub definitions: SmallMap<Name, Definition>,
+    pub(crate) definitions: SmallMap<Name, Definition>,
     /// All the modules that are imported with `from x import *`.
-    pub import_all: SmallMap<ModuleName, TextRange>,
+    pub(crate) import_all: SmallMap<ModuleName, TextRange>,
     /// The `__all__` variable contents.
-    pub dunder_all: DunderAll,
+    pub(crate) dunder_all: DunderAll,
     /// If the containing module `foo` is a __init__ file, then this is the set of submodules
     /// that are guaranteed to be imported under `foo` when `foo` is itself imported in downstream
     /// files.
-    pub implicitly_imported_submodules: SmallSet<Name>,
+    pub(crate) implicitly_imported_submodules: SmallSet<Name>,
     /// Deprecated names that are defined in this module.
-    pub deprecated: SmallMap<Name, Deprecation>,
+    pub(crate) deprecated: SmallMap<Name, Deprecation>,
     /// Names that are marked `Final`.
-    pub final_names: SmallMap<Name, FinalName>,
+    pub(crate) final_names: SmallMap<Name, FinalName>,
     /// Names with a definition inside an `if` whose tests depend on the environment, which
     /// another configuration would replace with another definition or none.
-    pub environment_names: SmallSet<Name>,
+    pub(crate) environment_names: SmallSet<Name>,
     /// Modules imported with `from ... import *` inside an `if` whose tests depend on the
     /// environment, so that every name they bring in is chosen by the environment.
-    pub environment_import_all: SmallSet<ModuleName>,
+    pub(crate) environment_import_all: SmallSet<ModuleName>,
     /// Special exports defined in this module
-    pub special_exports: SmallMap<Name, SpecialExport>,
+    pub(crate) special_exports: SmallMap<Name, SpecialExport>,
     /// Names that are read (not just defined) in this scope.
     /// Used to compute implicit captures when entering nested function scopes.
-    pub name_reads: SmallSet<Name>,
+    pub(crate) name_reads: SmallSet<Name>,
     /// The last outermost statement containing a finally suite or an eager class scope.
     /// Nested function scopes are excluded.
-    pub last_finally_or_class: Option<TextRange>,
+    pub(crate) last_finally_or_class: Option<TextRange>,
 }
 
 /// Whether `__all__` was explicitly defined by the user or synthesized from module definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum DunderAllKind {
+pub(crate) enum DunderAllKind {
     /// `__all__` was synthesized from module definitions
     #[default]
     Inferred,
@@ -283,7 +293,7 @@ pub enum DunderAllKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DunderAllEntry {
+pub(crate) enum DunderAllEntry {
     /// The optional content range excludes the delimiters of a single string literal.
     Name(TextRange, Name, Option<TextRange>),
     Module(TextRange, ModuleName),
@@ -293,9 +303,9 @@ pub enum DunderAllEntry {
 
 /// The `__all__` variable contents with tracking of whether it was user-specified.
 #[derive(Debug, Clone, Default)]
-pub struct DunderAll {
-    pub kind: DunderAllKind,
-    pub entries: Vec<DunderAllEntry>,
+pub(crate) struct DunderAll {
+    pub(crate) kind: DunderAllKind,
+    pub(crate) entries: Vec<DunderAllEntry>,
 }
 
 impl DunderAllEntry {
@@ -370,6 +380,8 @@ impl DunderAllEntry {
 struct DefinitionsBuilder {
     module_name: ModuleName,
     is_init: bool,
+    /// Whether the statements are in a module's top-level scope, where `global` does nothing.
+    is_module_scope: bool,
     sys_info: SysInfo,
     inner: Definitions,
     in_main_guard: bool,
@@ -433,11 +445,18 @@ fn assignment_symbol_kind(name: &Name, value: Option<&Expr>, is_final: bool) -> 
 }
 
 impl Definitions {
-    pub fn new(x: &[Stmt], module_name: ModuleName, is_init: bool, sys_info: SysInfo) -> Self {
+    pub(crate) fn new(
+        x: &[Stmt],
+        module_name: ModuleName,
+        is_init: bool,
+        is_module_scope: bool,
+        sys_info: SysInfo,
+    ) -> Self {
         let mut builder = DefinitionsBuilder {
             module_name,
             sys_info,
             is_init,
+            is_module_scope,
             inner: Definitions::default(),
             in_main_guard: false,
             in_environment_branch: false,
@@ -466,7 +485,7 @@ impl Definitions {
         builder.inner
     }
 
-    pub fn inject_implicit_globals(&mut self) {
+    pub(crate) fn inject_implicit_globals(&mut self) {
         for global in ImplicitGlobal::implicit_globals(false) {
             self.definitions.insert(
                 global.name().clone(),
@@ -486,7 +505,7 @@ impl Definitions {
 
     /// Ensure that `dunder_all` is populated, synthesising it if `__all__` isn't present
     /// or if `__all__` is present but cannot be statically analyzed.
-    pub fn ensure_dunder_all(&mut self, style: ModuleStyle) {
+    pub(crate) fn ensure_dunder_all(&mut self, style: ModuleStyle) {
         // An `__all__` assigned only inside `if __name__ == "__main__":` never runs at
         // import time, so it must be treated as absent and the default synthesized instead.
         let all_main_guard_only = self
@@ -529,7 +548,7 @@ impl Definitions {
 
     /// Names that are read but not locally defined in this scope.
     /// These are implicit captures from enclosing scopes.
-    pub fn implicit_captures(&self) -> SmallSet<Name> {
+    pub(crate) fn implicit_captures(&self) -> SmallSet<Name> {
         self.name_reads
             .iter()
             .filter(|name| !self.definitions.contains_key(name.as_str()))
@@ -538,7 +557,7 @@ impl Definitions {
     }
 
     /// Add these names to `dunder_all`, if they are defined in the module.
-    pub fn extend_dunder_all(&mut self, extra: &[Name]) {
+    pub(crate) fn extend_dunder_all(&mut self, extra: &[Name]) {
         for name in extra {
             if let Some(def) = self.definitions.get(name) {
                 self.dunder_all
@@ -571,11 +590,7 @@ impl DefinitionsBuilder {
             (DefinitionStyle::ImportModule(_), Some(member)) => {
                 (ModuleName::from_name(name), member)
             }
-            (DefinitionStyle::ImportAs(module, original), Some(member))
-                if ModuleName::from_name(original) == *module =>
-            {
-                (*module, member)
-            }
+            (DefinitionStyle::ImportModuleAs(module), Some(member)) => (*module, member),
             (DefinitionStyle::ImportAsEq(module), Some(member))
                 if ModuleName::from_name(name) == *module =>
             {
@@ -708,13 +723,10 @@ impl DefinitionsBuilder {
                             *module_name = base.append(&key);
                         }
                         DefinitionStyle::ImportAs(base, original) => {
-                            if ModuleName::from_name(original) == *base {
-                                // `import X as Y` — base is already the full module path
-                                *module_name = *base;
-                            } else {
-                                // `from X import Y as Z` — base is the source module
-                                *module_name = base.append(original);
-                            }
+                            *module_name = base.append(original);
+                        }
+                        DefinitionStyle::ImportModuleAs(module) => {
+                            *module_name = *module;
                         }
                         _ => {}
                     }
@@ -758,7 +770,7 @@ impl DefinitionsBuilder {
                                 if alias.id == a.name.id {
                                     DefinitionStyle::ImportAsEq(imported_module)
                                 } else {
-                                    DefinitionStyle::ImportAs(imported_module, a.name.id.clone())
+                                    DefinitionStyle::ImportModuleAs(imported_module)
                                 },
                             )
                         }
@@ -848,6 +860,9 @@ impl DefinitionsBuilder {
                     );
                 }
             }
+            // `global` does nothing at module scope. Recording it would hide the real definitions
+            // of its names, because a mutable capture is the lowest style.
+            Stmt::Global(_) if self.is_module_scope => {}
             Stmt::Global(x) => {
                 for name in &x.names {
                     self.add_name(
@@ -1146,6 +1161,9 @@ impl DefinitionsBuilder {
                 for x in &x.handlers {
                     match x {
                         ExceptHandler::ExceptHandler(x) => {
+                            if let Some(type_) = &x.type_ {
+                                self.named_in_expr(type_);
+                            }
                             if let Some(name) = &x.name {
                                 self.add_identifier(
                                     name,
@@ -1182,8 +1200,13 @@ impl DefinitionsBuilder {
                 // they define or star-import are chosen by the environment too.
                 for (range, _, body) in Ast::if_branches(x) {
                     if !walked.contains(&range) && chosen_by_environment(range) {
-                        let skipped =
-                            Definitions::new(body, self.module_name, self.is_init, sys_info);
+                        let skipped = Definitions::new(
+                            body,
+                            self.module_name,
+                            self.is_init,
+                            self.is_module_scope,
+                            sys_info,
+                        );
                         // The scan rules out nested suites by the configuration too, and
                         // records what they define.
                         self.inner.environment_names.extend(
@@ -1249,17 +1272,84 @@ impl DefinitionsBuilder {
                     self.named_in_expr(branch);
                 }
             }
-            // Lambda defines a fully separate scope; walrus operators inside
-            // a lambda are scoped to the lambda, not the enclosing scope.
-            Expr::Lambda(..) => {}
-            // Per PEP 572, walrus operators inside comprehensions assign to
-            // the enclosing scope, not the comprehension scope. We recurse
-            // to find walrus targets but skip name reads (those belong to the
-            // comprehension's own scope).
+            // A lambda defines a separate scope: walrus operators inside it are scoped to the
+            // lambda, and it reads the names it does not bind from this scope.
+            Expr::Lambda(..) => self.nested_scope_reads(x, &SmallSet::new()),
+            // Per PEP 572, walrus operators inside comprehensions assign to the enclosing scope,
+            // not the comprehension scope. A comprehension reads the names it does not bind from
+            // this scope.
             Expr::SetComp(..) | Expr::DictComp(..) | Expr::ListComp(..) | Expr::Generator(..) => {
-                x.recurse(&mut |x| self.walrus_targets_in_expr(x))
+                x.recurse(&mut |x| self.walrus_targets_in_expr(x));
+                self.nested_scope_reads(x, &SmallSet::new());
             }
             _ => x.recurse(&mut |x| self.named_in_expr(x)),
+        }
+    }
+
+    /// Collect the names that `x`, inside a lambda or a comprehension, reads from this scope: the
+    /// names it reads that are not in `bound`, the names that the lambdas and comprehensions
+    /// around `x` bind.
+    fn nested_scope_reads(&mut self, x: &Expr, bound: &SmallSet<Name>) {
+        match x {
+            Expr::Name(name) => {
+                if name.ctx == ExprContext::Load && !bound.contains(&name.id) {
+                    self.inner.name_reads.insert(name.id.clone());
+                }
+            }
+            Expr::Lambda(lambda) => {
+                let mut inner = bound.clone();
+                if let Some(parameters) = &lambda.parameters {
+                    // Defaults are evaluated where the lambda is.
+                    for default in parameters
+                        .iter_non_variadic_params()
+                        .filter_map(|param| param.default.as_deref())
+                    {
+                        self.nested_scope_reads(default, bound);
+                    }
+                    inner.extend(parameters.iter().map(|param| param.name().id.clone()));
+                }
+                self.nested_scope_reads(&lambda.body, &inner);
+            }
+            Expr::ListComp(ExprListComp {
+                elt, generators, ..
+            })
+            | Expr::SetComp(ExprSetComp {
+                elt, generators, ..
+            })
+            | Expr::Generator(ExprGenerator {
+                elt, generators, ..
+            }) => self.comprehension_reads(generators, [Some(&**elt)], bound),
+            Expr::DictComp(ExprDictComp {
+                key,
+                value,
+                generators,
+                ..
+            }) => self.comprehension_reads(generators, [key.as_deref(), Some(&**value)], bound),
+            _ => x.recurse(&mut |x| self.nested_scope_reads(x, bound)),
+        }
+    }
+
+    /// Collect the names that a comprehension with `generators` and `elts` reads from this scope,
+    /// as for `nested_scope_reads`. Its first iterator is evaluated where the comprehension is,
+    /// and the rest of it after its targets are bound.
+    fn comprehension_reads<'a>(
+        &mut self,
+        generators: &[Comprehension],
+        elts: impl IntoIterator<Item = Option<&'a Expr>>,
+        bound: &SmallSet<Name>,
+    ) {
+        let mut inner = bound.clone();
+        for (i, generator) in generators.iter().enumerate() {
+            self.nested_scope_reads(&generator.iter, if i == 0 { bound } else { &inner });
+            Ast::expr_lvalue(&generator.target, &mut |name: &ExprName| {
+                inner.insert(name.id.clone());
+            });
+            for test in &generator.ifs {
+                self.nested_scope_reads(test, &inner);
+            }
+        }
+        for elt in elts.into_iter().flatten() {
+            self.nested_scope_reads(elt, &inner);
         }
     }
 
@@ -1348,6 +1438,7 @@ mod tests {
             &Ast::parse(contents, PySourceType::Python).0.body,
             module_name,
             is_init,
+            true,
             SysInfo::default(),
         );
         res.dunder_all.entries.iter_mut().for_each(unrange);
@@ -1385,6 +1476,38 @@ mod tests {
                 .keys()
                 .map(|x| x.as_str())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_name_reads_in_nested_scopes() {
+        let defs = calculate_unranged_definitions_with_defaults(
+            r#"
+f = lambda: a
+[b for x in xs]
+{c for x in xs}
+{x: d for x in xs}
+list(e for x in xs)
+try:
+    pass
+except g:
+    pass
+h = lambda a2, k=default: a2
+[x for x in ys if x]
+[(lambda y: y) for z in zs]
+"#,
+        );
+        let mut reads = defs
+            .name_reads
+            .iter()
+            .map(|x| x.as_str())
+            .collect::<Vec<_>>();
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                "a", "b", "c", "d", "default", "e", "g", "list", "xs", "ys", "zs"
+            ]
         );
     }
 
@@ -1512,6 +1635,7 @@ def bar(x: str) -> str: ...
             &Ast::parse(source, PySourceType::Python).0.body,
             ModuleName::from_str("main"),
             false,
+            true,
             SysInfo::default(),
         );
         let entries = defs
@@ -1721,20 +1845,33 @@ del (y := {"x": 42})["x"]
 
     #[test]
     fn test_unused_mutable_captures() {
-        // These are illegal at the top-level, but they can occur in functions
-        // and the definitions extraction works the same way.
-        let defs = calculate_unranged_definitions(
-            r#"
-global x
-nonlocal y
-x = 5
-"#,
+        // The statements are in a function body, where `global` and `nonlocal` capture names
+        // from enclosing scopes.
+        let defs = Definitions::new(
+            &Ast::parse("global x\nnonlocal y\nx = 5\n", PySourceType::Python)
+                .0
+                .body,
             ModuleName::from_str("derp"),
             true,
+            false,
+            SysInfo::default(),
         );
         assert_definition_names(&defs, &["x", "y"]);
         let x = defs.definitions.get(&Name::new_static("x")).unwrap();
         assert!(!x.needs_anywhere);
+    }
+
+    #[test]
+    fn test_global_at_module_scope() {
+        let defs = calculate_unranged_definitions_with_defaults(
+            r#"
+global x, y
+def x(): ...
+"#,
+        );
+        assert_definition_names(&defs, &["x"]);
+        let x = defs.definitions.get(&Name::new_static("x")).unwrap();
+        assert_eq!(x.style, DefinitionStyle::Unannotated(SymbolKind::Function));
     }
 
     #[test]

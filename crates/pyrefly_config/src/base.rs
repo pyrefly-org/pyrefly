@@ -141,7 +141,7 @@ impl Preset {
     /// the preset explicitly controls and leaves others as `None`, so the
     /// built-in defaults still apply to them. Settings that a config sets
     /// explicitly take precedence over the preset.
-    pub fn apply(self) -> ConfigBase {
+    pub(crate) fn apply(self) -> ConfigBase {
         match self {
             Preset::Off => {
                 // Silence every error kind. Leave all other settings at their
@@ -176,6 +176,7 @@ impl Preset {
                     (ErrorKind::NotAsync, Severity::Error),
                     (ErrorKind::ParseError, Severity::Error),
                     (ErrorKind::RevealType, Severity::Info),
+                    (ErrorKind::TypeAliasTooComplex, Severity::Error),
                     (ErrorKind::UnexpectedKeyword, Severity::Error),
                     (ErrorKind::UnexpectedPositionalArgument, Severity::Error),
                     (ErrorKind::UnknownName, Severity::Error),
@@ -354,7 +355,7 @@ pub struct ConfigBase {
         // alias while we migrate existing fields from snake case to kebab case.
         alias = "untyped_def_behavior"
     )]
-    pub untyped_def_behavior: Option<UntypedDefBehavior>,
+    pub(crate) untyped_def_behavior: Option<UntypedDefBehavior>,
 
     /// Whether to type check the bodies of unannotated function definitions.
     /// Defaults to true.
@@ -396,7 +397,7 @@ pub struct ConfigBase {
     /// Enable PyTorch efficiency lints that detect common GPU performance anti-patterns.
     /// When true, all `pytorch-efficiency-lint-*` error kinds are set to `Warn` severity
     /// unless individually overridden in `[errors]`.
-    pub pytorch_efficiency_lints: Option<bool>,
+    pub(crate) pytorch_efficiency_lints: Option<bool>,
 
     /// Maximum recursion depth before triggering overflow protection.
     /// Set to 0 to disable (default). This helps detect potential stack overflow situations.
@@ -404,7 +405,7 @@ pub struct ConfigBase {
 
     /// How to handle when recursion depth limit is exceeded.
     /// Only used when `recursion-depth-limit` is set to a non-zero value.
-    pub recursion_overflow_handler: Option<RecursionOverflowHandler>,
+    pub(crate) recursion_overflow_handler: Option<RecursionOverflowHandler>,
 
     /// Whether to strictly check callable subtyping for signatures with `*args: Any, **kwargs: Any`.
     /// When false (the default), callables with `*args: Any, **kwargs: Any` are treated as
@@ -570,7 +571,7 @@ impl ConfigBase {
     }
 
     /// Resolve deprecated compatibility settings into their canonical fields.
-    pub fn resolve_legacy_settings(&mut self) {
+    pub(crate) fn resolve_legacy_settings(&mut self) {
         if let Some(behavior) = self.untyped_def_behavior {
             if self.check_unannotated_defs.is_none() {
                 self.check_unannotated_defs = Some(!matches!(
@@ -608,7 +609,7 @@ impl ConfigBase {
 
     /// Get the recursion limit configuration, if enabled.
     /// Returns None if recursion_depth_limit is not set or is 0.
-    pub fn get_recursion_limit_config(base: &Self) -> Option<RecursionLimitConfig> {
+    pub(crate) fn get_recursion_limit_config(base: &Self) -> Option<RecursionLimitConfig> {
         base.recursion_depth_limit.and_then(|limit| {
             if limit == 0 {
                 None

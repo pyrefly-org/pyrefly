@@ -17,18 +17,20 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextSize;
 
 /// Finds a class definition at a specific position in an AST.
-pub fn find_class_at_position_in_ast(ast: &ModModule, position: TextSize) -> Option<&StmtClassDef> {
-    let covering_nodes = Ast::locate_node(ast, position);
-    for node in covering_nodes.iter() {
-        if let AnyNodeRef::StmtClassDef(class_def) = node {
-            return Some(class_def);
-        }
-    }
-    None
+pub(crate) fn find_class_at_position_in_ast(
+    ast: &ModModule,
+    position: TextSize,
+) -> Option<&StmtClassDef> {
+    Ast::locate_node(ast, position)
+        .into_iter()
+        .find_map(|node| match node {
+            AnyNodeRef::StmtClassDef(class_def) => Some(class_def),
+            _ => None,
+        })
 }
 
 /// Creates the LSP TypeHierarchyItem representation for a class definition.
-pub fn prepare_type_hierarchy_item(
+pub(crate) fn prepare_type_hierarchy_item(
     class_def: &StmtClassDef,
     module: &Module,
     uri: lsp_types::Uri,
@@ -46,7 +48,7 @@ pub fn prepare_type_hierarchy_item(
 }
 
 /// Collect all class definitions from a statement body, including nested classes.
-pub fn collect_class_defs<'a>(body: &'a [Stmt], out: &mut Vec<&'a StmtClassDef>) {
+pub(crate) fn collect_class_defs<'a>(body: &'a [Stmt], out: &mut Vec<&'a StmtClassDef>) {
     for stmt in body {
         if let Stmt::ClassDef(class_def) = stmt {
             out.push(class_def);

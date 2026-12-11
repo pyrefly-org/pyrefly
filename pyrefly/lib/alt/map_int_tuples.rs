@@ -12,7 +12,9 @@
 //! body to infer the symbolic `IntTuples` source. This module owns both interpretations and the
 //! annotation and call-boundary policy that selects between them.
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::callable::Param;
+use pyrefly_types::class::Class;
 use pyrefly_types::equality::TypeEq;
 use pyrefly_types::equality::TypeEqCtx;
 use pyrefly_types::known_class::KnownClass;
@@ -21,6 +23,7 @@ use pyrefly_types::map_int_tuples::TypeLambda;
 use pyrefly_types::map_int_tuples::map_int_tuples_mapper_binder;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::tuple::Tuple;
+use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
 use pyrefly_types::type_level_dsl::TypeLevelDslCall;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
@@ -35,13 +38,11 @@ use crate::alt::answers_solver::TypeCheckOptions;
 use crate::alt::solve::Iterable;
 use crate::alt::solve::TypeFormContext;
 use crate::binding::binding::TypeLevelLambdaParameter;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::solver::solver::CallContext;
 use crate::solver::solver::SubsetError;
-use crate::types::class::Class;
 
 /// The parts of a `MapIntTuples` parameter pattern needed during argument matching.
 pub(crate) struct MapIntTuplesParameterPattern<'a> {
@@ -258,13 +259,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         match call.evaluate(self) {
             Ok(mut mapped) => {
-                for error in mapped.finalize_type_level_dsl_at_boundary(self) {
-                    self.error(
-                        errors,
-                        mapper_range,
-                        ErrorKind::InvalidAnnotation,
-                        error.display_with(self).to_string(),
-                    );
+                for diagnostic in mapped.finalize_type_level_dsl_at_boundary(self) {
+                    match diagnostic {
+                        ShapeDslDiagnostic::Invalid(error) => {
+                            self.error(
+                                errors,
+                                mapper_range,
+                                ErrorKind::InvalidAnnotation,
+                                error.display_with(self).to_string(),
+                            );
+                        }
+                        ShapeDslDiagnostic::RankPromotion(promotion) => {
+                            self.report_rank_promotion(promotion, mapper_range, errors);
+                        }
+                    }
                 }
                 mapped
             }
@@ -711,11 +719,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ]);
         let (source, inferred_validation_type) =
             self.invert_map_int_tuples_parameter_pattern(mapper, &actual, exact_members.as_deref());
+        // The view must match before we can commit the recovered source. A deferred comparison
+        // cannot establish that match, and its diagnostic would escape the transaction below.
+        let call_context = call_context.clone().with_immediate_int_checks();
         let view_error = self.check_type_with_options(
             &actual,
             &inferred_validation_type,
             range,
-            TypeCheckOptions::new(call_errors, tcc).with_call_context(call_context),
+            TypeCheckOptions::new(call_errors, tcc).with_call_context(&call_context),
         );
         let view_has_instantiation_errors = self
             .solver()

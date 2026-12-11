@@ -23,8 +23,10 @@ use pyrefly_build::source_db::LiveSourceDatabase;
 use pyrefly_build::source_db::ModuleEnumerator;
 use pyrefly_build::source_db::SourceDatabase;
 use pyrefly_config::base::Preset;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModuleStyle;
@@ -43,8 +45,6 @@ use yansi::Paint;
 
 use crate::commands::check::write_errors_to_stderr;
 use crate::commands::util::CommandExitStatus;
-use crate::config::config::ConfigFile;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::Error;
 use crate::error::legacy::LegacyError;
 use crate::state::errors::Errors;
@@ -894,7 +894,7 @@ fn write_output(path: &Path, diagnostics: &BazelDiagnostics<'_>) -> anyhow::Resu
 }
 
 impl BazelCheckArgs {
-    pub fn run(self, thread_count: ThreadCount) -> anyhow::Result<CommandExitStatus> {
+    pub(crate) fn run(self, thread_count: ThreadCount) -> anyhow::Result<CommandExitStatus> {
         match self.run_inner(thread_count) {
             Ok(status) => Ok(status),
             Err(error) => {

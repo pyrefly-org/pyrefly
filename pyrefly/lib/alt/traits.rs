@@ -8,9 +8,17 @@
 use std::sync::Arc;
 
 use pyrefly_graph::index::Idx;
+use pyrefly_types::annotation::Annotation;
 use pyrefly_types::heap::TypeHeap;
+use pyrefly_types::sentinel::SentinelName;
 use pyrefly_types::type_alias::TypeAlias;
 use pyrefly_types::type_info::JoinStyle;
+use pyrefly_types::type_info::TypeInfo;
+use pyrefly_types::type_var::PreInferenceVariance;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::TParams;
+use pyrefly_types::types::Type;
+use pyrefly_types::types::Var;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 
@@ -94,16 +102,8 @@ use crate::binding::binding::KeyYieldFrom;
 use crate::binding::binding::Keyed;
 use crate::binding::binding::NoneIfRecursive;
 use crate::error::collector::ErrorCollector;
-use crate::types::annotation::Annotation;
-use crate::types::sentinel::SentinelName;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::PreInferenceVariance;
-use crate::types::type_var::Restriction;
-use crate::types::types::TParams;
-use crate::types::types::Type;
-use crate::types::types::Var;
 
-pub enum SolveResult<K: Keyed> {
+pub(crate) enum SolveResult<K: Keyed> {
     Answer(K::Answer),
     /// The same answer as another binding, whose result slot already holds it.
     /// Constructing this variant requires having observed that publication, so
@@ -120,7 +120,7 @@ impl<K: Keyed> SolveResult<K> {
     }
 }
 
-pub trait Solve<Ans: LookupAnswer>: Keyed {
+pub(crate) trait Solve<Ans: LookupAnswer>: Keyed {
     /// Solve the binding.
     /// Note that the key (`Self`) is not provided, as the result of a binding should
     /// not depend on the key it was bound to.
@@ -235,7 +235,9 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
                 let ty = answers.resolve_map_int_tuples_mapper_parameter(parameter);
                 Some(TypeInfo::of_ty(ty))
             }
-            Binding::Forward(_) | Binding::Narrow(..) | Binding::Phi(JoinStyle::NarrowOf(_), _) => {
+            Binding::Forward(_)
+            | Binding::Narrow(..)
+            | Binding::Phi(JoinStyle::NarrowOf(_), ..) => {
                 answers.lambda_binding_answer(idx, binding)
             }
             _ => None,

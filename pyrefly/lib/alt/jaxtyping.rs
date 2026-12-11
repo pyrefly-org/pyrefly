@@ -43,6 +43,7 @@
 //! - Parenthesized (`"(1+T)"`) → parens stripped, parsed as arithmetic
 //! - Scalar (`""`) → rank-0 tensor
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::keywords::is_valid_identifier;
@@ -52,12 +53,14 @@ use pyrefly_types::dimension::Int;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::shaped_array::IntTuple;
 use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Type;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
-use starlark_map::Hashed;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
@@ -66,11 +69,7 @@ use crate::binding::binding::Binding;
 use crate::binding::binding::ImportBinding;
 use crate::binding::binding::Key;
 use crate::binding::shape_type::ShapeDeclarationKind;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::types::types::AnyStyle;
-use crate::types::types::Forallable;
-use crate::types::types::Type;
 
 const JAXTYPING_WRAPPERS: &[&str] = &[
     "Float",
@@ -249,7 +248,7 @@ fn parse_shape_string(shape: &str) -> Result<ParsedShape, ShapeStringError> {
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Check if an expression resolves to one of jaxtyping's public dtype wrappers.
-    pub fn is_jaxtyping_wrapper_expr(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_jaxtyping_wrapper_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Name(name) => self.name_is_jaxtyping_wrapper(name),
             Expr::Attribute(attr) => {
@@ -281,8 +280,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn binding_origin_for_name(&self, name: &ruff_python_ast::ExprName) -> Option<&Binding> {
-        let key = Key::BoundName(ShortIdentifier::expr_name(name));
-        let idx = self.bindings().key_to_idx_hashed_opt(Hashed::new(&key))?;
+        let idx = self
+            .bindings()
+            .read_target(ShortIdentifier::expr_name(name))?;
         Some(self.binding_origin(idx))
     }
 
@@ -331,7 +331,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// runtime behavior. Returning `Some` is the commit point: normal
     /// `Annotated` parsing will not run, and this hook may emit diagnostics for
     /// malformed jaxtyping shape syntax.
-    pub fn parse_jaxtyping_type_form(
+    pub(crate) fn parse_jaxtyping_type_form(
         &self,
         value: &Expr,
         slice: &Expr,

@@ -11,11 +11,15 @@ use std::mem;
 use std::sync::Arc;
 
 use dupe::Dupe;
+use pyrefly_config::error::ErrorConfig;
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_config::error_kind::Severity;
 use pyrefly_python::ignore::MalformedReason;
 use pyrefly_python::ignore::Suppression;
 use pyrefly_python::ignore::SuppressionEffect;
 use pyrefly_python::ignore::Tool;
+use pyrefly_python::module::Module;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::lock::Mutex;
 use ruff_text_size::Ranged;
@@ -23,17 +27,13 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::small_set::SmallSet;
 
-use crate::config::error::ErrorConfig;
-use crate::config::error_kind::Severity;
 use crate::error::context::ErrorContext;
 use crate::error::error::BaselineStatus;
 use crate::error::error::Error;
 use crate::error::error::ErrorQuickFix;
 use crate::error::error::ReportedError;
 use crate::error::style::ErrorStyle;
-use crate::module::module_info::ModuleInfo;
 use crate::state::errors::find_containing_range;
-use crate::types::env::TypeEnv;
 
 #[derive(Debug, Default)]
 struct ModuleErrors {
@@ -44,14 +44,14 @@ struct ModuleErrors {
 
 /// Finalized diagnostics produced by one computation step.
 #[derive(Clone, Dupe, Debug, Default)]
-pub struct ModuleDiagnostics(Arc<[Error]>);
+pub(crate) struct ModuleDiagnostics(Arc<[Error]>);
 
 impl ModuleDiagnostics {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Error> {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &Error> {
         self.0.iter()
     }
 
@@ -61,11 +61,7 @@ impl ModuleDiagnostics {
     }
 
     /// Replay diagnostics that remain valid in the receiving context.
-    pub(crate) fn replay_filtered(
-        &self,
-        errors: &ErrorCollector,
-        mut keep: impl FnMut(&Error) -> bool,
-    ) {
+    fn replay_filtered(&self, errors: &ErrorCollector, mut keep: impl FnMut(&Error) -> bool) {
         if errors.is_active() {
             let replayed = ModuleErrors {
                 clean: true,
@@ -225,17 +221,17 @@ pub struct CollectedErrors {
     /// Diagnostics at `Severity::Hint` that passed suppression filters. Hints are
     /// meant for the IDE, so only the surfaces that can show them (the language
     /// server, the playground and `pyrefly check`) read them.
-    pub hints: Vec<Error>,
+    pub(crate) hints: Vec<Error>,
     /// Directive diagnostics (e.g. `reveal_type`) that are always displayed to
     /// the user. Directives are never subject to baseline exclusion,
     /// suppression, or min-severity filtering.
-    pub directives: Vec<Error>,
+    pub(crate) directives: Vec<Error>,
     /// Errors that are suppressed with inline ignore comments.
-    pub suppressed: Vec<Error>,
+    pub(crate) suppressed: Vec<Error>,
     /// Errors that are disabled with configuration options.
     pub disabled: Vec<Error>,
     /// Errors that are suppressed by baseline file.
-    pub baseline: Vec<Error>,
+    pub(crate) baseline: Vec<Error>,
 }
 
 /// Concatenate the vectors that `field` picks out of `parts`, allocating the result once.
@@ -342,7 +338,7 @@ pub(crate) struct BorrowedCollectedErrors<'a> {
     pub(crate) hints: Vec<CollectedDiagnostic<'a>>,
     pub(crate) directives: Vec<CollectedDiagnostic<'a>>,
     pub(crate) suppressed: Vec<CollectedDiagnostic<'a>>,
-    pub(crate) disabled: Vec<CollectedDiagnostic<'a>>,
+    disabled: Vec<CollectedDiagnostic<'a>>,
 }
 
 impl BorrowedCollectedErrors<'_> {
@@ -382,14 +378,14 @@ impl BorrowedCollectedErrors<'_> {
 /// - Only consumes other error collectors (i.e., takes ownership of them when taking errors). Do
 ///   not copy errors from borrowed collectors.
 #[derive(Debug)]
-pub struct ErrorCollector {
-    module_info: ModuleInfo,
+pub(crate) struct ErrorCollector {
+    module_info: Module,
     style: ErrorStyle,
     errors: Mutex<ModuleErrors>,
 }
 
 impl ErrorCollector {
-    pub fn new(module_info: ModuleInfo, style: ErrorStyle) -> Self {
+    pub(crate) fn new(module_info: Module, style: ErrorStyle) -> Self {
         Self {
             module_info,
             style,
@@ -397,11 +393,11 @@ impl ErrorCollector {
         }
     }
 
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.style != ErrorStyle::Never
     }
 
-    pub fn finish(self) -> ModuleDiagnostics {
+    pub(crate) fn finish(self) -> ModuleDiagnostics {
         let mut errors = self.errors.into_inner();
         errors.cleanup();
         ModuleDiagnostics(errors.items.into())
@@ -414,7 +410,7 @@ impl ErrorCollector {
         ModuleDiagnostics(errors.items.into())
     }
 
-    pub fn extend(&self, other: ErrorCollector) {
+    pub(crate) fn extend(&self, other: ErrorCollector) {
         if self.is_active() {
             self.errors.lock().extend(other.errors.into_inner());
         }
@@ -457,7 +453,7 @@ impl ErrorCollector {
     }
 
     /// Start building an error. Returns a no-op builder if style is Never.
-    pub fn error_builder(
+    pub(crate) fn error_builder(
         &self,
         range: TextRange,
         kind: ErrorKind,
@@ -478,7 +474,7 @@ impl ErrorCollector {
         }
     }
 
-    pub fn internal_error(&self, range: TextRange, header: String) {
+    pub(crate) fn internal_error(&self, range: TextRange, header: String) {
         self.error_builder(range, ErrorKind::InternalError, header)
             .with_detail(
                 "Sorry, Pyrefly encountered an internal error, \
@@ -496,11 +492,11 @@ impl ErrorCollector {
             .emit();
     }
 
-    pub fn module(&self) -> &ModuleInfo {
+    pub(crate) fn module(&self) -> &Module {
         &self.module_info
     }
 
-    pub fn style(&self) -> ErrorStyle {
+    pub(crate) fn style(&self) -> ErrorStyle {
         self.style
     }
 
@@ -570,22 +566,22 @@ impl ErrorCollector {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.errors.lock().is_empty()
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.errors.lock().len()
     }
 
     /// Count of errors excluding soft diagnostics (which should not
     /// influence overload selection or type-inference decisions).
-    pub fn len_hard(&self) -> usize {
+    pub(crate) fn len_hard(&self) -> usize {
         self.errors.lock().len_hard()
     }
 
     /// Whether any hard (non-soft) errors exist. Short-circuits on the first match.
-    pub fn has_hard(&self) -> bool {
+    pub(crate) fn has_hard(&self) -> bool {
         self.errors.lock().has_hard()
     }
 
@@ -652,7 +648,8 @@ impl ErrorCollector {
         effect
     }
 
-    pub fn collect_into(
+    #[cfg(test)]
+    pub(crate) fn collect_into(
         &self,
         error_config: &ErrorConfig,
         fstring_ranges: &[(LineNumber, LineNumber)],
@@ -677,7 +674,7 @@ impl ErrorCollector {
     /// one can explain an `unknown-from-error` error in another. Each category of
     /// `result` receives the module's diagnostics sorted by range.
     pub(crate) fn collect_snapshots_into<'a>(
-        module_info: &ModuleInfo,
+        module_info: &Module,
         snapshots: &[&'a ModuleDiagnostics],
         error_config: &ErrorConfig,
         fstring_ranges: &[(LineNumber, LineNumber)],
@@ -703,7 +700,7 @@ impl ErrorCollector {
 
     /// Classify `errors`, which must be sorted by range.
     fn collect_sorted<'a>(
-        module_info: &ModuleInfo,
+        module_info: &Module,
         errors: &[&'a Error],
         error_config: &ErrorConfig,
         fstring_ranges: &[(LineNumber, LineNumber)],
@@ -784,7 +781,8 @@ impl ErrorCollector {
         }
     }
 
-    pub fn collect(&self, error_config: &ErrorConfig) -> CollectedErrors {
+    #[cfg(test)]
+    pub(crate) fn collect(&self, error_config: &ErrorConfig) -> CollectedErrors {
         let mut result = CollectedErrors::default();
         self.collect_into(error_config, &[], &[], &mut result);
         result
@@ -799,7 +797,7 @@ Move it to the top of the file, or use `# pyrefly: ignore[code]` to suppress a s
 /// A builder for constructing and emitting errors incrementally.
 /// Chain decoration methods and call `.emit()` to push the error into the collector.
 #[must_use = "errors are not emitted until .emit() is called"]
-pub struct ErrorBuilder<'a> {
+pub(crate) struct ErrorBuilder<'a> {
     collector: &'a ErrorCollector,
     active: bool,
     range: TextRange,
@@ -828,7 +826,7 @@ impl ErrorBuilder<'_> {
     }
 
     /// Append a detail line (shown indented below the header).
-    pub fn with_detail(mut self, msg: String) -> Self {
+    pub(crate) fn with_detail(mut self, msg: String) -> Self {
         if self.active {
             self.details.push(msg);
         }
@@ -838,7 +836,7 @@ impl ErrorBuilder<'_> {
     /// Append a detail line that is only worth working out if the error will be
     /// kept. Modules loaded below `Require::Errors` collect with
     /// [`ErrorStyle::Never`], so for them this never runs at all.
-    pub fn with_detail_from(mut self, msg: impl FnOnce() -> Option<String>) -> Self {
+    pub(crate) fn with_detail_from(mut self, msg: impl FnOnce() -> Option<String>) -> Self {
         if self.active
             && let Some(msg) = msg()
         {
@@ -848,7 +846,7 @@ impl ErrorBuilder<'_> {
     }
 
     /// Convenience method to append multiple detail lines.
-    pub fn with_details(mut self, details: Vec<String>) -> Self {
+    pub(crate) fn with_details(mut self, details: Vec<String>) -> Self {
         if self.active {
             self.details.extend(details);
         }
@@ -856,7 +854,7 @@ impl ErrorBuilder<'_> {
     }
 
     /// Adds the errors from `collector` as detail lines.
-    pub fn with_errors_as_details(mut self, collector: ErrorCollector) -> Self {
+    pub(crate) fn with_errors_as_details(mut self, collector: ErrorCollector) -> Self {
         for error in collector.errors.into_inner().iter() {
             self.details.push(error.msg_header().to_owned());
         }
@@ -892,7 +890,7 @@ impl ErrorBuilder<'_> {
     }
 
     /// Add a secondary labeled span.
-    pub fn with_annotation(mut self, range: TextRange, label: String) -> Self {
+    pub(crate) fn with_annotation(mut self, range: TextRange, label: String) -> Self {
         if self.active {
             self.annotations.push((range, label));
         }
@@ -901,13 +899,13 @@ impl ErrorBuilder<'_> {
 
     /// Report the deprecation without marking the range as deprecated in editors. See
     /// [`Error::without_deprecated_tag`].
-    pub fn without_deprecated_tag(mut self) -> Self {
+    pub(crate) fn without_deprecated_tag(mut self) -> Self {
         self.deprecated_tag = false;
         self
     }
 
     /// Add a structured quick fix.
-    pub fn with_quick_fix(mut self, fix: ErrorQuickFix) -> Self {
+    pub(crate) fn with_quick_fix(mut self, fix: ErrorQuickFix) -> Self {
         if self.active {
             self.quick_fixes.push(fix);
         }
@@ -920,7 +918,7 @@ impl ErrorBuilder<'_> {
     /// `with_context(None)` clears the context.
     ///
     /// The context is rendered here, with `env`, so it is only computed for active builders.
-    pub fn with_context(
+    pub(crate) fn with_context(
         mut self,
         env: &dyn TypeEnv,
         ctx: Option<impl FnOnce() -> ErrorContext>,
@@ -939,7 +937,7 @@ impl ErrorBuilder<'_> {
     }
 
     /// Emit the error into the collector.
-    pub fn emit(self) {
+    pub(crate) fn emit(self) {
         if !self.active {
             return;
         }
@@ -981,6 +979,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use pyrefly_config::error::ErrorDisplayConfig;
+    use pyrefly_config::error_kind::ErrorKind;
+    use pyrefly_config::error_kind::Severity;
     use pyrefly_python::ignore::Tool;
     use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
     use pyrefly_python::module_name::ModuleName;
@@ -990,9 +991,6 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use super::*;
-    use crate::config::error::ErrorDisplayConfig;
-    use crate::config::error_kind::ErrorKind;
-    use crate::config::error_kind::Severity;
 
     fn add(errors: &ErrorCollector, range: TextRange, kind: ErrorKind, msg: String) {
         errors.error_builder(range, kind, msg).emit();
@@ -1000,7 +998,7 @@ mod tests {
 
     #[test]
     fn test_unknown_from_error_explanation_order() {
-        let module = ModuleInfo::new(
+        let module = Module::new(
             ModuleName::from_str("main"),
             ModulePath::filesystem(PathBuf::from("main.py")),
             Arc::new(" ".repeat(40)),
@@ -1051,7 +1049,7 @@ mod tests {
 
     #[test]
     fn test_contextual_diagnostic_agreement() {
-        let module = ModuleInfo::new(
+        let module = Module::new(
             ModuleName::from_str("main"),
             ModulePath::filesystem(PathBuf::from("main.py")),
             Arc::new("0123456789".to_owned()),
@@ -1112,7 +1110,7 @@ mod tests {
 
     #[test]
     fn test_error_builder_merges_details_and_metadata() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1146,7 +1144,7 @@ mod tests {
 
     #[test]
     fn test_error_collector() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1198,7 +1196,7 @@ mod tests {
 
     #[test]
     fn test_error_collector_extend_if() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1231,7 +1229,7 @@ mod tests {
 
     #[test]
     fn test_error_collector_take() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1261,7 +1259,7 @@ mod tests {
 
     #[test]
     fn test_error_collector_with_disabled_errors() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1318,7 +1316,7 @@ mod tests {
 
     #[test]
     fn test_error_collector_keeps_hints_apart() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new("contents".to_owned()),
@@ -1353,7 +1351,7 @@ mod tests {
 
     #[test]
     fn test_error_collector_generated_code() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(Path::new("main.py").to_owned()),
             Arc::new(format!("# {}{}\ncontents", "@", "generated")),
@@ -1395,7 +1393,7 @@ mod tests {
 
     #[test]
     fn test_errors_not_sorted() {
-        let mi = ModuleInfo::new(
+        let mi = Module::new(
             ModuleName::from_name(&Name::new_static("main")),
             ModulePath::filesystem(PathBuf::from("main.py")),
             Arc::new("test".to_owned()),

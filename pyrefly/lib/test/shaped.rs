@@ -9,7 +9,7 @@ use crate::test::util::TestEnv;
 use crate::test::util::shape_extensions_env;
 use crate::testcase;
 
-pub(super) fn shaped_env() -> TestEnv {
+pub(crate) fn shaped_env() -> TestEnv {
     let mut env = shape_extensions_env();
     env.add_with_path(
         "arrays",
@@ -978,5 +978,198 @@ from shape_extensions import Shaped, shape_vars
 class C:
     x: Shaped[ndarray, "[M, L]"]
     L: TypeAlias = Any
+"#,
+);
+
+testcase!(
+    test_shaped_unknown_extent_against_arithmetic,
+    shaped_env(),
+    r#"
+from typing import Literal
+from shape_extensions import Shaped, shape_vars
+
+class Box[S: tuple[int, ...]]: ...
+
+@shape_vars("N")
+def same(a: Box[Shaped[tuple[int], "[N]"]], b: Box[Shaped[tuple[int], "[N]"]]) -> None: ...
+
+@shape_vars("N")
+def adjacent(a: Box[Shaped[tuple[int], "[N]"]], b: Box[Shaped[tuple[int], "[N + 1]"]]) -> None: ...
+
+@shape_vars("N")
+def reversed_adjacent(b: Box[Shaped[tuple[int], "[N + 1]"]], a: Box[Shaped[tuple[int], "[N]"]]) -> None: ...
+
+@shape_vars("N")
+def check_late(
+    a: Box[Shaped[tuple[int], "[N]"]],
+    b: Box[Shaped[tuple[int], "[N + 1]"]],
+    anchor: Box[Shaped[tuple[int], "[N]"]],
+) -> None: ...
+
+@shape_vars("N")
+def check_early(
+    a: Box[Shaped[tuple[int], "[N]"]],
+    anchor: Box[Shaped[tuple[int], "[N]"]],
+    b: Box[Shaped[tuple[int], "[N + 1]"]],
+) -> None: ...
+
+@shape_vars("N")
+def pair(a: Box[Shaped[tuple[int, int], "[N, N + 1]"]]) -> None: ...
+
+@shape_vars("N")
+def reversed_pair(a: Box[Shaped[tuple[int, int], "[N + 1, N]"]]) -> None: ...
+
+@shape_vars("N")
+def anchored_pair(
+    a: Box[Shaped[tuple[int, int], "[N, N + 1]"]],
+    anchor: Box[Shaped[tuple[int], "[N]"]],
+) -> None: ...
+
+def check(
+    x: Box[tuple[int]],
+    y: Box[tuple[int]],
+    two: Box[tuple[Literal[2]]],
+    three: Box[tuple[Literal[3]]],
+    unknown_pair: Box[tuple[int, int]],
+    two_three: Box[tuple[Literal[2], Literal[3]]],
+    three_two: Box[tuple[Literal[3], Literal[2]]],
+    two_four: Box[tuple[Literal[2], Literal[4]]],
+) -> None:
+    same(x, y)
+    adjacent(x, y)
+    adjacent(two, three)
+    adjacent(three, three)  # E: not assignable
+    reversed_adjacent(three, two)
+    reversed_adjacent(y, x)
+    reversed_adjacent(three, three)  # E: not assignable
+    check_late(x, y, two)  # E: not assignable
+    check_early(x, two, y)  # E: not assignable
+    pair(unknown_pair)
+    pair(two_three)
+    pair(two_four)  # E: not assignable
+    reversed_pair(three_two)
+    anchored_pair(unknown_pair, two)  # E: not assignable
+    anchored_pair(two_three, two)
+    adjacent(b=three, a=two)
+    adjacent(b=y, a=x)
+    check_early(b=y, a=x, anchor=two)  # E: not assignable
+"#,
+);
+
+testcase!(
+    test_shaped_arithmetic_variadic_arguments,
+    shaped_env(),
+    r#"
+from typing import Literal, TypedDict
+from shape_extensions import Shaped, shape_vars
+
+class Box[S: tuple[int, ...]]: ...
+
+@shape_vars("N")
+def late(a: Box[Shaped[tuple[int], "[N]"]],
+         *b: Box[Shaped[tuple[int], "[N + 1]"]],
+         anchor: Box[Shaped[tuple[int], "[N]"]]) -> None: ...
+
+@shape_vars("N")
+def early(a: Box[Shaped[tuple[int], "[N]"]],
+          anchor: Box[Shaped[tuple[int], "[N]"]],
+          *b: Box[Shaped[tuple[int], "[N + 1]"]]) -> None: ...
+
+@shape_vars("N")
+def keywords(a: Box[Shaped[tuple[int], "[N]"]],
+             *, anchor: Box[Shaped[tuple[int], "[N]"]],
+             **b: Box[Shaped[tuple[int], "[N + 1]"]]) -> None: ...
+
+class UnknownKeyword(TypedDict):
+    b: Box[tuple[int]]
+
+def check(x: Box[tuple[int]], two: Box[tuple[Literal[2]]],
+          three: Box[tuple[Literal[3]]], unknown: UnknownKeyword) -> None:
+    late(x, x, anchor=two)  # E: not assignable
+    early(x, two, x)  # E: not assignable
+    late(x, *(x,), anchor=two)  # E: not assignable
+    late(x, three, anchor=two)
+    late(x, x, anchor=x)
+    keywords(x, b=x, anchor=two)  # E: not assignable
+    keywords(x, anchor=two, b=x)  # E: not assignable
+    keywords(x, **unknown, anchor=two)  # E: not assignable
+    keywords(x, b=three, anchor=two)
+    keywords(x, b=x, anchor=x)
+"#,
+);
+
+testcase!(
+    test_shaped_arithmetic_union_arguments,
+    shaped_env(),
+    r#"
+from typing import assert_type
+from shape_extensions import Int, IntVar
+
+def f[N: IntVar, M: IntVar](
+    n: Int[N], seed: Int[M], dep: Int[M + 1],
+    x: tuple[Int[N + 1], Int[M]] | tuple[Int[N + 2], Int[7]],
+) -> Int[M]: ...
+
+def check(two: Int[2], i: int, three_seven: tuple[Int[3], Int[7]],
+          four_seven: tuple[Int[4], Int[7]], eight: Int[8]) -> None:
+    f(two, i, i, three_seven)  # E: not assignable
+    assert_type(f(two, i, eight, three_seven), Int[7])
+    assert_type(f(two, i, i, four_seven), Int)
+"#,
+);
+
+// The second arm would match with N = 2, but its arithmetic is checked before
+// the bare N binds. Deferring while picking an arm would require tracking which
+// pending checks belong to each candidate so a provisional match cannot hide a
+// valid alternative. Keep union checks immediate rather than add that machinery.
+testcase!(
+    bug = "Union arm checks arithmetic before its variable is bound",
+    test_shaped_arithmetic_before_binding_in_union_arm,
+    shaped_env(),
+    r#"
+from shape_extensions import Int, IntVar
+
+def bind_in_arm[N: IntVar](
+    x: tuple[Int[N + 1], Int[N], Int[1]] | tuple[Int[N + 2], Int[N], Int[1]],
+) -> Int[N]: ...
+
+def check(four_two_one: tuple[Int[4], Int[2], Int[1]]) -> None:
+    bind_in_arm(four_two_one)  # E: not assignable
+"#,
+);
+
+testcase!(
+    test_shaped_arithmetic_around_branch_selection,
+    shaped_env(),
+    r#"
+from collections.abc import Callable
+from typing import overload
+from shape_extensions import Int, IntVar
+
+def union_first[N: IntVar](seed: Int[N], value: Int[N + 1] | Int[N + 2], n: Int[N]) -> None: ...
+def union_last[N: IntVar](seed: Int[N], n: Int[N], value: Int[N + 1] | Int[N + 2]) -> None: ...
+
+class Callback:
+    @overload
+    def __call__(self, x: Int[3], /) -> str: ...
+    @overload
+    def __call__(self, x: Int[4], /) -> str: ...
+    def __call__(self, x: int, /) -> str:
+        return str(x)
+
+def callback_first[N: IntVar](cb: Callable[[Int[N + 1]], str], n: Int[N]) -> None: ...
+def callback_last[N: IntVar](n: Int[N], cb: Callable[[Int[N + 1]], str]) -> None: ...
+
+def offset[Q: IntVar](x: Int[Q], /) -> tuple[Int[Q + 1]]: ...
+def choose[N: IntVar, T](cb: Callable[[Int[N]], T], x: T, n: Int[N]) -> T: ...
+
+def check(seed: int, cb: Callback, two: Int[2], four: Int[4], five: Int[5], nine: Int[9]) -> None:
+    union_first(seed, four, two)
+    union_last(seed, two, four)
+    union_last(seed, two, five)  # E: not assignable
+    callback_first(cb, nine)  # E: not assignable
+    callback_last(two, cb)
+    callback_last(nine, cb)  # E: not assignable
+    choose(offset, (nine,), two)
 "#,
 );

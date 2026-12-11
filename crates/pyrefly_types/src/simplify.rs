@@ -666,19 +666,76 @@ const TUPLE_UNION_WIDENING_THRESHOLD: usize = 256;
 /// into a single tuple type, preventing combinatorial explosion of concrete tuple types at
 /// control-flow joins (keeping type complexity linear O(N) rather than exponential O(2^N)).
 fn collapse_wide_tuple_unions(res: &mut Vec<Type>, heap: &TypeHeap, ctx: &TypeOrdCtx) {
-    let tuples: Vec<&Tuple> = res
-        .iter()
-        .filter_map(|t| match t {
+    let tuples = res.iter().filter(|t| matches!(t, Type::Tuple(_))).count();
+    if tuples > TUPLE_UNION_WIDENING_THRESHOLD {
+        merge_tuples(res, heap, ctx);
+    }
+}
+
+/// Widen `ty`, a join at a loop's head, when its tuples show a tuple that grows on each pass
+/// through the loop: when they have three or more lengths, which concatenation onto a tuple of
+/// fixed length adds one at a time, or when one of two or more of them is a concatenation onto a
+/// tuple of unbounded length. Each pass would otherwise add a tuple to the join, or alternate
+/// between two joins, so the loop's types would never reach a fixpoint. The tuples then join into
+/// one tuple of unbounded length, which contains each of them, so the widening is sound and loses
+/// only their lengths and the positions of their elements. Otherwise, a tuple of fixed length
+/// whose elements are all the element of a tuple of unbounded length in the join is one of its
+/// values, and is dropped.
+pub fn widen_loop_tuples(ty: Type, env: &dyn TypeEnv, heap: &TypeHeap) -> Type {
+    let Type::Union(union) = ty else {
+        return ty;
+    };
+    let tuples = || {
+        union.members.iter().filter_map(|t| match t {
             Type::Tuple(tuple) => Some(tuple),
             _ => None,
         })
-        .collect();
-    if tuples.len() <= TUPLE_UNION_WIDENING_THRESHOLD {
-        return;
-    }
+    };
+    let lengths = tuples()
+        .filter_map(|t| match t {
+            Tuple::Concrete(elts) => Some(elts.len()),
+            _ => None,
+        })
+        .collect::<SmallSet<_>>()
+        .len();
+    let concatenation = tuples().any(|t| matches!(t, Tuple::Unpacked(_))) && tuples().count() > 1;
+    let members = if lengths >= 3 || concatenation {
+        let mut members = union.members;
+        merge_tuples(&mut members, heap, &TypeOrdCtx::new(env));
+        members
+    } else {
+        let unbounded = tuples()
+            .filter_map(|t| match t {
+                Tuple::Unbounded(elem) => Some((**elem).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let contained = |t: &Type| match t {
+            Type::Tuple(Tuple::Concrete(elts)) => unbounded
+                .iter()
+                .any(|elem| elts.iter().all(|elt| elt == elem)),
+            _ => false,
+        };
+        if !union.members.iter().any(contained) {
+            return Type::Union(union);
+        }
+        union
+            .members
+            .into_iter()
+            .filter(|t| !contained(t))
+            .collect()
+    };
+    try_collapse(members, heap).unwrap_or_else(|members| heap.mk_union(members))
+}
+
+/// Replace the tuples in `res` with one tuple of unbounded length, whose element is the union of
+/// their elements.
+fn merge_tuples(res: &mut Vec<Type>, heap: &TypeHeap, ctx: &TypeOrdCtx) {
     let mut element_types = Vec::new();
-    for tuple in &tuples {
-        collect_tuple_elements(tuple, heap, &mut element_types);
+    for t in res.iter() {
+        if let Type::Tuple(tuple) = t {
+            collect_tuple_elements(tuple, heap, &mut element_types);
+        }
     }
     let merged = heap.mk_unbounded_tuple(unions(element_types, ctx.env(), heap));
     res.retain(|t| !matches!(t, Type::Tuple(_)));
@@ -743,6 +800,7 @@ mod tests {
     use crate::class::ClassType;
     use crate::env::TypeEnv;
     use crate::heap::TypeHeap;
+    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::quantified::AnchorIndex;
@@ -751,6 +809,8 @@ mod tests {
     use crate::quantified::QuantifiedIdentity;
     use crate::quantified::QuantifiedKind;
     use crate::quantified::QuantifiedOrigin;
+    use crate::simplify::MAX_UNION_MEMBERS;
+    use crate::simplify::TUPLE_UNION_WIDENING_THRESHOLD;
     use crate::simplify::intersect;
     use crate::simplify::simplify_tuples_and_distribute_unpacking;
     use crate::simplify::unions;
@@ -763,6 +823,7 @@ mod tests {
     use crate::types::NeverStyle;
     use crate::types::TArgs;
     use crate::types::Type;
+    use crate::types::Union;
     use crate::types::UnpackKind;
 
     #[test]
@@ -784,7 +845,13 @@ mod tests {
         for named in [false, true] {
             let members = (0..3).map(|i| LitInt::new(i).to_implicit_type()).collect();
             let alias = if named {
-                heap.mk_union_with_name(members, (ModuleName::unknown(), Name::new_static("Alias")))
+                Type::Union(Box::new(Union {
+                    members,
+                    display_name: IdentityIgnored(Some((
+                        ModuleName::unknown(),
+                        Name::new_static("Alias"),
+                    ))),
+                }))
             } else {
                 heap.mk_union(members)
             };
@@ -808,7 +875,7 @@ mod tests {
         let heap = TypeHeap::new();
         // More than `MAX_UNION_MEMBERS` distinct members survive squashing, so the union is
         // widened to `Any`.
-        let xs: Vec<Type> = (0..=(super::MAX_UNION_MEMBERS as i64))
+        let xs: Vec<Type> = (0..=(MAX_UNION_MEMBERS as i64))
             .map(|i| LitInt::new(i).to_implicit_type())
             .collect();
         assert!(matches!(unions(xs, env, &heap), Type::Any(_)));
@@ -997,7 +1064,7 @@ mod tests {
         let heap = TypeHeap::new();
         // Build more than the threshold of distinct-length tuples so the widening fires. Mixed
         // arities can't merge per-position, so they collapse to an unbounded `tuple[None, ...]`.
-        let xs = (1..=(super::TUPLE_UNION_WIDENING_THRESHOLD + 1))
+        let xs = (1..=(TUPLE_UNION_WIDENING_THRESHOLD + 1))
             .map(|i| Type::concrete_tuple(vec![Type::None; i]))
             .collect();
         let res = unions(xs, env, &heap);
@@ -1070,7 +1137,7 @@ mod tests {
         // and the collapse fires. Their only element, `None`, is already part of the expected
         // union, and the varying arities keep the result on the unbounded-widening path.
         xs.extend(
-            (3..=(super::TUPLE_UNION_WIDENING_THRESHOLD + 3))
+            (3..=(TUPLE_UNION_WIDENING_THRESHOLD + 3))
                 .map(|i| Type::concrete_tuple(vec![Type::None; i])),
         );
 

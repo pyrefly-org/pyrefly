@@ -23,7 +23,7 @@ use crate::state::state::Transaction;
 /// Set the URL fragment to a position suitable for editor navigation.
 /// Handles both regular source files (`L{line},{col}`) and notebook cells
 /// (`{cell},L{line},{col}`).
-pub fn set_display_pos_fragment(url: &mut Uri, pos: DisplayPos) {
+pub(crate) fn set_display_pos_fragment(url: &mut Uri, pos: DisplayPos) {
     let fragment = if let Some(cell) = pos.cell() {
         format!(
             "{},L{},{}",
@@ -50,13 +50,14 @@ mod impl_ {
     use ruff_text_size::Ranged;
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
+    use starlark_map::Hashed;
     use starlark_map::small_set::SmallSet;
 
-    use super::set_display_pos_fragment;
     use crate::binding::binding::Binding;
     use crate::binding::binding::FirstUse;
     use crate::binding::binding::Key;
     use crate::binding::bindings::Bindings;
+    use crate::lsp::wasm::type_source::set_display_pos_fragment;
     use crate::state::lsp::IdentifierContext;
     use crate::state::state::Transaction;
 
@@ -98,26 +99,24 @@ mod impl_ {
         Some(truncated)
     }
 
-    fn narrow_source_for_key(
+    /// The narrows a read sees, earliest first: a test such as `a and b` narrows a name once per
+    /// operand, each narrow continuing the one before.
+    fn narrow_sources_for_key(
         bindings: &Bindings,
         module: &Module,
         start_idx: Idx<Key>,
-    ) -> Option<String> {
+    ) -> Vec<String> {
+        let mut sources = Vec::new();
         let mut current = start_idx;
         let mut seen = SmallSet::new();
-        loop {
-            if seen.contains(&current) {
-                return None;
-            }
-            seen.insert(current);
+        while seen.insert(current) {
             match bindings.get(current) {
                 Binding::Forward(next)
                 | Binding::PromoteForward(next)
                 | Binding::ForwardToFirstUse(next) => current = *next,
-                Binding::Narrow(_, op, _) => {
-                    let key = bindings.idx_to_key(current);
-                    let Key::Narrow(x) = key else {
-                        return None;
+                Binding::Narrow(prior, op, _) => {
+                    let Key::Narrow(x) = bindings.idx_to_key(current) else {
+                        break;
                     };
                     let (name, op_range, _) = x.as_ref();
                     let location = format_type_source_location(module, *op_range);
@@ -128,15 +127,18 @@ mod impl_ {
                     {
                         msg.push_str(&format!(": `{snippet}`"));
                     }
-                    return Some(msg);
+                    sources.push(msg);
+                    current = *prior;
                 }
-                _ => return None,
+                _ => break,
             }
         }
+        sources.reverse();
+        sources
     }
 
-    fn definition_short_identifier(bindings: &Bindings, key: &Key) -> Option<ShortIdentifier> {
-        let mut current = bindings.key_to_idx(key);
+    fn definition_short_identifier(bindings: &Bindings, idx: Idx<Key>) -> Option<ShortIdentifier> {
+        let mut current = idx;
         let mut seen = SmallSet::new();
         loop {
             if seen.contains(&current) {
@@ -152,10 +154,10 @@ mod impl_ {
                 | Binding::PromoteForward(next)
                 | Binding::ForwardToFirstUse(next)
                 | Binding::Narrow(next, ..) => current = *next,
-                Binding::LoopPhi(phi) => current = phi.0,
+                Binding::LoopPhi(phi) => current = phi.entering,
                 // All branches of a Phi node originate from the same variable definition,
                 // so any branch will lead to the same Key::Definition. We follow the first.
-                Binding::Phi(_, branches) if !branches.is_empty() => {
+                Binding::Phi(_, branches, _) if !branches.is_empty() => {
                     current = branches[0].value_key;
                 }
                 _ => return None,
@@ -166,10 +168,10 @@ mod impl_ {
     fn first_use_source_for_key(
         bindings: &Bindings,
         module: &Module,
-        key: &Key,
+        idx: Idx<Key>,
         hover_position: TextSize,
     ) -> Option<String> {
-        let def_identifier = definition_short_identifier(bindings, key)?;
+        let def_identifier = definition_short_identifier(bindings, idx)?;
         let key = Key::Definition(def_identifier);
         if !bindings.is_valid_key(&key) {
             return None;
@@ -193,7 +195,7 @@ mod impl_ {
     }
 
     /// Collect type source information (narrowing, first-use inference) for hover display.
-    pub fn type_sources_for_hover(
+    pub(crate) fn type_sources_for_hover(
         transaction: &Transaction<'_>,
         handle: &Handle,
         position: TextSize,
@@ -212,13 +214,13 @@ mod impl_ {
             &identifier_with_context.context,
             IdentifierContext::Attribute { .. }
         );
-        let key = match &identifier_with_context.context {
+        let idx = match &identifier_with_context.context {
             IdentifierContext::Expr(expr_context) => match expr_context {
-                ExprContext::Store => {
-                    Key::Definition(ShortIdentifier::new(&identifier_with_context.identifier))
-                }
+                ExprContext::Store => bindings.key_to_idx_hashed_opt(Hashed::new(
+                    &Key::Definition(ShortIdentifier::new(&identifier_with_context.identifier)),
+                )),
                 ExprContext::Load | ExprContext::Del | ExprContext::Invalid => {
-                    Key::BoundName(ShortIdentifier::new(&identifier_with_context.identifier))
+                    bindings.read_target(ShortIdentifier::new(&identifier_with_context.identifier))
                 }
             },
             // Attribute hover should surface narrowing attached to the containing facet expression
@@ -227,22 +229,17 @@ mod impl_ {
                 base_identifier: Some(base_identifier),
                 expr_context: ExprContext::Load | ExprContext::Invalid,
                 ..
-            } => Key::BoundName(ShortIdentifier::new(base_identifier)),
+            } => bindings.read_target(ShortIdentifier::new(base_identifier)),
             _ => return Vec::new(),
         };
-        if !bindings.is_valid_key(&key) {
+        let Some(idx) = idx else {
             return Vec::new();
-        }
-        let idx = bindings.key_to_idx(&key);
-        let mut sources = Vec::new();
-        if let Some(narrow_source) = narrow_source_for_key(bindings, &module, idx) {
-            sources.push(narrow_source);
-        }
+        };
+        let mut sources = narrow_sources_for_key(bindings, &module, idx);
         if is_attribute_hover {
             return sources;
         }
-        if let Some(first_use_source) = first_use_source_for_key(bindings, &module, &key, position)
-        {
+        if let Some(first_use_source) = first_use_source_for_key(bindings, &module, idx, position) {
             sources.push(first_use_source);
         }
         sources
@@ -250,10 +247,10 @@ mod impl_ {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use impl_::type_sources_for_hover;
+pub(crate) use impl_::type_sources_for_hover;
 
 #[cfg(target_arch = "wasm32")]
-pub fn type_sources_for_hover(
+pub(crate) fn type_sources_for_hover(
     _transaction: &Transaction<'_>,
     _handle: &Handle,
     _position: TextSize,

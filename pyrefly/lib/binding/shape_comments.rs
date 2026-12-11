@@ -34,7 +34,9 @@
 //! whole annotations or complete components within a multiline annotation. An
 //! enclosing type ending on the same line takes precedence over its children.
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::ast::Ast;
+use pyrefly_python::module::Module;
 use pyrefly_util::lined_buffer::LineNumber;
 use ruff_python_ast::Decorator;
 use ruff_python_ast::Expr;
@@ -50,16 +52,14 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
 
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
-use crate::module::module_info::ModuleInfo;
 use crate::module::parse::expression_depth_error;
 
 const HEADER: &str = "enable-shape-type-comments";
 
 /// Which part of an annotation a `# shaped:` comment applies to.
 #[derive(Clone, Debug)]
-pub enum ShapeCommentTarget {
+pub(crate) enum ShapeCommentTarget {
     /// The payload is the shape string of `Shaped[<annotation>, "<payload>"]`.
     Append,
     /// The payload replaces the written type that the path of `.args[i]` indices
@@ -69,16 +69,16 @@ pub enum ShapeCommentTarget {
 
 /// A `# shapes:` comment.
 #[derive(Clone, Debug)]
-pub struct ShapeCommentDeclaration {
+pub(crate) struct ShapeCommentDeclaration {
     /// The range of `text` in the source.
-    pub range: TextRange,
+    pub(crate) range: TextRange,
     /// The declared names, in the syntax of a `@shape_vars` string.
-    pub text: Box<str>,
+    pub(crate) text: Box<str>,
 }
 
 /// A path through the written annotation to a complete type component.
 #[derive(Clone, Copy, Debug)]
-pub enum TypeComponentStep {
+pub(crate) enum TypeComponentStep {
     Argument(usize),
     UnionLeft,
     UnionRight,
@@ -86,23 +86,23 @@ pub enum TypeComponentStep {
 
 /// A `# shaped:` comment.
 #[derive(Clone, Debug)]
-pub struct ShapeCommentAnnotation {
+pub(crate) struct ShapeCommentAnnotation {
     /// The range of the whole comment.
-    pub range: TextRange,
+    pub(crate) range: TextRange,
     /// The component within the enclosing annotation that owns this comment.
-    pub component: Box<[TypeComponentStep]>,
-    pub target: ShapeCommentTarget,
+    pub(crate) component: Box<[TypeComponentStep]>,
+    pub(crate) target: ShapeCommentTarget,
     /// The payload, with ranges inside the comment.
-    pub payload: Expr,
+    pub(crate) payload: Expr,
 }
 
 /// The shape comments of a module, keyed by what they belong to.
 #[derive(Default, Debug)]
-pub struct ShapeComments {
+pub(crate) struct ShapeComments {
     /// Keyed by the range of the declaring function or class name.
-    pub declarations: SmallMap<TextRange, ShapeCommentDeclaration>,
+    pub(crate) declarations: SmallMap<TextRange, ShapeCommentDeclaration>,
     /// Keyed by the whole written annotation, before string annotations are parsed.
-    pub annotations: SmallMap<TextRange, Vec<ShapeCommentAnnotation>>,
+    pub(crate) annotations: SmallMap<TextRange, Vec<ShapeCommentAnnotation>>,
 }
 
 enum Directive {
@@ -126,7 +126,7 @@ enum Owner {
 }
 
 impl ShapeComments {
-    pub fn new(module: &ModModule, info: &ModuleInfo, errors: &ErrorCollector) -> Self {
+    pub(crate) fn new(module: &ModModule, info: &Module, errors: &ErrorCollector) -> Self {
         let mut comments = Self::default();
         let contents = info.contents().as_str();
         let header_end = module
@@ -356,7 +356,7 @@ fn assignment(text: &str) -> Option<&str> {
 
 /// Records, for each line with a shape comment, what could own that comment.
 struct Claims<'a> {
-    info: &'a ModuleInfo,
+    info: &'a Module,
     /// Shape comments in source order. The lexer emits at most one comment per line.
     directives: SmallMap<LineNumber, (TextRange, Directive)>,
     owners: SmallMap<LineNumber, Vec<Owner>>,
@@ -544,10 +544,10 @@ mod tests {
     use ruff_python_ast::PySourceType;
     use ruff_text_size::Ranged;
 
-    use super::ShapeCommentTarget;
-    use super::ShapeComments;
-    use super::TypeComponentStep;
-    use super::selector_index;
+    use crate::binding::shape_comments::ShapeCommentTarget;
+    use crate::binding::shape_comments::ShapeComments;
+    use crate::binding::shape_comments::TypeComponentStep;
+    use crate::binding::shape_comments::selector_index;
     use crate::error::collector::ErrorCollector;
     use crate::error::style::ErrorStyle;
 

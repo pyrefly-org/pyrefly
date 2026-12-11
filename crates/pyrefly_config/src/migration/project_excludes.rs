@@ -14,7 +14,7 @@ use crate::migration::mypy::regex_converter;
 use crate::migration::pyright::PyrightConfig;
 
 /// Configuration option for project excludes
-pub struct ProjectExcludes;
+pub(crate) struct ProjectExcludes;
 
 impl ConfigOptionMigrater for ProjectExcludes {
     fn migrate_from_mypy(
@@ -46,19 +46,13 @@ impl ConfigOptionMigrater for ProjectExcludes {
         pyrefly_cfg: &mut ConfigFile,
     ) -> anyhow::Result<()> {
         // In pyright, project excludes are specified in the "exclude" field
-        if let Some(excludes) = &pyright_cfg.project_excludes {
-            if excludes.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "No project excludes found in pyright config"
-                ));
-            }
-            pyrefly_cfg.project_excludes = excludes.clone();
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "No project excludes found in pyright config"
-            ))
-        }
+        let excludes = pyright_cfg
+            .project_excludes
+            .as_ref()
+            .filter(|excludes| !excludes.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("No project excludes found in pyright config"))?;
+        pyrefly_cfg.project_excludes = excludes.clone();
+        Ok(())
     }
 }
 

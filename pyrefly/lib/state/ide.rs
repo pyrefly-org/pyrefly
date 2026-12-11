@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_graph::index::Idx;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePathDetails;
@@ -25,7 +26,6 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
-use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::smallmap;
 
@@ -33,6 +33,7 @@ use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::BindingClass;
 use crate::binding::binding::ClassBinding;
+use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
 use crate::binding::bindings::Bindings;
 use crate::binding::narrow::identifier_and_chain_for_expr;
@@ -44,9 +45,9 @@ use crate::state::lsp::ImportFormat;
 
 const KEY_TO_DEFINITION_INITIAL_GAS: Gas = Gas::new(100);
 
-pub enum IntermediateDefinition {
+pub(crate) enum IntermediateDefinition {
     Local(Export),
-    NamedImport(TextRange, ModuleName, Name, Option<TextRange>),
+    NamedImport(TextRange, ModuleName, Name, ImportAlias),
     /// The flag records whether the module was bound to an explicit alias.
     Module(TextRange, ModuleName, bool),
 }
@@ -62,36 +63,32 @@ pub enum IntermediateDefinition {
 /// - `module_name` is the resolved module the name is imported from (the `m` in
 ///   `from m import x`), used for UI labels like `(import m)`.
 pub(crate) struct ImportEdit {
-    pub range: TextRange,
-    pub insert_text: String,
-    pub display_text: String,
-    pub module_name: String,
+    pub(crate) range: TextRange,
+    pub(crate) insert_text: String,
+    pub(crate) display_text: String,
+    pub(crate) module_name: String,
 }
 
-pub fn key_to_intermediate_definition(
+/// The definition the key `idx` (a key of the main table, or a read's target) leads to.
+pub(crate) fn key_to_intermediate_definition(
     bindings: &Bindings,
-    key: &Key,
+    idx: Idx<Key>,
 ) -> Option<IntermediateDefinition> {
-    let def_key = find_definition_key_from(bindings, key)?;
+    let def_key = find_definition_key_from(bindings, idx)?;
     create_intermediate_definition_from(bindings, def_key)
 }
 
-/// If `key` is already a definition, return it.
+/// If the key `idx` is already a definition, return it.
 /// Otherwise, follow the use-def chain in bindings, and return non-None if we could reach a definition.
-pub(crate) fn find_definition_key_from<'a>(
-    bindings: &'a Bindings,
-    key: &'a Key,
-) -> Option<&'a Key> {
+pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Option<&Key> {
     let mut gas = KEY_TO_DEFINITION_INITIAL_GAS;
-    let mut current_idx = bindings.key_to_idx_hashed_opt(Hashed::new(key))?;
-    let base_key_of_assign_target = |expr: &Expr| {
-        if let Some((id, _)) = identifier_and_chain_for_expr(expr) {
-            Some(Key::BoundName(ShortIdentifier::new(&id)))
-        } else if let Some((id, _)) = identifier_and_chain_prefix_for_expr(expr) {
-            Some(Key::BoundName(ShortIdentifier::new(&id)))
-        } else {
-            None
-        }
+    let mut current_idx = idx;
+    // The read of the name an assignment to an attribute or item of it starts from.
+    let base_read_of_assign_target = |expr: &Expr| {
+        let id = identifier_and_chain_for_expr(expr)
+            .map(|(id, _)| id)
+            .or_else(|| identifier_and_chain_prefix_for_expr(expr).map(|(id, _)| id))?;
+        bindings.read_target(ShortIdentifier::new(&id))
     };
     while !gas.stop() {
         let current_key = bindings.idx_to_key(current_idx);
@@ -119,7 +116,7 @@ pub(crate) fn find_definition_key_from<'a>(
             | Binding::Narrow(k, _, _) => {
                 current_idx = *k;
             }
-            Binding::LoopPhi(phi) => current_idx = phi.0,
+            Binding::LoopPhi(phi) => current_idx = phi.entering,
             // A `Key::ModuleAlias` binding's `prev` leads back to the original
             // `import foo as x`, one link per submodule import. Each link points to an earlier
             // binding, so the chain can't loop and following it doesn't spend gas.
@@ -127,21 +124,21 @@ pub(crate) fn find_definition_key_from<'a>(
                 gas.restore();
                 current_idx = prev;
             }
-            Binding::Phi(_, branches) if !branches.is_empty() => {
+            Binding::Phi(_, branches, _) if !branches.is_empty() => {
                 current_idx = branches[0].value_key
             }
             Binding::PossibleLegacyTParam(legacy_tparam, ..) => {
                 current_idx = bindings.get(*legacy_tparam).idx();
             }
             Binding::AssignToSubscript(x)
-                if let Some(key) = base_key_of_assign_target(&Expr::Subscript(x.0.clone())) =>
+                if let Some(idx) = base_read_of_assign_target(&Expr::Subscript(x.0.clone())) =>
             {
-                current_idx = bindings.key_to_idx(&key);
+                current_idx = idx;
             }
             Binding::AssignToAttribute(x)
-                if let Some(key) = base_key_of_assign_target(&Expr::Attribute(x.attr.clone())) =>
+                if let Some(idx) = base_read_of_assign_target(&Expr::Attribute(x.attr.clone())) =>
             {
-                current_idx = bindings.key_to_idx(&key);
+                current_idx = idx;
             }
             Binding::OuterClassTypeParameter(k, _) => {
                 current_idx = *k;
@@ -177,7 +174,7 @@ pub(crate) fn create_intermediate_definition_from(
                     def_key.range(),
                     x.module,
                     x.name.clone(),
-                    x.original_name_range,
+                    x.alias,
                 ));
             }
             Binding::Module(x) => {
@@ -328,12 +325,14 @@ pub(crate) fn import_module_name(
     handle_to_import_from: &Handle,
     import_format: ImportFormat,
 ) -> ModuleName {
-    let use_absolute_import = match import_format {
-        ImportFormat::Absolute => true,
-        ImportFormat::Relative => {
-            handle_require_absolute_import(config_finder, handle_to_import_from)
-        }
-    };
+    // A module whose name no import statement can spell is only reachable by a relative import.
+    let use_absolute_import = handle_to_import_from.module().is_importable()
+        && match import_format {
+            ImportFormat::Absolute => true,
+            ImportFormat::Relative => {
+                handle_require_absolute_import(config_finder, handle_to_import_from)
+            }
+        };
     if use_absolute_import {
         handle_to_import_from.module()
     } else if let Some(relative_module) = ModuleName::relative_module_name_between(
@@ -364,7 +363,7 @@ static COMMON_MODULE_ALIASES: LazyLock<SmallMap<&'static str, &'static str>> =
         }
     });
 
-pub fn common_alias_target_module(alias: &str) -> Option<&'static str> {
+pub(crate) fn common_alias_target_module(alias: &str) -> Option<&'static str> {
     COMMON_MODULE_ALIASES.get(alias).copied()
 }
 
@@ -397,7 +396,7 @@ pub(crate) fn prepare_import_insertion_in_range(
 
 /// Insert `import <module>` (optionally with an alias) at the top of the file.
 /// Returns (position, import text, completion label).
-pub fn import_regular_import_edit(
+pub(crate) fn import_regular_import_edit(
     ast: &ModModule,
     handle_to_import_from: Handle,
     alias: Option<&str>,

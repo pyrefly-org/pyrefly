@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly_lsp_test"
-version = "1.6.0-dev.3"
+version = "1.6.0-dev.4"
 authors = ["Meta"]
 edition = "2024"
 repository = "https://github.com/pyrefly-org/pyrefly"
@@ -11,14 +11,14 @@ publish = false
 
 [dependencies]
 anstream = "1.0.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
 lsp-server = "0.10.0"
 lsp_types = { package = "gen-lsp-types", version = "0.11.0", features = ["url"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 pyrefly = { path = "../../pyrefly" }
 pyrefly_util = { path = "../pyrefly_util" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 
 [lints]
 workspace = true

@@ -16,9 +16,11 @@ use pyrefly_build::source_db::ModuleEnumerator;
 use pyrefly_build::source_db::buck_check::BuckCheckSourceDatabase;
 use pyrefly_config::base::InferReturnTypes;
 use pyrefly_config::base::Preset;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
+use pyrefly_config::finder::ConfigFinder;
 use pyrefly_python::sys_info::PythonPlatform;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_python::sys_info::SysInfo;
@@ -32,8 +34,6 @@ use serde::Deserialize;
 use tracing::info;
 
 use crate::commands::util::CommandExitStatus;
-use crate::config::config::ConfigFile;
-use crate::config::finder::ConfigFinder;
 use crate::error::error::Error;
 use crate::error::legacy::LegacyError;
 use crate::error::legacy::LegacyErrors;
@@ -323,7 +323,7 @@ impl BuckCheckArgs {
         }
     }
 
-    pub fn run(self, thread_count: ThreadCount) -> anyhow::Result<CommandExitStatus> {
+    pub(crate) fn run(self, thread_count: ThreadCount) -> anyhow::Result<CommandExitStatus> {
         let input_file = read_input_file(self.input_path.as_path())?;
         let python_version = PythonVersion::from_str(&input_file.py_version)?;
         let python_platform = PythonPlatform::new(&input_file.system_platform);

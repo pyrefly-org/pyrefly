@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_build::module_resolver::DirEntryCache;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::finder::ConfigFinder;
 use pyrefly_graph::index::Idx;
@@ -24,6 +25,7 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::annotation::Annotation;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
+use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::PropertyRole;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::types::Type;
@@ -68,14 +70,12 @@ use crate::commands::coverage::types::*;
 use crate::error::error::Error;
 use crate::export::exports::ExportLocation;
 use crate::export::exports::Exports;
-use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
 use crate::module::finder::ImportLookupMode;
 use crate::module::finder::find_import_with_mode;
 use crate::state::require::Require;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
-use crate::types::env::TypeEnv;
 
 /// All parameters with merge keys: positional-only → index, keyword-capable → name,
 /// variadic → singleton, implicit receiver → `None`.
@@ -492,8 +492,7 @@ fn parse_variables(
 
         let bindings = answers.bindings();
         let bound_type = |name: &ExprName| {
-            let key = Key::BoundName(ShortIdentifier::expr_name(name));
-            answers.get_idx(bindings.key_to_idx_hashed_opt(Hashed::new(&key))?)
+            answers.get_idx(bindings.read_target(ShortIdentifier::expr_name(name))?)
         };
         let callee_names = |cls: &ClassType| match call.func.as_ref() {
             // Resolving the name covers aliases like `from pathlib import Path as P`, and rules
@@ -556,13 +555,13 @@ fn parse_variables(
             | Binding::PromoteForward(i)
             | Binding::ForwardToFirstUse(i)
             | Binding::Narrow(i, _, _) => involves_import_or_def(bindings, *i, seen),
-            Binding::Phi(_, branches) => branches
+            Binding::Phi(_, branches, _) => branches
                 .iter()
                 .any(|b| involves_import_or_def(bindings, b.value_key, seen)),
             Binding::LoopPhi(phi) => {
-                involves_import_or_def(bindings, phi.0, seen)
+                involves_import_or_def(bindings, phi.prior, seen)
                     || phi
-                        .1
+                        .branches
                         .iter()
                         .any(|i| involves_import_or_def(bindings, *i, seen))
             }
@@ -1336,8 +1335,7 @@ fn cython_attr<'a>(bindings: &'a Bindings, expr: &'a Expr) -> Option<&'a str> {
         _ => return None,
     };
     let cython = ModuleName::from_str("cython");
-    let key = Key::BoundName(ShortIdentifier::expr_name(name));
-    let mut pending = vec![bindings.key_to_idx_hashed_opt(Hashed::new(&key))?];
+    let mut pending = vec![bindings.read_target(ShortIdentifier::expr_name(name))?];
     let mut seen = SmallSet::new();
     let mut resolved = None;
     while let Some(idx) = pending.pop() {
@@ -1355,13 +1353,13 @@ fn cython_attr<'a>(bindings: &'a Bindings, expr: &'a Expr) -> Option<&'a str> {
                 pending.push(*i);
                 continue;
             }
-            (Binding::Phi(_, branches), _) => {
+            (Binding::Phi(_, branches, _), _) => {
                 pending.extend(branches.iter().map(|b| b.value_key));
                 continue;
             }
             (Binding::LoopPhi(phi), _) => {
-                pending.push(phi.0);
-                pending.extend(phi.1.iter().copied());
+                pending.push(phi.prior);
+                pending.extend(phi.branches.iter().copied());
                 continue;
             }
             // The path that the bound name refers to, e.g. `cython` for `import cython.parallel`.
@@ -1472,7 +1470,7 @@ fn count_symbols(symbol_reports: &[SymbolReport], module_prefix: &str) -> Symbol
 }
 
 /// Calculate the aggregate summary by summing per-module symbol counts.
-pub fn calculate_summary(module_reports: &[ModuleReport]) -> ReportSummary {
+pub(crate) fn calculate_summary(module_reports: &[ModuleReport]) -> ReportSummary {
     let mut slots = SlotCounts::default();
     let mut symbols = SymbolCounts::default();
     for module in module_reports {
@@ -1968,7 +1966,7 @@ impl ModuleCollector {
     }
 }
 
-pub fn collect_module_reports(
+pub(crate) fn collect_module_reports(
     files_to_check: Box<dyn Includes>,
     config_finder: ConfigFinder,
     prefer_stubs: bool,

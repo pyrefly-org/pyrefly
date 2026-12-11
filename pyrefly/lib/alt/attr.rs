@@ -9,17 +9,43 @@ use std::iter;
 
 use dupe::Dupe;
 use itertools::Itertools;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::dunder;
 use pyrefly_python::keywords::is_valid_identifier;
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::PrefixParam;
+use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::class::DjangoSpecialization;
+use pyrefly_types::env::TypeEnv;
+use pyrefly_types::facet::FacetKind;
+use pyrefly_types::function::Function;
+use pyrefly_types::function::FunctionKind;
+use pyrefly_types::function::PropertyMetadata;
+use pyrefly_types::function::PropertyRole;
 use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitEnum;
+use pyrefly_types::module::ModuleType;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedKind;
+use pyrefly_types::quantified::QuantifiedOrigin;
+use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::type_info::TypeInfo;
+use pyrefly_types::type_var::Restriction;
+use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::Forallable;
+use pyrefly_types::types::Overload;
+use pyrefly_types::types::OverloadType;
+use pyrefly_types::types::SuperObj;
 use pyrefly_types::types::TArgs;
+use pyrefly_types::types::Type;
 use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::prelude::VecExt;
@@ -46,7 +72,6 @@ use crate::alt::class::class_field::WithDefiningClass;
 use crate::alt::expr::TypeOrExpr;
 use crate::alt::unwrap::HintRef;
 use crate::binding::binding::ExprOrBinding;
-use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
@@ -56,31 +81,6 @@ use crate::error::style::ErrorStyle;
 use crate::solver::solver::SubsetError;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
-use crate::types::callable::Param;
-use crate::types::callable::Params;
-use crate::types::callable::PrefixParam;
-use crate::types::class::Class;
-use crate::types::class::ClassType;
-use crate::types::env::TypeEnv;
-use crate::types::facet::FacetKind;
-use crate::types::function::Function;
-use crate::types::function::FunctionKind;
-use crate::types::function::PropertyMetadata;
-use crate::types::function::PropertyRole;
-use crate::types::literal::Lit;
-use crate::types::module::ModuleType;
-use crate::types::quantified::Quantified;
-use crate::types::quantified::QuantifiedKind;
-use crate::types::quantified::QuantifiedOrigin;
-use crate::types::read_only::ReadOnlyReason;
-use crate::types::type_info::TypeInfo;
-use crate::types::type_var::Restriction;
-use crate::types::types::AnyStyle;
-use crate::types::types::BoundMethodType;
-use crate::types::types::Overload;
-use crate::types::types::OverloadType;
-use crate::types::types::SuperObj;
-use crate::types::types::Type;
 
 /// The result of looking up an attribute from a particular base.
 /// If the base type is a union, multiple results can be returned
@@ -89,16 +89,16 @@ use crate::types::types::Type;
 struct LookupResult {
     /// The lookup was successful and an attribute was found, on a base and declared by a class
     /// member, if a member declares it.
-    pub found: Vec<(Attribute, AttributeBase1, Option<Class>)>,
+    pub(crate) found: Vec<(Attribute, AttributeBase1, Option<Class>)>,
     /// The attribute was not found. Callers can use fallback behavior, for
     /// example looking up a different attribute.
-    pub not_found: Vec<NotFoundOn>,
+    pub(crate) not_found: Vec<NotFoundOn>,
     /// There was a Pyrefly-internal error
-    pub internal_error: Vec<InternalError>,
+    pub(crate) internal_error: Vec<InternalError>,
 }
 
 #[derive(Debug, Clone)]
-pub enum AttrSubsetError {
+pub(crate) enum AttrSubsetError {
     // `got` is not accessible, but `want` is
     NoAccess,
     // `got` is a property, but `want` is not
@@ -145,7 +145,7 @@ pub enum AttrSubsetError {
 }
 
 impl AttrSubsetError {
-    pub fn to_error_msg(
+    pub(crate) fn to_error_msg(
         &self,
         env: &dyn TypeEnv,
         child_class: &Name,
@@ -292,7 +292,7 @@ enum NotFoundOn {
 }
 
 #[derive(Clone, Debug)]
-pub enum NoAccessReason {
+pub(crate) enum NoAccessReason {
     /// The attribute is only initialized on instances, but we saw an attempt
     /// to use it as a class attribute.
     ClassUseOfInstanceAttribute(Class),
@@ -313,7 +313,7 @@ pub enum NoAccessReason {
 }
 
 /// How to check the value assigned to an attribute on one member of the base.
-pub enum AttrSetter {
+pub(crate) enum AttrSetter {
     /// Check the value against a declared type and apply the specified narrowing rule.
     Declared { ty: Type, narrow: AttrNarrowing },
     /// A method replaced on its class; `partialmethod` supplies a descriptor rather than a callable.
@@ -327,7 +327,7 @@ pub enum AttrSetter {
 }
 
 /// When an assignment can narrow the attribute's read type.
-pub enum AttrNarrowing {
+pub(crate) enum AttrNarrowing {
     Always,
     Never,
     /// Narrow only when the assigned value fits the read type.
@@ -336,11 +336,11 @@ pub enum AttrNarrowing {
 
 /// Result of checking an assignment to an attribute.
 #[derive(Debug, Clone)]
-pub struct AttrAssignResult {
+pub(crate) struct AttrAssignResult {
     /// The type narrowed for flow sensitivity (None for properties/descriptors/setattr).
-    pub narrowed: Option<Type>,
+    pub(crate) narrowed: Option<Type>,
     /// The type to record for hover and getComputedType on the assignment target.
-    pub target_type: Option<Type>,
+    pub(crate) target_type: Option<Type>,
 }
 
 #[derive(Debug)]
@@ -350,11 +350,11 @@ enum InternalError {
 }
 
 impl Attribute {
-    pub fn simple(ty: Type) -> Self {
+    pub(crate) fn simple(ty: Type) -> Self {
         Self::Simple(ty)
     }
 
-    pub fn class_attribute(class_attr: ClassAttribute) -> Self {
+    pub(crate) fn class_attribute(class_attr: ClassAttribute) -> Self {
         Self::ClassAttribute(class_attr)
     }
 
@@ -364,7 +364,7 @@ impl Attribute {
 }
 
 impl NoAccessReason {
-    pub fn to_error_msg<E: TypeEnv + ?Sized>(&self, env: &E, attr_name: &Name) -> String {
+    pub(crate) fn to_error_msg<E: TypeEnv + ?Sized>(&self, env: &E, attr_name: &Name) -> String {
         match self {
             NoAccessReason::ClassUseOfInstanceAttribute(class) => {
                 let class_name = class.name(env);
@@ -411,7 +411,7 @@ impl NoAccessReason {
         }
     }
 
-    pub fn error_kind(&self, default: ErrorKind) -> ErrorKind {
+    pub(crate) fn error_kind(&self, default: ErrorKind) -> ErrorKind {
         match self {
             NoAccessReason::SuperMethodNeedsImplementation(_) => ErrorKind::AbstractMethodCall,
             NoAccessReason::ClassUseOfInstanceAttribute(_)
@@ -479,7 +479,7 @@ impl LookupResult {
 }
 
 impl NotFoundOn {
-    pub fn to_error_msg<E: TypeEnv + ?Sized>(self, env: &E, attr_name: &Name) -> String {
+    pub(crate) fn to_error_msg<E: TypeEnv + ?Sized>(self, env: &E, attr_name: &Name) -> String {
         match self {
             NotFoundOn::ClassInstance(class, _) => {
                 let class_name = class.name(env);
@@ -504,7 +504,7 @@ impl NotFoundOn {
 }
 
 impl InternalError {
-    pub fn add_to(
+    fn add_to(
         self,
         env: &dyn TypeEnv,
         errors: &ErrorCollector,
@@ -545,6 +545,7 @@ struct PropertyAttr {
 enum AttributeBase1 {
     EnumLiteral(LitEnum),
     LiteralString,
+    LiteralAlias(Box<Type>),
     ClassInstance(ClassType),
     /// A function with a precise `__wrapped__` attribute and ordinary function behavior.
     WrappedFunction(ClassType, Type),
@@ -602,7 +603,7 @@ impl AttributeBase1 {
 /// when we look up an instance method from a class base, we get the unbound function type.
 
 #[derive(Clone, Debug)]
-pub enum ClassBase {
+pub(crate) enum ClassBase {
     ClassDef(ClassType),
     ClassType(ClassType),
     Quantified(Quantified, ClassType),
@@ -611,7 +612,7 @@ pub enum ClassBase {
 }
 
 impl ClassBase {
-    pub fn class_type(&self) -> &ClassType {
+    pub(crate) fn class_type(&self) -> &ClassType {
         match self {
             ClassBase::ClassDef(c)
             | ClassBase::ClassType(c)
@@ -621,11 +622,11 @@ impl ClassBase {
         }
     }
 
-    pub fn class_object(&self) -> &Class {
+    pub(crate) fn class_object(&self) -> &Class {
         self.class_type().class_object()
     }
 
-    pub fn targs(&self) -> Option<&TArgs> {
+    pub(crate) fn targs(&self) -> Option<&TArgs> {
         match self {
             ClassBase::ClassDef(..) => None,
             ClassBase::ClassType(c)
@@ -635,7 +636,7 @@ impl ClassBase {
         }
     }
 
-    pub fn to_type(self, heap: &TypeHeap) -> Type {
+    pub(crate) fn to_type(self, heap: &TypeHeap) -> Type {
         match self {
             ClassBase::ClassDef(c) => heap.mk_class_def(c.into_class_object()),
             ClassBase::ClassType(c) => heap.mk_type_of(heap.mk_class_type(c)),
@@ -645,7 +646,7 @@ impl ClassBase {
         }
     }
 
-    pub fn to_self_type(self, heap: &TypeHeap) -> Type {
+    pub(crate) fn to_self_type(self, heap: &TypeHeap) -> Type {
         match self {
             ClassBase::ClassDef(c) => heap.mk_class_type(c),
             ClassBase::ClassType(c) => heap.mk_class_type(c),
@@ -659,7 +660,7 @@ impl ClassBase {
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Compute the get (i.e. read) type of an attribute. If the attribute cannot be found or read,
     /// error and return `Any`. Use this to infer the type of a direct attribute fetch.
-    pub fn type_of_attr_get(
+    pub(crate) fn type_of_attr_get(
         &self,
         base: &Type,
         attr_name: &Name,
@@ -792,6 +793,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::LiteralString => {
                 self.add_class_fields(self.stdlib.str().class_object(), candidates);
             }
+            AttributeBase1::LiteralAlias(_) => {
+                candidates.insert(Name::new_static("__args__"));
+            }
             AttributeBase1::TypedDict(td) => {
                 self.add_class_fields(td.class_object(), candidates);
             }
@@ -858,7 +862,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Can the attribute be successfully looked up on all union branches?
     /// Uses the full lookup pipeline (static + `__getattr__`/`__getattribute__` fallback).
-    pub fn has_attr(&self, base: &Type, attr_name: &Name) -> bool {
+    pub(crate) fn has_attr(&self, base: &Type, attr_name: &Name) -> bool {
         if let Some(attr_base) = self.as_attribute_base(base.clone()) {
             let lookup_result = self.lookup_attr(attr_base, attr_name);
             return lookup_result.internal_error.is_empty() && lookup_result.not_found.is_empty();
@@ -868,7 +872,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Does any union branch have the attribute via static lookup (class fields only,
     /// no `__getattr__`/`__getattribute__` fallback)?
-    pub fn has_static_attr(&self, base: &Type, attr_name: &Name) -> bool {
+    pub(crate) fn has_static_attr(&self, base: &Type, attr_name: &Name) -> bool {
         if let Some(attr_base) = self.as_attribute_base(base.clone()) {
             let lookup_result = self.lookup_attr_static(attr_base, attr_name);
             return lookup_result.internal_error.is_empty() && !lookup_result.found.is_empty();
@@ -882,7 +886,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// members that have the attribute, plus `Any` for members that don't. This
     /// preserves specific type information and ensures fixpoint convergence when
     /// `hasattr` is used in loops with reassignment.
-    pub fn hasattr_narrow_type(
+    pub(crate) fn hasattr_narrow_type(
         &self,
         base: &Type,
         attr_name: &Name,
@@ -917,7 +921,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// is magic or not, it's highly likely that this method isn't the right thing to do for you.
     ///
     /// Magic attrs are almost always dunder names, e.g. `__getattr__`, `__eq__`, `__contains__`, etc.
-    pub fn type_of_magic_dunder_attr(
+    pub(crate) fn type_of_magic_dunder_attr(
         &self,
         base: &Type,
         attr_name: &Name,
@@ -974,7 +978,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ///
     /// If (and only if) an attribute is a simple read-write attribute, returns the
     /// type of the term to which we set it which may be used for narrowing.
-    pub fn check_assign_to_attribute_and_infer_narrow(
+    pub(crate) fn check_assign_to_attribute_and_infer_narrow(
         &self,
         base: &Type,
         name: &Name,
@@ -1006,7 +1010,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// If `attr_name` on `base_type` resolves to a property or descriptor with a setter,
     /// returns the getter type for hover display if the property/descriptor is asymmetric
     /// compared to `setter_type`.
-    pub fn property_getter_type_for_assignment(
+    pub(crate) fn property_getter_type_for_assignment(
         &self,
         base_type: Type,
         attr_name: &Name,
@@ -1105,9 +1109,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let result = self
                 .resolve_get_access(attr_name, delattr_attr, range, errors, context)
                 .map(|delattr_ty| {
-                    self.call_getattr_or_delattr(
+                    self.call_attribute_dunder(
                         delattr_ty,
                         attr_name.clone(),
+                        None,
                         range,
                         errors,
                         context,
@@ -1262,10 +1267,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some((Some(narrowed.clone()), Some(narrowed)))
             }
             AttrSetter::SetAttr(setattr_ty) => {
-                self.call_setattr(
+                self.call_attribute_dunder(
                     setattr_ty,
-                    CallArg::arg(got),
                     attr_name.clone(),
+                    Some(CallArg::arg(got)),
                     range,
                     errors,
                     context,
@@ -1525,7 +1530,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// `__get__` (descriptor classes whose instances are typically used via the descriptor
     /// protocol rather than as standalone values).
     /// Used to detect class instances that are always truthy.
-    pub fn class_instances_always_truthy(&self, cls: &Class) -> bool {
+    pub(crate) fn class_instances_always_truthy(&self, cls: &Class) -> bool {
         let relevant_dunders = [
             &dunder::BOOL,
             &dunder::LEN,
@@ -1558,7 +1563,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         false
     }
 
-    pub fn check_attr_delete(
+    pub(crate) fn check_attr_delete(
         &self,
         base: &TypeInfo,
         attr_name: &Name,
@@ -1678,7 +1683,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// The `is_subset` function (which in most cases will just behave as the
     /// usual subset function) is provided as a callback because we need a way
     /// to track the recursive hypothesis.
-    pub fn is_protocol_subset_at_attr(
+    pub(crate) fn is_protocol_subset_at_attr(
         &self,
         got: &Type,
         protocol: &ClassType,
@@ -1800,9 +1805,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let got_ty = self
                     .resolve_get_access(name, (**got_attr).clone(), fake_range, &errors, None)
                     .map(|getattr_ty| {
-                        self.call_getattr_or_delattr(
+                        self.call_attribute_dunder(
                             getattr_ty,
                             name.clone(),
+                            None,
                             fake_range,
                             &errors,
                             None,
@@ -1847,7 +1853,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Attribute::GetAttr(_, getattr_attr, name) => self
                 .resolve_get_access(attr_name, *getattr_attr, range, errors, context)
                 .map(|getattr_ty| {
-                    self.call_getattr_or_delattr(getattr_ty, name, range, errors, context)
+                    self.call_attribute_dunder(getattr_ty, name, None, range, errors, context)
                 }),
         }
     }
@@ -2034,6 +2040,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 acc.found_type(ty, base);
             }
             AttributeBase1::Never => acc.found_type(self.heap.mk_never(), base),
+            AttributeBase1::LiteralAlias(_) if attr_name.as_str() == "__args__" => {
+                acc.found_type(
+                    self.heap.mk_unbounded_tuple(self.heap.mk_any_explicit()),
+                    base,
+                );
+            }
+            AttributeBase1::LiteralAlias(inner) => {
+                // Other attributes use the class-object approximation for the represented type.
+                let mut bases = Vec::new();
+                self.as_attribute_base1_of_type((**inner).clone(), &mut bases);
+                if bases.is_empty() {
+                    bases.push(AttributeBase1::ClassInstance(self.stdlib.object().clone()));
+                }
+                for base in bases {
+                    self.lookup_attr_static1(base, attr_name, acc);
+                }
+            }
             AttributeBase1::EnumLiteral(e) if matches!(attr_name.as_str(), "name" | "_name_") => {
                 acc.found_type(Lit::Str(e.member.as_str().into()).to_implicit_type(), base)
             }
@@ -2868,6 +2891,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 acc.push(AttributeBase1::ClassInstance(self.erase_tuple_type(tuple)))
             }
             Type::LiteralString(_) => acc.push(AttributeBase1::LiteralString),
+            Type::LiteralAlias(inner) => acc.push(AttributeBase1::LiteralAlias(inner)),
             Type::Literal(f) if matches!(f.value, Lit::Str(_)) => {
                 acc.push(AttributeBase1::LiteralString)
             }
@@ -3344,7 +3368,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// We assume that any attribute read coming from a method call (be it a descriptor
     /// of some sort, including property, or `__getattr__` / `__getattribute__`)
     /// is idempotent, and allow narrowing that will be unsound if it is not.
-    pub fn narrowable_for_attr(
+    pub(crate) fn narrowable_for_attr(
         &self,
         base: &Type,
         attr_name: &Name,
@@ -3474,7 +3498,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         all_found
     }
 
-    pub fn check_dunder_bool_is_callable(
+    pub(crate) fn check_dunder_bool_is_callable(
         &self,
         type_of_term_used_as_bool: &Type,
         range: TextRange,
@@ -3483,7 +3507,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.check_dunder_bool_is_callable_inner(type_of_term_used_as_bool, range, errors, |_| {});
     }
 
-    pub fn check_dunder_bool_is_callable_and_get_type(
+    pub(crate) fn check_dunder_bool_is_callable_and_get_type(
         &self,
         type_of_term_used_as_bool: &Type,
         range: TextRange,
@@ -3496,7 +3520,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         .then(|| self.unions(types))
     }
 
-    pub fn uses_class_object_attribute_lookup(&self, ty: &Type) -> bool {
+    pub(crate) fn uses_class_object_attribute_lookup(&self, ty: &Type) -> bool {
         fn is_class_object(base: &AttributeBase1) -> bool {
             match base {
                 AttributeBase1::ClassObject(_)
@@ -3567,7 +3591,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 }
 
 #[derive(Debug, Clone)]
-pub enum AttrDefinition {
+pub(crate) enum AttrDefinition {
     FullyResolved {
         cls: Class,
         range: TextRange,
@@ -3586,15 +3610,15 @@ pub enum AttrDefinition {
 }
 
 #[derive(Debug)]
-pub struct AttrInfo {
-    pub name: Name,
-    pub ty: Option<Type>,
-    pub is_deprecated: bool,
-    pub definition: AttrDefinition,
+pub(crate) struct AttrInfo {
+    pub(crate) name: Name,
+    pub(crate) ty: Option<Type>,
+    pub(crate) is_deprecated: bool,
+    pub(crate) definition: AttrDefinition,
     /// is this defined in another module (true) or in this module (false)?
-    pub is_reexport: bool,
+    pub(crate) is_reexport: bool,
     /// Is this attribute inherited from `object` rather than defined on a subclass?
-    pub is_from_object: bool,
+    pub(crate) is_from_object: bool,
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
@@ -3831,7 +3855,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// of the declaration in a subclass of that class. That holds for the declaration that the
     /// receiver's class resolves the name to, unless the access is statically bound, as
     /// `super().f` and `Base.f` are.
-    pub fn completions_with_dispatch(
+    pub(crate) fn completions_with_dispatch(
         &self,
         base: Type,
         attribute_name: &Name,
@@ -3868,6 +3892,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 return self.completions_with_dispatch_inner1(protocol_base, attribute_name, res);
             }
             AttributeBase1::LiteralString
+            | AttributeBase1::LiteralAlias(_)
             | AttributeBase1::WrappedFunction(..)
             | AttributeBase1::Module(_)
             | AttributeBase1::QuantifiedValue(_)
@@ -3923,6 +3948,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             AttributeBase1::LiteralString => {
                 self.completions_class_type(self.stdlib.str(), expected_attribute_name, res)
+            }
+            AttributeBase1::LiteralAlias(inner) => {
+                let mut bases = Vec::new();
+                self.as_attribute_base1_of_type((**inner).clone(), &mut bases);
+                for base in bases {
+                    self.completions_inner1(&base, expected_attribute_name, res);
+                }
+                let name = Name::new_static("__args__");
+                if expected_attribute_name.is_none_or(|expected| *expected == name) {
+                    res.push(AttrInfo {
+                        name,
+                        ty: None,
+                        is_deprecated: false,
+                        definition: AttrDefinition::Synthetic,
+                        is_reexport: false,
+                        is_from_object: false,
+                    });
+                }
             }
             AttributeBase1::TypedDict(_) => self.completions_class_type(
                 self.stdlib.typed_dict_fallback(),
@@ -3988,7 +4031,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// List all the attributes available from a type. Used to power completion.
     /// Not all usages need types, so we can skip type computation with `include_types=false`.
     /// Attributes inherited from `object` are only listed when `include_object=true`.
-    pub fn completions(
+    pub(crate) fn completions(
         &self,
         base: Type,
         expected_attribute_name: Option<&Name>,
