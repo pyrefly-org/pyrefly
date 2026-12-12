@@ -4637,13 +4637,43 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         match (got, want) {
             _ if got == want => Ok(()),
             (Type::Var(v1), Type::Var(v2)) => {
-                let variables = self.solver.variables.lock();
+                let mut variables = self.solver.variables.lock();
                 // Variable unification is destructive, so we have to copy bounds first.
                 let root1 = variables.get_root(*v1);
                 let root2 = variables.get_root(*v2);
                 if root1 == root2 {
                     // same variable after unification, nothing to do
                 } else {
+                    let lower_bounds = match (&*variables.get(*v1), &*variables.get(*v2)) {
+                        (
+                            Variable::Quantified { bounds, .. },
+                            Variable::Quantified { quantified, .. },
+                        ) if quantified.restriction(&self.type_order).is_restricted() => {
+                            bounds.lower.clone()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if !lower_bounds.is_empty() {
+                        let vars = Solver::reachable_vars(&variables, vec![*v1, *v2])
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        drop(variables);
+                        // Since v1 <: v2, v1's lower bounds must satisfy v2's restriction.
+                        // Failed checks must restore specialization errors during overload probing.
+                        if let SubsetWithSnapshotResult::Err(error) =
+                            self.with_snapshot(&vars, |me| {
+                                lower_bounds
+                                    .iter()
+                                    .try_for_each(|bound| me.is_subset_eq(bound, want))
+                            })
+                        {
+                            return Err(error);
+                        }
+                        variables = self.solver.variables.lock();
+                        if variables.get_root(*v1) == variables.get_root(*v2) {
+                            return Ok(());
+                        }
+                    }
                     // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): unifying vars in this
                     // scenario is probably wrong. v1 <: v2 should mean that v2 gains v1 as a lower
                     // bound and v1 gains v2 as an upper bound, not that the two are now equal.
