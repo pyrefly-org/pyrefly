@@ -32,6 +32,8 @@ use ruff_python_ast::Operator;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtFunctionDef;
+use ruff_python_ast::StmtIf;
+use ruff_python_ast::UnaryOp;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -67,6 +69,14 @@ pub(crate) enum StubItem {
     Class(StubClass),
     Variable(StubVariable),
     TypeAlias(StubTypeAlias),
+    If(StubIf),
+}
+
+pub(crate) struct StubIf {
+    pub(crate) test: String,
+    pub(crate) body: Vec<StubItem>,
+    pub(crate) elifs: Vec<(String, Vec<StubItem>)>,
+    pub(crate) else_body: Option<Vec<StubItem>>,
 }
 
 pub(crate) struct StubImport {
@@ -140,6 +150,7 @@ pub(crate) fn extract_module_stub(
         answers: &answers,
         type_env: &type_env,
         module_info: &module_info,
+        sys_info: *handle.sys_info(),
         config,
         uses_incomplete: false,
         typing_imports: BTreeSet::new(),
@@ -160,6 +171,7 @@ struct ExtractionContext<'a> {
     answers: &'a Answers,
     type_env: &'a dyn TypeEnv,
     module_info: &'a Module,
+    sys_info: SysInfo,
     config: &'a ExtractConfig,
     uses_incomplete: bool,
     typing_imports: BTreeSet<&'static str>,
@@ -247,8 +259,8 @@ fn extract_stmts(
                 let text = source_text(ctx.module_info, type_alias.range()).to_owned();
                 items.push(StubItem::TypeAlias(StubTypeAlias { text }));
             }
-            Stmt::If(if_stmt) if is_type_checking_guard(&if_stmt.test) => {
-                items.extend(extract_stmts(&if_stmt.body, ctx, in_class, in_enum));
+            Stmt::If(if_stmt) => {
+                items.extend(extract_if(if_stmt, ctx, in_class, in_enum));
             }
             Stmt::Try(try_stmt) => {
                 items.extend(extract_stmts(&try_stmt.body, ctx, in_class, in_enum));
@@ -260,15 +272,103 @@ fn extract_stmts(
     items
 }
 
-fn is_type_checking_guard(expr: &Expr) -> bool {
+/// A type-checking guard must be true regardless of the other conditions.
+fn is_unconditional_type_checking_guard(expr: &Expr) -> bool {
     match expr {
-        Expr::Name(name) => name.id == "TYPE_CHECKING",
-        Expr::Attribute(attr) => attr.attr.as_str() == "TYPE_CHECKING",
-        Expr::BoolOp(bool_op) if bool_op.op == BoolOp::Or => {
-            bool_op.values.iter().any(is_type_checking_guard)
+        Expr::BoolOp(x) => match x.op {
+            BoolOp::And => x.values.iter().all(is_unconditional_type_checking_guard),
+            BoolOp::Or => x.values.iter().any(is_unconditional_type_checking_guard),
+        },
+        _ => SysInfo::is_type_checking_guard(expr),
+    }
+}
+
+/// Whether the condition is always false during type checking.
+fn is_runtime_only_guard(expr: &Expr) -> bool {
+    match expr {
+        Expr::BoolOp(x) => match x.op {
+            BoolOp::And => x.values.iter().any(is_runtime_only_guard),
+            BoolOp::Or => x.values.iter().all(is_runtime_only_guard),
+        },
+        Expr::UnaryOp(x) if x.op == UnaryOp::Not => {
+            is_unconditional_type_checking_guard(&x.operand)
+        }
+        Expr::Compare(x) => {
+            SysInfo::is_not_type_checking_guard(expr)
+                && x.operands.iter().any(is_unconditional_type_checking_guard)
         }
         _ => false,
     }
+}
+
+/// Check each Boolean operand because evaluation can skip unknown runtime flags.
+fn is_static_condition(expr: &Expr, sys_info: SysInfo) -> bool {
+    match expr {
+        Expr::BoolOp(x) => x.values.iter().all(|x| is_static_condition(x, sys_info)),
+        Expr::Compare(x) => {
+            x.operands.iter().all(|x| is_static_condition(x, sys_info))
+                && sys_info.evaluate_bool(expr).is_some()
+        }
+        Expr::UnaryOp(x) if x.op == UnaryOp::Not => is_static_condition(&x.operand, sys_info),
+        _ => sys_info.evaluate_bool(expr).is_some(),
+    }
+}
+
+fn extract_if(
+    if_stmt: &StmtIf,
+    ctx: &mut ExtractionContext,
+    in_class: bool,
+    in_enum: bool,
+) -> Vec<StubItem> {
+    let mut kept_branches: Vec<(String, Vec<StubItem>)> = Vec::new();
+    let mut else_body: Option<Vec<StubItem>> = None;
+
+    for (_, test, body) in Ast::if_branches(if_stmt) {
+        match test {
+            None => {}
+            Some(test) if is_unconditional_type_checking_guard(test) => {}
+            Some(test) if is_runtime_only_guard(test) => continue,
+            Some(test) if is_static_condition(test, ctx.sys_info) => {
+                kept_branches.push((
+                    expr_source_text(ctx.module_info, test.range()),
+                    extract_stmts(body, ctx, in_class, in_enum),
+                ));
+                continue;
+            }
+            Some(_) => break,
+        }
+        let extracted = extract_stmts(body, ctx, in_class, in_enum);
+        if kept_branches.is_empty() {
+            return extracted;
+        }
+        else_body = Some(extracted);
+        break;
+    }
+
+    if else_body.as_ref().is_some_and(Vec::is_empty) {
+        else_body = None;
+    }
+    if else_body.is_none() {
+        while kept_branches
+            .last()
+            .is_some_and(|(_, body)| body.is_empty())
+        {
+            kept_branches.pop();
+        }
+    }
+
+    let mut branches = kept_branches.into_iter();
+    let Some((test, body)) = branches.next() else {
+        return Vec::new();
+    };
+    let elifs = branches.collect();
+
+    vec![StubItem::If(StubIf {
+        test,
+        body,
+        elifs,
+        else_body,
+    })]
 }
 
 fn extract_function(
@@ -525,12 +625,43 @@ fn extract_return_type(
 /// Names already represented as variables in the extracted class body.
 fn stub_class_level_variable_names(body: &[StubItem]) -> HashSet<&str> {
     let mut out = HashSet::new();
-    for item in body {
-        if let StubItem::Variable(v) = item {
-            out.insert(v.name.as_str());
+    collect_stub_variable_names(body, &mut out);
+    out
+}
+
+fn collect_stub_variable_names<'a>(items: &'a [StubItem], out: &mut HashSet<&'a str>) {
+    for item in items {
+        match item {
+            StubItem::Variable(v) => {
+                out.insert(v.name.as_str());
+            }
+            StubItem::If(if_stmt) => {
+                collect_stub_variable_names(&if_stmt.body, out);
+                for (_, branch_body) in &if_stmt.elifs {
+                    collect_stub_variable_names(branch_body, out);
+                }
+                if let Some(else_body) = &if_stmt.else_body {
+                    collect_stub_variable_names(else_body, out);
+                }
+            }
+            _ => {}
         }
     }
-    out
+}
+
+fn has_explicit_init(item: &StubItem) -> bool {
+    match item {
+        StubItem::Function(f) => f.name == "__init__",
+        StubItem::If(if_stmt) => {
+            if_stmt.body.iter().any(has_explicit_init)
+                || if_stmt
+                    .elifs
+                    .iter()
+                    .any(|(_, body)| body.iter().any(has_explicit_init))
+                || if_stmt.else_body.iter().flatten().any(has_explicit_init)
+        }
+        _ => false,
+    }
 }
 
 /// Instance attributes inferred from methods (e.g. `self.name` in `__init__`) that
@@ -593,9 +724,7 @@ fn merge_instance_field_stubs(
     if synthesized.is_empty() {
         return body;
     }
-    let init_idx = body
-        .iter()
-        .position(|item| matches!(item, StubItem::Function(f) if f.name == "__init__"));
+    let init_idx = body.iter().position(has_explicit_init);
     let synth: Vec<StubItem> = synthesized.into_iter().map(StubItem::Variable).collect();
     match init_idx {
         Some(i) => {
@@ -819,10 +948,7 @@ fn extract_class(class_def: &StmtClassDef, ctx: &mut ExtractionContext) -> Optio
 
     let in_enum = is_enum_class(class_def, ctx);
     let mut body = extract_stmts(&class_def.body, ctx, true, in_enum);
-    let has_explicit_init = body
-        .iter()
-        .any(|item| matches!(item, StubItem::Function(f) if f.name == "__init__"));
-    if !has_explicit_init
+    if !body.iter().any(has_explicit_init)
         && is_dataclass_or_pydantic_model(class_def, ctx)
         && let Some(init_stub) = extract_synthesized_init_stub(class_def, ctx)
     {
@@ -1189,6 +1315,7 @@ mod tests {
                 answers: &answers,
                 type_env: &type_env,
                 module_info: &module_info,
+                sys_info: *handle.sys_info(),
                 config: &config,
                 uses_incomplete: false,
                 typing_imports: BTreeSet::new(),
