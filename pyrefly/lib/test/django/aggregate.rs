@@ -80,6 +80,31 @@ def dynamic(args: list[models.Sum], kwargs: dict[str, models.Sum]) -> None:
 );
 
 django_testcase!(
+    test_aggregate_file_field_stored_filename,
+    r#"
+from typing import assert_type
+from django.db import models
+from django.db.models.fields.files import FieldFile
+
+class FilenameField(models.FileField):
+    # The legacy Django stubs leave the stored filename type unspecified.
+    _pyi_private_get_type: str
+
+class Document(models.Model):
+    pdf = FilenameField(null=True)
+
+assert_type(Document().pdf, FieldFile)
+assert_type(Document.objects.aggregate(latest=models.Max("pdf"))["latest"], str | None)
+
+with_default = Document.objects.aggregate(latest=models.Max("pdf", default=""))
+assert_type(with_default["latest"], str)
+
+document = Document.objects.annotate(latest=models.Max("pdf")).get()
+assert_type(document.latest, str | None)
+"#,
+);
+
+django_testcase!(
     test_aggregate_custom_managers_and_querysets,
     r#"
 from typing import Any, assert_type

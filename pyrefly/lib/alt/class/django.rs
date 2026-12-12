@@ -102,6 +102,12 @@ const SYMMETRICAL: Name = Name::new_static("symmetrical");
 const AS_MANAGER: Name = Name::new_static("as_manager");
 const FROM_QUERYSET: Name = Name::new_static("from_queryset");
 
+#[derive(Clone, Copy)]
+enum DjangoFieldAccess {
+    Instance,
+    Query,
+}
+
 /// Find a keyword argument by name and return its value expression.
 fn find_keyword<'a>(call_expr: &'a ExprCall, name: &Name) -> Option<&'a Expr> {
     call_expr
@@ -734,7 +740,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 let ty = if let Type::ClassType(model) = &base
                     && let Some(field) = self.get_class_member(model.class_object(), &name)
-                    && let Some((get_type, _)) = self.django_field_instance_types(&field.ty())
+                    && let Some((get_type, _)) =
+                        self.django_field_access_types(&field.ty(), DjangoFieldAccess::Query)
                 {
                     get_type
                 } else {
@@ -928,11 +935,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Resolve constructed fields to their instance read and assignment contracts.
     pub(crate) fn django_field_instance_types(&self, ty: &Type) -> Option<(Type, Type)> {
+        self.django_field_access_types(ty, DjangoFieldAccess::Instance)
+    }
+
+    fn django_field_access_types(
+        &self,
+        ty: &Type,
+        access: DjangoFieldAccess,
+    ) -> Option<(Type, Type)> {
         match ty {
             Type::ClassType(cls) => match cls.django_specialization()? {
                 DjangoSpecialization::Field {
                     get_type, set_type, ..
-                } => Some((get_type.clone(), set_type.clone())),
+                } => {
+                    let get_type = match access {
+                        DjangoFieldAccess::Instance => self
+                            .django_file_field_read_type(cls.class_object())
+                            .unwrap_or_else(|| get_type.clone()),
+                        DjangoFieldAccess::Query => get_type.clone(),
+                    };
+                    Some((get_type, set_type.clone()))
+                }
                 _ => None,
             },
             Type::Union(union) => {
@@ -942,7 +965,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .iter()
                         .enumerate()
                         .find_map(|(index, member)| {
-                            self.django_field_instance_types(member)
+                            self.django_field_access_types(member, access)
                                 .map(|types| (index, types))
                         })?;
                 let mut get_types = union.members[..index].to_vec();
@@ -951,7 +974,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 set_types.push(set_type);
                 for member in &union.members[index + 1..] {
                     let (get_type, set_type) = self
-                        .django_field_instance_types(member)
+                        .django_field_access_types(member, access)
                         .unwrap_or_else(|| (member.clone(), member.clone()));
                     get_types.push(get_type);
                     set_types.push(set_type);
@@ -964,6 +987,38 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             _ => None,
         }
+    }
+
+    /// Django wraps stored file names, including `None`, when a model attribute is read.
+    fn django_file_field_read_type(&self, field: &Class) -> Option<Type> {
+        let mro = self.get_mro_for_class(field);
+        let default = iter::once(field.known())
+            .chain(mro.ancestors_no_object().iter().map(ClassType::known))
+            .find_map(|known| match known {
+                Some(KnownClass::DjangoFileField) => Some("FieldFile"),
+                Some(KnownClass::DjangoImageField) => Some("ImageFieldFile"),
+                _ => None,
+            })?;
+        if let Some(member) =
+            self.get_class_member_with_defining_class(field, &Name::new_static("descriptor_class"))
+            && !matches!(
+                member.defining_class.known(),
+                Some(KnownClass::DjangoFileField | KnownClass::DjangoImageField)
+            )
+        {
+            return None;
+        }
+        if let Some(member) = self.get_class_member(field, &Name::new_static("attr_class"))
+            && let Some((_, ty)) = self.unwrap_class_object_silently(&member.ty())
+        {
+            return Some(ty);
+        }
+        // Older django-stubs omit the built-in attr_class declarations.
+        let wrapper = self.try_get_from_export(
+            ModuleName::from_str("django.db.models.fields.files"),
+            Name::new_static(default),
+        )?;
+        self.unwrap_class_object_silently(wrapper).map(|(_, ty)| ty)
     }
 
     /// Return the read and assignment types of a Django field.
@@ -1387,6 +1442,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 set_type,
                 override_type,
             } => {
+                if name != &dunder::GET && name != &dunder::SET {
+                    return None;
+                }
+                let get_type = self
+                    .django_file_field_read_type(cls.class_object())
+                    .unwrap_or_else(|| get_type.clone());
                 if name == &dunder::GET {
                     if let Some(field) = self.get_class_member(cls.class_object(), name) {
                         let mut attr =
@@ -1435,12 +1496,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         &Instance::of_class(cls),
                     ));
                 }
-                if name != &dunder::SET {
-                    return None;
-                }
                 let mut metadata = FuncMetadata::method(self, cls.class_object(), dunder::SET);
                 metadata.flags.descriptor_setter = Some(Box::new(DescriptorSetterMetadata {
-                    read_type: get_type.clone(),
+                    read_type: get_type,
                     override_type: override_type.clone(),
                 }));
                 let method = self.heap.mk_function(Function {
