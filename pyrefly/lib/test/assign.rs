@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_python::sys_info::PythonVersion;
+
 use crate::test::util::TestEnv;
 use crate::testcase;
 
@@ -832,6 +834,215 @@ def f(flag: bool, subject: object, items: dict[int, int]) -> None:
     c = 2
     d = 2
     e = 2
+"#,
+);
+
+// Python evaluates a function's defaults in the scope enclosing it, before the function is defined,
+// after its decorators; and a class's bases and keywords likewise when it has no type parameters.
+// A walrus operator there assigns in that scope.
+testcase!(
+    test_walrus_in_definition_header_assigns_in_enclosing_scope,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+def decorate(f: object) -> object: ...
+class Base:
+    def __init_subclass__(cls, flag: int = 0) -> None: ...
+
+def positional_and_keyword_only() -> None:
+    x = 0
+    def g(a: int = (x := 1), *, b: int = (x := 2)) -> None: ...
+    assert_type(x, Literal[2])
+
+def after_decorator() -> None:
+    x = 0
+    @(decorate if (x := check()) else decorate)
+    def g(a: int = (x := 3)) -> None: ...
+    assert_type(x, Literal[3])
+
+def only_binding() -> None:
+    def g(a: int = (y := 4)) -> None: ...
+    assert_type(y, Literal[4])
+
+def in_comprehension() -> None:
+    x = 0
+    def g(a: list[int] = [(x := 5) for _ in range(3)]) -> None: ...
+    assert_type(x, Literal[5])
+
+def generic_function() -> None:
+    x = 0
+    def g[T](a: T | int = (x := 6)) -> None: ...
+    assert_type(x, Literal[6])
+
+def class_keyword() -> None:
+    x = 0
+    class C(Base, flag=(x := 7)): ...
+    assert_type(x, Literal[7])
+
+x = 0
+def module_level(a: int = (x := 8)) -> None: ...
+assert_type(x, Literal[8])
+"#,
+);
+
+// A definition's defaults, annotations and bases are read in the class body around it, which looks
+// up a name it cannot find as an attribute of the class, so with an `Any` base nothing is reported.
+testcase!(
+    test_definition_header_reads_in_class_body_with_any_base,
+    r#"
+from typing import Any
+
+AnyBase: Any = object
+
+class Lenient(AnyBase):
+    value = missing_value
+    def method(self, a: int = missing_default) -> None: ...
+    class Nested(MissingBase): ...
+
+class Strict:
+    value = missing_value  # E: Could not find name `missing_value`
+    def method(self, a: int = missing_default) -> None: ...  # E: Could not find name `missing_default`
+    class Nested(MissingBase): ...  # E: Could not find name `MissingBase`
+"#,
+);
+
+// A conditional expression is not a type, so its test is an expression, whose strings are not
+// forward references.
+testcase!(
+    test_conditional_expression_in_definition_header,
+    r#"
+import sys
+
+def check() -> bool: ...
+
+class Big: ...
+class Little: ...
+
+class Chosen(Big if sys.byteorder == "little" else Little): ...  # E: Invalid expression form for base class
+def annotated(a: int if check() else str) -> None: ...  # E: If expression cannot be used in annotations
+"#,
+);
+
+// The defaults of definitions at a module's top level are read there, so a possibly uninitialized
+// name is reported once, as for two statements reading it.
+testcase!(
+    test_possibly_uninitialized_name_in_two_module_level_defaults,
+    r#"
+def check() -> bool: ...
+
+if check():
+    value = 1
+
+def first(a: object = value) -> None: ...  # E: `value` may be uninitialized
+def second(a: object = value) -> None: ...
+"#,
+);
+
+// A walrus in a branch of a header expression assigns only on the paths that run the branch, as in
+// a statement's expression.
+testcase!(
+    test_walrus_in_branch_of_definition_header,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+flag = check()
+
+def short_circuit_and() -> None:
+    x = 0
+    def g(a: object = (flag and (x := 1))) -> None: ...
+    assert_type(x, Literal[0, 1])
+
+def short_circuit_and_only_binding() -> None:
+    def g(a: object = (flag and (y := 2))) -> None: ...
+    assert_type(y, Literal[2])  # E: `y` may be uninitialized
+
+def short_circuit_or() -> None:
+    x = 0
+    def g(a: object = (flag or (x := 3))) -> None: ...
+    assert_type(x, Literal[0, 3])
+
+def conditional() -> None:
+    x = 0
+    def g(a: object = ((x := 4) if (x := check()) else (x := 6))) -> None: ...
+    assert_type(x, Literal[4, 6])
+
+def class_keyword() -> None:
+    x = 0
+    class C(metaclass=(type if (flag and (x := check())) else type)): ...
+    assert_type(x, Literal[0] | bool)
+"#,
+);
+
+// A definition in a `finally` body assigns the targets of the walruses in its header in the
+// enclosing scope, which the path past the `try` statement sees.
+testcase!(
+    test_walrus_in_definition_header_in_finally_body,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+def decorate(f: object) -> object: ...
+class Base:
+    def __init_subclass__(cls, flag: int = 0) -> None: ...
+
+value = None
+try:
+    pass
+finally:
+    def by_default(a: int = (value := 1)) -> None: ...
+assert_type(value, Literal[1])
+
+keyword = None
+try:
+    pass
+finally:
+    class ByKeyword(Base, flag=(keyword := 2)): ...
+assert_type(keyword, Literal[2])
+
+decorator = None
+try:
+    pass
+finally:
+    @(decorate if (decorator := check()) else decorate)
+    def by_decorator() -> None: ...
+assert_type(decorator, bool)
+"#,
+);
+
+// A function's annotations are evaluated in the scope enclosing it when they are evaluated
+// eagerly and the function has no type parameters, so a walrus operator in one assigns there.
+testcase!(
+    test_walrus_in_eager_annotation_assigns_in_enclosing_scope,
+    TestEnv::new_with_version(PythonVersion::new(3, 12, 0)),
+    r#"
+from typing import Literal, assert_type
+
+def f() -> None:
+    x = 0
+    def g(a: (x := int)) -> (y := str): ...
+    assert_type(x, type[int])
+    assert_type(y, type[str])
+
+def branch(flag: bool) -> None:
+    x = 0
+    def g(a: (flag and (x := int))) -> None: ...  # E: Boolean operation cannot be used in annotations
+    assert_type(x, Literal[0] | type[int])
+"#,
+);
+
+// Annotations are not evaluated eagerly from Python 3.14 on.
+testcase!(
+    test_walrus_in_postponed_annotation_does_not_assign_in_enclosing_scope,
+    TestEnv::new_with_version(PythonVersion::new(3, 14, 0)),
+    r#"
+from typing import Literal, assert_type
+
+def f() -> None:
+    x = 0
+    def g(a: (x := int)) -> None: ...
+    assert_type(x, Literal[0])
 "#,
 );
 

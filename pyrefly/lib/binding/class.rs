@@ -299,7 +299,14 @@ impl<'a> BindingsBuilder<'a> {
         let decorators =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), class_object.usage());
 
-        self.scopes.push(Scope::annotation(x.range));
+        // Python evaluates the bases and keywords of a class without type parameters in the scope
+        // around it, so they are bound before the annotation scope is entered, as the expressions
+        // of a statement there are. Those of a class with type parameters are evaluated in the
+        // annotation scope, where the type parameters are bound.
+        let is_generic = x.type_params.is_some();
+        if is_generic {
+            self.scopes.push(Scope::annotation(x.range));
+        }
 
         if let Some(tp) = x.type_params.as_mut() {
             let owner = parent.owner_path(&self.module_info, x.name.id.as_str());
@@ -310,7 +317,6 @@ impl<'a> BindingsBuilder<'a> {
                 owner,
             );
         }
-        // The bases are evaluated in the annotation scope, where the type parameters are bound.
         let synthesized_base_classes = self.prescan_synthesized_bases(&mut x, parent);
         // Only a subscripted base, a base with a shape comment, or the `extra_items` keyword can
         // use a type variable.
@@ -441,6 +447,9 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 keywords.push(keyword.clone());
             });
+        }
+        if !is_generic {
+            self.scopes.push(Scope::annotation(x.range));
         }
         let bases: Arc<[BaseClass]> = Arc::from(bases.into_boxed_slice());
 

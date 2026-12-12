@@ -807,7 +807,6 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         class_docstring_range: Option<TextRange>,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
-        usage: &mut Usage,
         parent: &NestingContext,
         def_index: FuncDefIndex,
         ignore_annotations: bool,
@@ -817,8 +816,8 @@ impl<'a> BindingsBuilder<'a> {
     ) {
         if let Some(tparams) = x.type_params.as_mut() {
             if ignore_annotations {
-                // Type parameter names can appear in evaluated argument defaults, but their
-                // bounds, constraints, and type defaults are part of the ignored signature.
+                // Type parameter names can appear in the body, but their bounds, constraints,
+                // and type defaults are part of the ignored signature.
                 for param in &mut tparams.type_params {
                     match param {
                         TypeParam::TypeVar(param) => {
@@ -842,7 +841,7 @@ impl<'a> BindingsBuilder<'a> {
         // We need to bind all the parameters expressions _after_ the type params, but before the parameter names,
         // which might shadow some types.
         let mut parameter_annotations = Vec::new();
-        for (param, default) in Ast::parameters_iter_mut(&mut x.parameters) {
+        for (param, _) in Ast::parameters_iter_mut(&mut x.parameters) {
             if !ignore_annotations && let Some(annotation) = param.annotation.as_deref_mut() {
                 self.ensure_type(annotation, self.annotation_evaluation());
                 // `bind_function_param` binds the annotation under this key.
@@ -851,9 +850,6 @@ impl<'a> BindingsBuilder<'a> {
                         &param.name,
                     ))),
                 );
-            }
-            if let Some(default) = default {
-                self.ensure_expr_opt(default.as_deref_mut(), usage);
             }
         }
 
@@ -1499,18 +1495,33 @@ impl<'a> BindingsBuilder<'a> {
             (decorators.is_override && class_key.is_some()).then_some(undecorated_idx);
         debug_assert!(override_func.is_none() || class_key.is_some());
 
-        self.scopes.push(Scope::annotation(x.range));
+        // Python evaluates a function's defaults in the scope around it, after its decorators and
+        // before its annotations, and its annotations there too when they are evaluated eagerly and
+        // the function has no type parameters. So those are bound before the annotation scope is
+        // entered, as the expressions of a statement there are.
+        for (_, default) in Ast::parameters_iter_mut(&mut x.parameters) {
+            if let Some(default) = default {
+                self.ensure_expr_opt(default.as_deref_mut(), def_idx.usage());
+            }
+        }
+        let header_in_annotation_scope =
+            x.type_params.is_some() || !matches!(self.annotation_evaluation(), Evaluation::Eager);
+        if header_in_annotation_scope {
+            self.scopes.push(Scope::annotation(x.range));
+        }
         let (return_ann_with_range, legacy_tparams) = self.function_header(
             &mut x,
             &func_name,
             class_key,
             class_docstring_range,
             override_func,
-            def_idx.usage(),
             parent,
             func_def_index,
             decorators.has_no_type_check,
         );
+        if !header_in_annotation_scope {
+            self.scopes.push(Scope::annotation(x.range));
+        }
 
         let docstring_range = Docstring::range_from_stmts(x.body.as_slice());
         let calls_super_method = SuperMethodCallFinder::find(&func_name.id, &x.body);

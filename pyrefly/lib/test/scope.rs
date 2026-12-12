@@ -1793,6 +1793,23 @@ def f(x: int | None) -> None:
 "#,
 );
 
+// A nested function that reads a name only in the default of a function it defines, or in a
+// keyword of a class it defines, reads it where it defines them, and sees the same narrowed value
+// as a direct read.
+testcase!(
+    test_narrow_capture_read_in_default_or_class_keyword,
+    r#"
+from typing_extensions import assert_type
+class Meta(type): ...
+def f(x: int | None, m: type[Meta] | None) -> None:
+    if x is not None and m is not None:
+        def by_default() -> None:
+            def g(a: int = assert_type(x, int)) -> None: ...
+        def by_class_keyword() -> None:
+            class C(metaclass=assert_type(m, type[Meta])): ...
+"#,
+);
+
 // #1804: x is reassigned so the narrow does NOT propagate
 testcase!(
     test_narrow_capture_reassigned_after,

@@ -1349,6 +1349,9 @@ impl<'a> BindingsBuilder<'a> {
             Expr::Call(_) => self.ensure_expr(x, &mut usage.as_static_value()),
             // Bind walrus so we don't crash when looking up the assigned name later.
             Expr::Named(_) => self.ensure_expr(x, &mut usage.as_static_value()),
+            // Bind a boolean operation and a conditional expression, neither a valid type, as
+            // expressions, so that a walrus in one of their branches assigns only on its paths.
+            Expr::BoolOp(_) | Expr::If(_) => self.ensure_expr(x, &mut usage.as_static_value()),
             // Bind yield and yield from so we don't crash when checking return type later.
             Expr::Yield(_) => {
                 self.ensure_expr(x, &mut usage.as_static_value());

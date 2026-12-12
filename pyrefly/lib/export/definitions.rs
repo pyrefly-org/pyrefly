@@ -32,6 +32,7 @@ use ruff_python_ast::ExprSetComp;
 use ruff_python_ast::ExprStarred;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Operator;
+use ruff_python_ast::Parameters;
 use ruff_python_ast::Pattern;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
@@ -829,6 +830,8 @@ impl DefinitionsBuilder {
                 class_def @ StmtClassDef {
                     name,
                     decorator_list,
+                    type_params,
+                    arguments,
                     ..
                 },
             ) => {
@@ -840,6 +843,18 @@ impl DefinitionsBuilder {
                         deprecated_decoration = parse_deprecation(&d.expression, |func| {
                             self.is_deprecated_decorator(func)
                         });
+                    }
+                }
+                // The bases and keywords of a class without type parameters are evaluated here,
+                // before the class is defined.
+                if type_params.is_none()
+                    && let Some(arguments) = arguments
+                {
+                    for arg in &arguments.args {
+                        self.named_in_expr(arg);
+                    }
+                    for keyword in &arguments.keywords {
+                        self.named_in_expr(&keyword.value);
                     }
                 }
                 if let Some(decoration) = deprecated_decoration {
@@ -1109,6 +1124,7 @@ impl DefinitionsBuilder {
                 func_def @ StmtFunctionDef {
                     name,
                     decorator_list,
+                    parameters,
                     ..
                 },
             ) => {
@@ -1133,6 +1149,12 @@ impl DefinitionsBuilder {
                     self.inner
                         .deprecated
                         .insert(name.id.clone(), deprecated_decoration);
+                }
+                // The defaults are evaluated here, before the function is defined. A walrus in an
+                // annotation assigns here only where annotations are evaluated eagerly, which this
+                // pass does not know, and the binder adds such a name when it binds it.
+                for default in parameter_defaults(parameters) {
+                    self.named_in_expr(default);
                 }
                 self.add_identifier_with_docs(
                     name,
@@ -1402,13 +1424,16 @@ impl DefinitionsBuilder {
     }
 }
 
-/// The default values of a lambda's parameters, which are evaluated where the lambda is.
-fn lambda_defaults(lambda: &ExprLambda) -> impl Iterator<Item = &Expr> {
-    lambda
-        .parameters
-        .iter()
-        .flat_map(|parameters| parameters.iter_non_variadic_params())
+/// The default values of parameters, which are evaluated where the function or the lambda is.
+fn parameter_defaults(parameters: &Parameters) -> impl Iterator<Item = &Expr> {
+    parameters
+        .iter_non_variadic_params()
         .filter_map(|param| param.default.as_deref())
+}
+
+/// The default values of a lambda's parameters.
+fn lambda_defaults(lambda: &ExprLambda) -> impl Iterator<Item = &Expr> {
+    lambda.parameters.iter().flat_map(|p| parameter_defaults(p))
 }
 
 #[cfg(test)]
@@ -1613,9 +1638,14 @@ match y:
 y[(x16 := 42)] += 1
 w: (x17 := int) = 1
 lambda a=(x18 := 42), b=(lambda c=(x19 := 42): c): a
-# Named expressions inside type aliases and lambdas should not appear in definitions.
+def bar(a=(x20 := 42), *, b=(x21 := 42)): pass
+class Baz((x22 := object), metaclass=(x23 := type)): pass
+# Named expressions inside type aliases and lambdas should not appear in definitions, nor ones
+# in a function's annotations or in the header of a class with type parameters.
 type y = (x11 := int)
 lambda x: (z2 := 42)
+def qux(a: (z3 := int)) -> (z4 := int): pass
+class Quux[T]((z5 := object)): pass
 # PEP 572: Named expressions inside comprehensions DO assign to the enclosing scope.
 {z := "str" for _ in [1]}
 {(z := "str"):1 for _ in [1]}
@@ -1627,7 +1657,8 @@ lambda x: (z2 := 42)
             &defs,
             &[
                 "x0", "y", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x12",
-                "foo", "x13", "Foo", "x14", "x15", "x16", "x17", "w", "x18", "x19", "z",
+                "foo", "x13", "Foo", "x14", "x15", "x16", "x17", "w", "x18", "x19", "x20", "x21",
+                "bar", "x22", "x23", "Baz", "qux", "Quux", "z",
             ],
         );
     }
