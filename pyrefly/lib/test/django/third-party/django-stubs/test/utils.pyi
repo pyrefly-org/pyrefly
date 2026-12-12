@@ -1,11 +1,11 @@
 import decimal
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from decimal import Decimal
 from io import StringIO
 from logging import Logger
 from types import TracebackType
-from typing import Any, Protocol, SupportsIndex, TypeAlias, TypeVar, type_check_only
+from typing import Any, Protocol, Self, SupportsIndex, TypeAlias, type_check_only
 
 from django.apps.registry import Apps
 from django.conf import LazySettings, Settings
@@ -15,13 +15,18 @@ from django.db.models.lookups import Lookup, Transform
 from django.db.models.query_utils import RegisterLookupMixin
 from django.test.runner import DiscoverRunner
 from django.test.testcases import SimpleTestCase
-from typing_extensions import Self
+from typing_extensions import TypeVar, override
 
 _TestClass: TypeAlias = type[SimpleTestCase]
-
-_DecoratedTest: TypeAlias = Callable | _TestClass
+_DecoratedTest: TypeAlias = Callable[..., Any] | _TestClass
 _DT = TypeVar("_DT", bound=_DecoratedTest)
-_C = TypeVar("_C", bound=Callable)  # Any callable
+_TC = TypeVar("_TC", bound=_TestClass)
+
+# Django's TestContextDecorator.__call__ only checks isinstance(decorated, type)
+# or callable(decorated) with no fixed signature — decorate_callable wraps using
+# *args, **kwargs since the decorated function/method can have varying signatures.
+# See: https://github.com/django/django/blob/main/django/test/utils.py
+_C = TypeVar("_C", bound=Callable[..., Any])  # Any callable
 
 TZ_SUPPORT: bool
 
@@ -31,8 +36,10 @@ class Approximate:
     def __init__(self, val: Decimal | float, places: int = ...) -> None: ...
 
 class ContextList(list[dict[str, Any]]):
+    @override
     def __getitem__(self, key: str | SupportsIndex | slice) -> Any: ...
     def get(self, key: str, default: Any | None = ...) -> Any: ...
+    @override
     def __contains__(self, key: object) -> bool: ...
     def keys(self) -> set[str]: ...
 
@@ -55,7 +62,7 @@ class TestContextDecorator:
         exc_value: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None: ...
-    def decorate_class(self, cls: _TestClass) -> _TestClass: ...
+    def decorate_class(self, cls: _TC) -> _TC: ...
     def decorate_callable(self, func: _C) -> _C: ...
     def __call__(self, decorated: _DT) -> _DT: ...
 
@@ -65,23 +72,28 @@ class override_settings(TestContextDecorator):
     def __init__(self, **kwargs: Any) -> None: ...
     wrapped: Settings
     def save_options(self, test_func: _DecoratedTest) -> None: ...
-    def decorate_class(self, cls: type) -> type: ...
+    @override
+    def decorate_class(self, cls: _TC) -> _TC: ...
 
 class modify_settings(override_settings):
     wrapped: Settings
     operations: list[tuple[str, dict[str, list[str] | str]]]
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    @override
     def save_options(self, test_func: _DecoratedTest) -> None: ...
     options: dict[str, list[tuple[str, str] | str]]
 
 class override_system_checks(TestContextDecorator):
     registry: CheckRegistry
-    new_checks: list[Callable]
-    deployment_checks: list[Callable] | None
-    def __init__(self, new_checks: list[Callable], deployment_checks: list[Callable] | None = ...) -> None: ...
-    old_checks: set[Callable]
-    old_deployment_checks: set[Callable]
+    new_checks: list[Callable[..., Any]]
+    deployment_checks: list[Callable[..., Any]] | None
+    def __init__(
+        self, new_checks: list[Callable[..., Any]], deployment_checks: list[Callable[..., Any]] | None = ...
+    ) -> None: ...
+    old_checks: set[Callable[..., Any]]
+    old_deployment_checks: set[Callable[..., Any]]
 
+# Private API removed, iterable-based
 class CaptureQueriesContext:
     connection: BaseDatabaseWrapper
     force_debug_cursor: bool
@@ -103,13 +115,13 @@ class CaptureQueriesContext:
 
 class ignore_warnings(TestContextDecorator):
     ignore_kwargs: dict[str, Any]
-    filter_func: Callable
+    filter_func: Callable[..., Any]
     def __init__(self, **kwargs: Any) -> None: ...
-    catch_warnings: AbstractContextManager[list | None]
+    catch_warnings: AbstractContextManager[list[Any] | None]
 
 requires_tz_support: Any
 
-def isolate_lru_cache(lru_cache_object: Callable) -> AbstractContextManager[None]: ...
+def isolate_lru_cache(lru_cache_object: Callable[..., Any]) -> AbstractContextManager[None]: ...
 
 class override_script_prefix(TestContextDecorator):
     prefix: str
@@ -148,7 +160,7 @@ def dependency_ordered(
     test_databases: Iterable[tuple[_Signature, _TestDatabase]], dependencies: Mapping[str, list[str]]
 ) -> list[tuple[_Signature, _TestDatabase]]: ...
 def get_unique_databases_and_mirrors(
-    aliases: set[str] | None = ...,
+    aliases: Collection[str] | None = ...,
 ) -> tuple[dict[_Signature, _TestDatabase], dict[str, Any]]: ...
 def setup_databases(
     verbosity: int,
@@ -158,7 +170,7 @@ def setup_databases(
     keepdb: bool = ...,
     debug_sql: bool = ...,
     parallel: int = ...,
-    aliases: Mapping[str, Any] | None = ...,
+    aliases: Collection[str] | None = ...,
     serialized_aliases: Iterable[str] | None = ...,
     **kwargs: Any,
 ) -> list[tuple[BaseDatabaseWrapper, str, bool]]: ...
@@ -173,19 +185,19 @@ def garbage_collect() -> None: ...
 
 __all__ = (
     "Approximate",
+    "CaptureQueriesContext",
     "ContextList",
-    "isolate_lru_cache",
     "garbage_collect",
     "get_runner",
-    "CaptureQueriesContext",
     "ignore_warnings",
     "isolate_apps",
+    "isolate_lru_cache",
     "modify_settings",
     "override_settings",
     "override_system_checks",
-    "tag",
     "requires_tz_support",
     "setup_databases",
     "setup_test_environment",
+    "tag",
     "teardown_test_environment",
 )

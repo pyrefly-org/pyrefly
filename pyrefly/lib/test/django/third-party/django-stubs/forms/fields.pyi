@@ -1,8 +1,9 @@
 import datetime
-from collections.abc import Collection, Iterator, Sequence
+import json
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from decimal import Decimal
 from re import Pattern
-from typing import Any, ClassVar, Protocol, TypeAlias, type_check_only
+from typing import Any, ClassVar, Protocol, Self, TypeAlias, type_check_only
 from uuid import UUID
 
 from django.core.files import File
@@ -14,10 +15,11 @@ from django.forms.widgets import Widget
 from django.utils.choices import CallableChoiceIterator, _ChoicesCallable, _ChoicesInput
 from django.utils.datastructures import _PropertyDescriptor
 from django.utils.functional import _StrOrPromise
+from typing_extensions import override
 
 # Problem: attribute `widget` is always of type `Widget` after field instantiation.
 # However, on class level it can be set to `Type[Widget]` too.
-# If we annotate it as `Union[Widget, Type[Widget]]`, every code that uses field
+# If we annotate it as `Widget | Type[Widget]`, every code that uses field
 # instances will not typecheck.
 # If we annotate it as `Widget`, any widget subclasses that do e.g.
 # `widget = Select` will not typecheck.
@@ -51,7 +53,7 @@ class Field:
         help_text: _StrOrPromise = "",
         error_messages: _ErrorMessagesMapping | None = None,
         show_hidden_initial: bool = False,
-        validators: Sequence[_ValidatorCallable] = (),
+        validators: Iterable[_ValidatorCallable] = (),
         localize: bool = False,
         disabled: bool = False,
         label_suffix: str | None = None,
@@ -67,6 +69,7 @@ class Field:
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
     def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
     def get_bound_field(self, form: BaseForm, field_name: str) -> BoundField: ...
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
 
 class CharField(Field):
     max_length: int | None
@@ -87,25 +90,28 @@ class CharField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: Any | None) -> str | None: ...
+    @override
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
 
 class IntegerField(Field):
-    max_value: int | None
-    min_value: int | None
-    step_size: int | None
-    re_decimal: Any
+    widget: _ClassLevelWidgetT
+    max_value: int | Callable[[], int] | None
+    min_value: int | Callable[[], int] | None
+    step_size: int | Callable[[], int] | None
+    re_decimal: Pattern[str]
     def __init__(
         self,
         *,
-        max_value: int | None = None,
-        min_value: int | None = None,
-        step_size: int | None = None,
+        max_value: int | Callable[[], int] | None = None,
+        min_value: int | Callable[[], int] | None = None,
+        step_size: int | Callable[[], int] | None = None,
         required: bool = ...,
         widget: Widget | type[Widget] | None = ...,
         label: _StrOrPromise | None = ...,
@@ -113,12 +119,14 @@ class IntegerField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: Any | None) -> int | None: ...
+    @override
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
 
 class FloatField(IntegerField):
@@ -135,13 +143,16 @@ class FloatField(IntegerField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: Any | None) -> float | None: ...  # type: ignore[override]
+    @override
     def validate(self, value: float) -> None: ...
+    @override
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
 
 class DecimalField(IntegerField):
@@ -162,21 +173,24 @@ class DecimalField(IntegerField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: Any | None) -> Decimal | None: ...  # type: ignore[override]
+    @override
     def validate(self, value: Decimal) -> None: ...
+    @override
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
 
 class BaseTemporalField(Field):
-    input_formats: Any
+    input_formats: Collection[str] | DateTimeFormatsIterator | None
     def __init__(
         self,
         *,
-        input_formats: Any | None = None,
+        input_formats: Collection[str] | DateTimeFormatsIterator | None = None,
         required: bool = ...,
         widget: Widget | type[Widget] | None = ...,
         label: _StrOrPromise | None = ...,
@@ -184,31 +198,45 @@ class BaseTemporalField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: str | None) -> Any | None: ...
     def strptime(self, value: str, format: str) -> Any: ...
 
 class DateField(BaseTemporalField):
-    def to_python(self, value: None | str | datetime.datetime | datetime.date) -> datetime.date | None: ...
+    widget: _ClassLevelWidgetT
+    @override
+    def to_python(self, value: str | datetime.datetime | datetime.date | None) -> datetime.date | None: ...
+    @override
     def strptime(self, value: str, format: str) -> datetime.date: ...
 
 class TimeField(BaseTemporalField):
-    def to_python(self, value: None | str | datetime.time) -> datetime.time | None: ...
+    widget: _ClassLevelWidgetT
+    @override
+    def to_python(self, value: str | datetime.time | None) -> datetime.time | None: ...
+    @override
     def strptime(self, value: str, format: str) -> datetime.time: ...
 
 class DateTimeFormatsIterator:
     def __iter__(self) -> Iterator[str]: ...
 
 class DateTimeField(BaseTemporalField):
-    def to_python(self, value: None | str | datetime.datetime | datetime.date) -> datetime.datetime | None: ...
+    widget: _ClassLevelWidgetT
+    @override
+    def prepare_value(self, value: Any) -> Any: ...
+    @override
+    def to_python(self, value: str | datetime.datetime | datetime.date | None) -> datetime.datetime | None: ...
+    @override
     def strptime(self, value: str, format: str) -> datetime.datetime: ...
 
 class DurationField(Field):
+    @override
     def prepare_value(self, value: datetime.timedelta | str | None) -> str | None: ...
+    @override
     def to_python(self, value: Any | None) -> datetime.timedelta | None: ...
 
 class RegexField(CharField):
@@ -228,13 +256,14 @@ class RegexField(CharField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
 
 class EmailField(CharField):
+    widget: _ClassLevelWidgetT
     def __init__(
         self,
         *,
@@ -249,13 +278,14 @@ class EmailField(CharField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
 
 class FileField(Field):
+    widget: _ClassLevelWidgetT
     allow_empty_file: bool
     max_length: int | None
     def __init__(
@@ -270,21 +300,28 @@ class FileField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
+    def to_python(self, data: File[Any] | None) -> File[Any] | None: ...
+    @override
     def clean(self, data: Any, initial: Any | None = None) -> Any: ...
-    def to_python(self, data: File | None) -> File | None: ...
-    def bound_data(self, data: Any | None, initial: Any) -> Any: ...
+    @override
+    def bound_data(self, _: Any | None, initial: Any) -> Any: ...
+    @override
     def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
 
 class ImageField(FileField):
-    def to_python(self, data: File | None) -> File | None: ...
+    @override
+    def to_python(self, data: File[Any] | None) -> File[Any] | None: ...
+    @override
     def widget_attrs(self, widget: Widget) -> dict[str, Any]: ...
 
 class URLField(CharField):
+    widget: _ClassLevelWidgetT
     def __init__(
         self,
         *,
@@ -299,21 +336,29 @@ class URLField(CharField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
         assume_scheme: str | None = None,
     ) -> None: ...
+    @override
     def to_python(self, value: Any | None) -> str | None: ...
 
 class BooleanField(Field):
+    widget: _ClassLevelWidgetT
+    @override
     def to_python(self, value: Any | None) -> bool: ...
+    @override
     def validate(self, value: Any) -> None: ...
+    @override
     def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
 
 class NullBooleanField(BooleanField):
+    widget: _ClassLevelWidgetT
+    @override
     def to_python(self, value: Any | None) -> bool | None: ...  # type: ignore[override]
+    @override
     def validate(self, value: Any) -> None: ...
 
 class ChoiceField(Field):
@@ -333,14 +378,18 @@ class ChoiceField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
     # Real return type of `to_python` is `str`, but it results in errors when
     # subclassing `ModelChoiceField`: `# type: ignore[override]` is not inherited
+    @override
     def to_python(self, value: Any | None) -> Any: ...
+    @override
     def validate(self, value: Any) -> None: ...
     def valid_value(self, value: Any) -> bool: ...
 
@@ -364,16 +413,22 @@ class TypedChoiceField(ChoiceField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def clean(self, value: Any) -> Any: ...
 
 class MultipleChoiceField(ChoiceField):
+    widget: _ClassLevelWidgetT
+    hidden_widget: type[Widget]
+    @override
     def to_python(self, value: Any | None) -> list[str]: ...
+    @override
     def validate(self, value: Any) -> None: ...
+    @override
     def has_changed(self, initial: Collection[Any] | None, data: Collection[Any] | None) -> bool: ...
 
 class TypedMultipleChoiceField(MultipleChoiceField):
@@ -392,12 +447,14 @@ class TypedMultipleChoiceField(MultipleChoiceField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def clean(self, value: Any) -> Any: ...
+    @override
     def validate(self, value: Any) -> None: ...
 
 class ComboField(Field):
@@ -413,11 +470,12 @@ class ComboField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def clean(self, value: Any) -> Any: ...
 
 class MultiValueField(Field):
@@ -435,15 +493,20 @@ class MultiValueField(Field):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
-    def compress(self, data_list: Any) -> Any: ...
-    def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
-    def clean(self, value: Any) -> Any: ...
+    @override
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
+    @override
     def validate(self, value: Any) -> None: ...
+    @override
+    def clean(self, value: Any) -> Any: ...
+    def compress(self, data_list: Any) -> Any: ...
+    @override
+    def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
 
 class FilePathField(ChoiceField):
     allow_files: bool
@@ -460,7 +523,6 @@ class FilePathField(ChoiceField):
         recursive: bool = False,
         allow_files: bool = True,
         allow_folders: bool = False,
-        choices: _ChoicesInput | _ChoicesCallable = ...,
         required: bool = ...,
         widget: Widget | type[Widget] | None = ...,
         label: _StrOrPromise | None = ...,
@@ -468,13 +530,16 @@ class FilePathField(ChoiceField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    def set_choices(self) -> None: ...
 
 class SplitDateTimeField(MultiValueField):
+    widget: _ClassLevelWidgetT
+    hidden_widget: type[Widget]
     def __init__(
         self,
         *,
@@ -489,11 +554,12 @@ class SplitDateTimeField(MultiValueField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def compress(self, data_list: tuple[datetime.date, datetime.time] | None) -> datetime.datetime | None: ...
 
 class GenericIPAddressField(CharField):
@@ -510,11 +576,12 @@ class GenericIPAddressField(CharField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
+    @override
     def to_python(self, value: Any) -> str: ...
 
 class SlugField(CharField):
@@ -534,14 +601,16 @@ class SlugField(CharField):
         help_text: _StrOrPromise = ...,
         error_messages: _ErrorMessagesMapping | None = ...,
         show_hidden_initial: bool = ...,
-        validators: Sequence[_ValidatorCallable] = ...,
+        validators: Iterable[_ValidatorCallable] = ...,
         localize: bool = ...,
         disabled: bool = ...,
         label_suffix: str | None = ...,
     ) -> None: ...
 
 class UUIDField(CharField):
+    @override
     def prepare_value(self, value: Any | None) -> Any | None: ...
+    @override
     def to_python(self, value: Any) -> UUID | None: ...  # type: ignore[override]
 
 class InvalidJSONInput(str): ...
@@ -550,41 +619,50 @@ class JSONString(str): ...
 class JSONField(CharField):
     default_error_messages: ClassVar[_ErrorMessagesDict]
     widget: _ClassLevelWidgetT
-    encoder: Any
-    decoder: Any
-    def __init__(self, encoder: Any | None = None, decoder: Any | None = None, **kwargs: Any) -> None: ...
+    encoder: type[json.JSONEncoder] | None
+    decoder: type[json.JSONDecoder] | None
+    def __init__(
+        self,
+        encoder: type[json.JSONEncoder] | None = None,
+        decoder: type[json.JSONDecoder] | None = None,
+        **kwargs: Any,
+    ) -> None: ...
+    @override
     def to_python(self, value: Any) -> Any: ...
+    @override
     def bound_data(self, data: Any, initial: Any) -> Any: ...
+    @override
     def prepare_value(self, value: Any) -> str: ...
+    @override
     def has_changed(self, initial: Any | None, data: Any | None) -> bool: ...
 
 __all__ = (
-    "Field",
-    "CharField",
-    "IntegerField",
-    "DateField",
-    "TimeField",
-    "DateTimeField",
-    "DurationField",
-    "RegexField",
-    "EmailField",
-    "FileField",
-    "ImageField",
-    "URLField",
     "BooleanField",
-    "NullBooleanField",
+    "CharField",
     "ChoiceField",
-    "MultipleChoiceField",
     "ComboField",
-    "MultiValueField",
-    "FloatField",
+    "DateField",
+    "DateTimeField",
     "DecimalField",
-    "SplitDateTimeField",
-    "GenericIPAddressField",
+    "DurationField",
+    "EmailField",
+    "Field",
+    "FileField",
     "FilePathField",
+    "FloatField",
+    "GenericIPAddressField",
+    "ImageField",
+    "IntegerField",
     "JSONField",
+    "MultiValueField",
+    "MultipleChoiceField",
+    "NullBooleanField",
+    "RegexField",
     "SlugField",
+    "SplitDateTimeField",
+    "TimeField",
     "TypedChoiceField",
     "TypedMultipleChoiceField",
+    "URLField",
     "UUIDField",
 )

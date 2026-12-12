@@ -16,7 +16,6 @@ class BaseSpatialFeatures:
     supports_perimeter_geodetic: bool
     supports_area_geodetic: bool
     supports_num_points_poly: bool
-    supports_left_right_lookups: bool
     supports_dwithin_distance_expr: bool
     supports_raster: bool
     supports_geometry_field_unique_index: bool
@@ -25,15 +24,9 @@ class BaseSpatialFeatures:
     unsupported_geojson_options: set[str]
     empty_intersection_returns_none: bool
     @property
-    def supports_bbcontains_lookup(self) -> bool: ...
-    @property
-    def supports_contained_lookup(self) -> bool: ...
-    @property
     def supports_crosses_lookup(self) -> bool: ...
     @property
     def supports_distances_lookups(self) -> bool: ...
-    @property
-    def supports_dwithin_lookup(self) -> bool: ...
     @property
     def supports_relate_lookup(self) -> bool: ...
     @property

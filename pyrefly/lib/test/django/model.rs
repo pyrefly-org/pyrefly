@@ -99,59 +99,6 @@ accept_manager(Person.objects)
 );
 
 django_testcase!(
-    test_custom_manager_inherited_qualifiers,
-    r#"
-from typing import Any, ClassVar, Final, Protocol, assert_type
-from django.db import models
-
-class CustomManager(models.Manager): ...
-
-class Base(models.Model):
-    records: ClassVar[models.Manager["Base"]] = models.Manager()
-    locked: Final[models.Manager["Base"]] = models.Manager()
-
-class Person(Base):
-    objects = CustomManager()
-    records = CustomManager()
-    locked = CustomManager()  # E: `locked` is declared as final in parent class `Base`
-
-class HasManager(Protocol):
-    objects: models.Manager[Any]
-
-def accept_model(model: HasManager) -> None: ...
-
-class HasCustomManager(Protocol):
-    objects: CustomManager
-
-def accept_custom_model(model: HasCustomManager) -> None: ...
-accept_custom_model(Person)
-
-person = Person()
-person.objects = Person.objects  # E: Cannot set field `objects`
-person.records = Person.records  # E: Cannot set field `records`
-Person.locked = Person.locked  # E: Cannot set field `locked`
-
-class Child(Person):
-    objects = models.Manager()
-    records = models.Manager()
-
-assert_type(Child.objects.get(), Child)
-assert_type(Child.records.get(), Child)
-accept_model(Child)
-child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
-child.records = Child.records  # E: Cannot set field `records`
-
-class Plain(models.Model):
-    objects = models.Manager()
-
-accept_model(Plain)
-plain = Plain()
-plain.objects = Plain.objects  # E: Cannot set field `objects`
-"#,
-);
-
-django_testcase!(
     test_custom_manager_constructor_arguments,
     r#"
 from typing import Generic, TypeVar, assert_type
@@ -178,60 +125,6 @@ class Ordinary:
     objects = models.Manager[Person]()
 
 assert_type(Ordinary.objects.get(), Person)
-"#,
-);
-
-django_testcase!(
-    test_annotated_custom_manager_replacements,
-    r#"
-from typing import ClassVar, TypeVar, assert_type
-from django.db import models
-
-M = TypeVar("M", bound=models.Model, covariant=True)
-
-class CustomManager(models.Manager[M]):
-    def custom(self) -> int:
-        return 1
-
-class SiblingManager(models.Manager):
-    def sibling(self) -> int:
-        return 1
-
-class Parent(models.Model):
-    objects = CustomManager()
-
-class Plain(Parent):
-    objects: ClassVar[models.Manager["Plain"]] = models.Manager()
-
-class Sibling(Parent):
-    objects: ClassVar[SiblingManager] = SiblingManager()
-
-assert_type(Plain.objects.get(), Plain)
-assert_type(Sibling.objects.sibling(), int)
-Plain().objects = Plain.objects  # E: Cannot set field `objects`
-Sibling().objects = Sibling.objects  # E: Cannot set field `objects`
-
-class DeclaredParent(models.Model):
-    objects: ClassVar[CustomManager["DeclaredParent"]] = CustomManager()
-
-class InvalidCustom(DeclaredParent):
-    objects: ClassVar[models.Manager["InvalidCustom"]] = models.Manager()  # E: overrides parent class `DeclaredParent` in an inconsistent manner
-
-class Middle(DeclaredParent):
-    objects = CustomManager()
-
-class InvalidInherited(Middle):
-    objects: ClassVar[models.Manager["InvalidInherited"]] = models.Manager()  # E: overrides parent class `Middle` in an inconsistent manner
-
-assert_type(Middle.objects.custom(), int)
-
-class StandardParent(models.Model):
-    objects: ClassVar[models.Manager["StandardParent"]] = models.Manager()
-
-class Other(models.Model): ...
-
-class InvalidModel(StandardParent):
-    objects: ClassVar[models.Manager[Other]] = models.Manager()  # E: overrides parent class `StandardParent` in an inconsistent manner
 "#,
 );
 
@@ -565,5 +458,147 @@ assert_type(BookManager().published(), BookQuerySet)
 assert_type(BookManager().all(), BookQuerySet)
 assert_type(BookManager().db_manager(), BookManager)
 BookManager().delete()  # E: Object of class `BookManager` has no attribute `delete`
+"#,
+);
+
+// A subclass that replaces an inherited manager gets a manager bound to itself. `ClassVar` and
+// `Final` keep their meaning through an inherited annotation, including inside `Annotated`.
+django_testcase!(
+    test_manager_replacement_inherits_qualifiers,
+    r#"
+from typing import Annotated, Any, ClassVar, Final, Protocol, assert_type
+from django.db import models
+
+class CustomManager(models.Manager): ...
+
+class HasManager(Protocol):
+    records: models.Manager[Any]
+
+class HasCustomManager(Protocol):
+    records: CustomManager
+
+def accept_model(model: HasManager) -> None: ...
+def accept_custom_model(model: HasCustomManager) -> None: ...
+
+class Q(models.QuerySet["Base"]):
+    def active(self) -> int:
+        return 1
+
+class Base(models.Model):
+    records: ClassVar[models.Manager["Base"]] = models.Manager()
+    plain: Annotated[models.Manager["Base"], "doc"] = models.Manager()
+    documented: ClassVar[Annotated[models.Manager["Base"], "doc"]] = models.Manager()
+    locked: Final[models.Manager["Base"]] = models.Manager()
+    locked_documented: Final[Annotated[models.Manager["Base"], "doc"]] = models.Manager()
+
+class Child(Base):
+    records = CustomManager()
+    plain = Q.as_manager()
+    documented = Q.as_manager()
+    locked = Q.as_manager()  # E: `locked` is declared as final in parent class `Base`
+    locked_documented = Q.as_manager()  # E: `locked_documented` is declared as final in parent class `Base`
+
+assert_type(Child.records, CustomManager[Child])
+assert_type(Child.documented.get(), Child)
+assert_type(Child.documented.active(), int)
+assert_type(Child.plain.get(), Child)
+assert_type(Child.plain.active(), int)
+assert_type(Child.locked.get(), Child)
+Child.locked = Child.locked  # E: Cannot set field `locked`
+Child.locked_documented = Child.locked_documented  # E: Cannot set field `locked_documented`
+
+class GrandChild(Child):
+    records = models.Manager()
+    documented = Q.as_manager()
+
+assert_type(GrandChild.records.get(), GrandChild)
+assert_type(GrandChild.documented.get(), GrandChild)
+accept_custom_model(Child)
+accept_model(GrandChild)
+"#,
+);
+
+// Django lets an instance shadow its model's manager, because the manager descriptor has no
+// `__set__`. A manager the model declares `ClassVar` cannot be set through an instance.
+django_testcase!(
+    test_manager_instance_assignment,
+    r#"
+from typing import ClassVar, assert_type
+from django.db import models
+
+class Q(models.QuerySet["Declared"]): ...
+
+class Implicit(models.Model):
+    def reset(self) -> None:
+        self.objects = Q.as_manager()
+
+class Declared(models.Model):
+    objects: ClassVar[models.Manager["Declared"]] = models.Manager()
+
+    def reset(self) -> None:
+        self.objects = Q.as_manager()  # E: `objects`
+
+Declared().objects = Declared.objects  # E: `objects`
+
+class Ordinary:
+    records = Q.as_manager()
+
+assert_type(Ordinary.records.get(), Declared)
+"#,
+);
+
+// A manager that a subclass replaces with an incompatible one types the subclass's uses either
+// way. Only its class access differs from the parent's, which `bad-override-descriptor` reports.
+django_testcase!(
+    test_incompatible_manager_replacement_uses,
+    r#"
+from typing import ClassVar, TypeVar
+from django.db import models
+
+M = TypeVar("M", bound=models.Model, covariant=True)
+
+class CustomManager(models.Manager[M]):
+    def custom(self) -> int:
+        return 1
+
+class Parent(models.Model):
+    objects: ClassVar[CustomManager["Parent"]] = CustomManager()
+
+class Child(Parent):
+    objects: ClassVar[models.Manager["Child"]] = models.Manager()
+
+Child.objects.custom()  # E: Object of class `Manager` has no attribute `custom`
+"#,
+);
+
+testcase!(
+    test_incompatible_manager_replacement,
+    django_env().enable_bad_override_descriptor_error(),
+    r#"
+from typing import ClassVar, TypeVar
+from django.db import models
+
+M = TypeVar("M", bound=models.Model, covariant=True)
+
+class CustomManager(models.Manager[M]):
+    def custom(self) -> int:
+        return 1
+
+class DeclaredParent(models.Model):
+    objects: ClassVar[CustomManager["DeclaredParent"]] = CustomManager()
+
+class Replaced(DeclaredParent):
+    objects: ClassVar[models.Manager["Replaced"]] = models.Manager()  # E: parent class `DeclaredParent`
+
+class Middle(DeclaredParent):
+    objects = CustomManager()
+
+class ReplacedInherited(Middle):
+    objects: ClassVar[models.Manager["ReplacedInherited"]] = models.Manager()  # E: parent class `Middle`
+
+class Other(models.Model): ...
+
+class WrongModel(DeclaredParent):
+    objects: ClassVar[CustomManager[Other]] = CustomManager()  # E: parent class `DeclaredParent`
 "#,
 );

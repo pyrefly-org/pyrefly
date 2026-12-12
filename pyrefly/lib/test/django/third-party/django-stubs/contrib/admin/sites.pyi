@@ -1,25 +1,25 @@
-from collections.abc import Callable, Iterable
-from typing import Any, TypeAlias, TypeVar
+from collections.abc import Iterable, Sequence
+from typing import Any
 from weakref import WeakSet
 
 from django.apps.config import AppConfig
 from django.contrib.admin.models import LogEntry
-from django.contrib.admin.options import ModelAdmin
-from django.contrib.auth.forms import AuthenticationForm
+from django.contrib.admin.options import ModelAdmin, _ActionCallable
+from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm
 from django.core.checks import CheckMessage
 from django.db.models.base import Model
 from django.db.models.query import QuerySet
 from django.http.request import HttpRequest
-from django.http.response import HttpResponse, HttpResponseBase
+from django.http.response import HttpResponse
 from django.template.response import TemplateResponse
 from django.urls import URLPattern, URLResolver
 from django.utils.functional import LazyObject, _StrOrPromise
+from django.views import _ViewCallableT
+from typing_extensions import TypeVar
 
 all_sites: WeakSet[AdminSite]
 
-_ViewType = TypeVar("_ViewType", bound=Callable[..., HttpResponseBase])
 _ModelT = TypeVar("_ModelT", bound=Model)
-_ActionCallback: TypeAlias = Callable[[ModelAdmin, HttpRequest, QuerySet], TemplateResponse | None]
 
 class AdminSite:
     site_title: _StrOrPromise
@@ -27,6 +27,7 @@ class AdminSite:
     index_title: _StrOrPromise
     site_url: str | None
     login_form: type[AuthenticationForm] | None
+    password_change_form: type[PasswordChangeForm] | None
     index_template: str | None
     app_index_template: str | None
     login_template: str | None
@@ -38,27 +39,27 @@ class AdminSite:
     empty_value_display: str
     final_catch_all_view: bool
     _empty_value_display: str
-    _registry: dict[type[Model], ModelAdmin]
-    _global_actions: dict[str, _ActionCallback]
-    _actions: dict[str, _ActionCallback]
+    _registry: dict[type[Model], ModelAdmin[Any]]
+    _global_actions: dict[str, _ActionCallable[ModelAdmin[Any], Any]]
+    _actions: dict[str, _ActionCallable[ModelAdmin[Any], Any]]
     def __init__(self, name: str = ...) -> None: ...
-    def check(self, app_configs: Iterable[AppConfig] | None) -> list[CheckMessage]: ...
+    def check(self, app_configs: Sequence[AppConfig] | None) -> list[CheckMessage]: ...
     def register(
         self,
-        model_or_iterable: type[Model] | Iterable[type[Model]],
-        admin_class: type[ModelAdmin] | None = ...,
+        model_or_iterable: type[_ModelT] | Iterable[type[_ModelT]],
+        admin_class: type[ModelAdmin[_ModelT]] | None = ...,
         **options: Any,
     ) -> None: ...
     def unregister(self, model_or_iterable: type[Model] | Iterable[type[Model]]) -> None: ...
     def is_registered(self, model: type[Model]) -> bool: ...
     def get_model_admin(self, model: type[_ModelT]) -> ModelAdmin[_ModelT]: ...
-    def add_action(self, action: _ActionCallback, name: str | None = ...) -> None: ...
+    def add_action(self, action: _ActionCallable[ModelAdmin[_ModelT], _ModelT], name: str | None = ...) -> None: ...
     def disable_action(self, name: str) -> None: ...
-    def get_action(self, name: str) -> _ActionCallback: ...
+    def get_action(self, name: str) -> _ActionCallable[ModelAdmin[_ModelT], _ModelT]: ...
     @property
-    def actions(self) -> Iterable[tuple[str, _ActionCallback]]: ...
+    def actions(self) -> Iterable[tuple[str, _ActionCallable[ModelAdmin[_ModelT], _ModelT]]]: ...
     def has_permission(self, request: HttpRequest) -> bool: ...
-    def admin_view(self, view: _ViewType, cacheable: bool = ...) -> _ViewType: ...
+    def admin_view(self, view: _ViewCallableT, cacheable: bool = ...) -> _ViewCallableT: ...
     def get_urls(self) -> list[URLResolver | URLPattern]: ...
     @property
     def urls(self) -> tuple[list[URLResolver | URLPattern], str, str]: ...
@@ -80,6 +81,7 @@ class AdminSite:
     def catch_all_view(self, request: HttpRequest, url: str) -> HttpResponse: ...
     def get_log_entries(self, request: HttpRequest) -> QuerySet[LogEntry]: ...
 
-class DefaultAdminSite(LazyObject): ...
+class DefaultAdminSite(LazyObject[AdminSite]): ...
 
+# site is actually an instance of DefaultAdminSite, but it proxies through to a AdminSite
 site: AdminSite

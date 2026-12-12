@@ -1,12 +1,14 @@
 from collections.abc import Iterator, Mapping, Sequence, Sized
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic
 
 from django.db.models.fields import _ErrorMessagesDict
+from django.db.models.query import _SupportsContains
 from django.forms.forms import BaseForm, Form
 from django.forms.renderers import BaseRenderer
-from django.forms.utils import ErrorList, RenderableFormMixin, _DataT, _FilesT
-from django.forms.widgets import Media, MediaDefiningClass, Widget
+from django.forms.utils import ErrorDict, ErrorList, RenderableFormMixin, _DataT, _FilesT
+from django.forms.widgets import Media, Widget
 from django.utils.functional import cached_property
+from typing_extensions import TypeVar, override
 
 TOTAL_FORM_COUNT: str
 INITIAL_FORM_COUNT: str
@@ -22,10 +24,10 @@ _F = TypeVar("_F", bound=BaseForm)
 
 class ManagementForm(Form):
     cleaned_data: dict[str, int | None]
-    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    @override
     def clean(self) -> dict[str, int | None]: ...
 
-class BaseFormSet(Sized, RenderableFormMixin, Generic[_F]):
+class BaseFormSet(_SupportsContains[_F], Sized, RenderableFormMixin, Generic[_F]):
     form: type[_F]
     extra: int
     can_order: bool
@@ -45,8 +47,8 @@ class BaseFormSet(Sized, RenderableFormMixin, Generic[_F]):
     initial: Sequence[Mapping[str, Any]] | None
     form_kwargs: dict[str, Any]
     error_class: type[ErrorList]
-    deletion_widget: MediaDefiningClass
-    ordering_widget: MediaDefiningClass
+    deletion_widget: type[Widget]
+    ordering_widget: type[Widget]
     default_error_messages: ClassVar[_ErrorMessagesDict]
     template_name_div: str
     template_name_p: str
@@ -62,11 +64,10 @@ class BaseFormSet(Sized, RenderableFormMixin, Generic[_F]):
         error_class: type[ErrorList] = ...,
         form_kwargs: dict[str, Any] | None = None,
         error_messages: Mapping[str, str] | None = None,
-        form_renderer: BaseRenderer = ...,
-        renderer: BaseRenderer = ...,
     ) -> None: ...
     def __iter__(self) -> Iterator[_F]: ...
     def __getitem__(self, index: int) -> _F: ...
+    @override
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
     @cached_property
@@ -96,7 +97,7 @@ class BaseFormSet(Sized, RenderableFormMixin, Generic[_F]):
     def get_ordering_widget(cls) -> type[Widget]: ...
     def non_form_errors(self) -> ErrorList: ...
     @property
-    def errors(self) -> list[ErrorList]: ...
+    def errors(self) -> list[ErrorDict]: ...
     def total_error_count(self) -> int: ...
     def is_valid(self) -> bool: ...
     def full_clean(self) -> None: ...
@@ -109,6 +110,8 @@ class BaseFormSet(Sized, RenderableFormMixin, Generic[_F]):
     def media(self) -> Media: ...
     @property
     def template_name(self) -> str: ...
+    @override
+    def get_context(self) -> dict[str, Any]: ...
 
 def formset_factory(
     form: type[_F],
@@ -122,7 +125,8 @@ def formset_factory(
     validate_min: bool = False,
     absolute_max: int | None = None,
     can_delete_extra: bool = True,
+    renderer: BaseRenderer | None = None,
 ) -> type[BaseFormSet[_F]]: ...
 def all_valid(formsets: Sequence[BaseFormSet[_F]]) -> bool: ...
 
-__all__ = ("BaseFormSet", "formset_factory", "all_valid")
+__all__ = ("BaseFormSet", "all_valid", "formset_factory")

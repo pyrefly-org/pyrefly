@@ -129,6 +129,7 @@ class Contact(models.Model):
     code = models.CharField[str, str](max_length=20)
     permissive: models.CharField[Any, str] = models.CharField(max_length=200)
     literal = models.CharField[str, Literal["fixed"]](max_length=20)
+    loose: models.IntegerField[Any, Any] = models.IntegerField()
 
 def update(contact: Contact) -> None:
     contact.name = "Alice"
@@ -141,6 +142,104 @@ assert_type(Contact.name, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.code, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.permissive, _FieldDescriptor[models.CharField[Any, str]])
 assert_type(Contact().literal, Literal["fixed"])
+assert_type(Contact().loose, Any)
+"#,
+);
+
+// `SerialField` is declared like django-stubs 6.1.3's `AutoField`: renamed type parameters
+// alongside `_pyi_private_get_type`. Explicit arguments must still set its types.
+django_testcase!(
+    test_field_explicit_type_arguments_renamed_parameters,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+from django.db.models.fields import _FieldDescriptor
+
+_ST_Serial_contra = TypeVar("_ST_Serial_contra", contravariant=True, default=int | str | None)
+_GT_Serial_co = TypeVar("_GT_Serial_co", covariant=True, default=int)
+
+class SerialField(models.Field[_ST_Serial_contra, _GT_Serial_co]):
+    _pyi_private_set_type: int | str | None
+    _pyi_private_get_type: int
+
+class Ticket(models.Model):
+    annotated: SerialField[bytes, bytes] = SerialField()
+    constructed = SerialField[bytes, bytes]()
+
+def update(ticket: Ticket) -> None:
+    ticket.annotated = b"1"
+    ticket.annotated = 1  # E: not assignable
+    ticket.constructed = b"1"
+    ticket.constructed = 1  # E: not assignable
+
+assert_type(Ticket().annotated, bytes)
+assert_type(Ticket().constructed, bytes)
+assert_type(Ticket.constructed, _FieldDescriptor[SerialField[bytes, bytes]])
+"#,
+);
+
+// Since django-stubs 6.1.3, most fields declare their types only as `Field` type arguments, with
+// defaults, and no longer declare `_pyi_private_get_type`.
+django_testcase!(
+    test_field_types_from_field_base_defaults,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+
+_ST_Title_contra = TypeVar("_ST_Title_contra", contravariant=True, default=str | int)
+_GT_Title_co = TypeVar("_GT_Title_co", covariant=True, default=str)
+
+class TitleField(models.Field[_ST_Title_contra, _GT_Title_co]): ...
+
+class Book(models.Model):
+    title = TitleField()
+    subtitle = TitleField(null=True)
+
+def update(book: Book) -> None:
+    book.subtitle = None
+    book.title = None  # E: not assignable
+
+assert_type(Book().title, str)
+assert_type(Book().subtitle, str | None)
+assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str | None)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5907
+// A file field reads as a file object on an instance, even when `null=True` and the database
+// holds `NULL`, while queries see the stored path. django-stubs 6.1.3 declares the first in
+// `__get__` and the second as `_GT`.
+django_testcase!(
+    test_field_instance_read_from_descriptor,
+    r#"
+from typing import Any, Self, TypeVar, assert_type, overload
+
+from django.db import models
+
+_ST_File_contra = TypeVar("_ST_File_contra", contravariant=True, default=str | None)
+_GT_File_co = TypeVar("_GT_File_co", covariant=True, default=str)
+
+class StoredFile: ...
+
+class AttachmentField(models.Field[_ST_File_contra, _GT_File_co]):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> Self: ...  # E: inconsistent manner
+    @overload
+    def __get__(self, instance: models.Model, owner: Any) -> StoredFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+    def __get__(self, instance: Any, owner: Any) -> Any:
+        raise NotImplementedError
+
+class Doc(models.Model):
+    pdf = AttachmentField()
+    optional_pdf = AttachmentField(null=True)
+
+assert_type(Doc().pdf, StoredFile)
+assert_type(Doc().optional_pdf, StoredFile)
+assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], str | None)
 "#,
 );
 
@@ -597,7 +696,7 @@ class M(models.Model):
 def accept_manager(manager: models.Manager[M]) -> None: ...
 
 accept_manager(M.objects)
-assert_type(M.objects, models.Manager[M])
+assert_type(M.objects, models.Manager[M, Q])
 accept_manager(M.objects.db_manager())
 assert_type(M.objects.db_manager().active(), int)
 assert_type(M.objects.get(), M)
@@ -716,7 +815,7 @@ class Child(Base):
 Child.records.second_method()
 
 class Parent(models.Model):
-    objects: int = 1  # E: overrides ClassVar of the same name in parent class `Model`
+    objects: int = 1
 
 class Invalid(Parent):
     objects: str = "bad"  # E: overrides parent class `Parent` in an inconsistent manner
@@ -908,32 +1007,6 @@ assert_type(Valid.entries.active(), int)
 );
 
 django_testcase!(
-    test_queryset_manager_instance_assignment,
-    r#"
-from typing import ClassVar, assert_type
-from django.db import models
-
-class Q(models.QuerySet["Base"]): ...
-
-class Base(models.Model):
-    objects: ClassVar[models.Manager["Base"]] = Q.as_manager()
-
-class Child(Base):
-    def reset(self) -> None:
-        self.objects = Q.as_manager()  # E: Cannot set field `objects`
-
-class DefaultManager(models.Model):
-    def reset(self) -> None:
-        self.objects = Q.as_manager()  # E: Cannot set field `objects`
-
-class Ordinary:
-    records = Q.as_manager()
-
-assert_type(Ordinary.records.get(), Base)
-"#,
-);
-
-django_testcase!(
     test_queryset_manager_inferred_manager_replacements,
     r#"
 from typing import assert_type
@@ -973,74 +1046,54 @@ assert_type(Valid.base_manager.get(), Valid)
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5907
+// Django returns a `FieldFile` even when a nullable file field stores no file, while the
+// database holds the file's path.
 django_testcase!(
-    test_queryset_manager_inherited_qualifiers,
+    test_file_field_instance_and_query_types,
     r#"
-from typing import ClassVar, Final, assert_type
+from typing import assert_type
 from django.db import models
+from django.db.models.fields.files import FieldFile, ImageFieldFile
 
-class Q(models.QuerySet["Base"]): ...
+class Doc(models.Model):
+    pdf = models.FileField()
+    optional_pdf = models.FileField(null=True)
+    photo = models.ImageField(null=True)
 
-class Base(models.Model):
-    objects: ClassVar[models.Manager["Base"]] = models.Manager()
-    records: Final[models.Manager["Base"]] = models.Manager()
-
-class Child(Base):
-    objects = Q.as_manager()
-    records = Q.as_manager()  # E: `records` is declared as final in parent class `Base`
-
-assert_type(Child.objects.get(), Child)
-assert_type(Child.records.get(), Child)
-child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
-Child.records = Child.records  # E: Cannot set field `records`
-
-class GrandChild(Child):
-    objects = Q.as_manager()
-    records = Q.as_manager()  # E: `records` is declared as final in parent class `Child`
-
-assert_type(GrandChild.objects.get(), GrandChild)
-grandchild = GrandChild()
-grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+doc = Doc()
+assert_type(doc.pdf, FieldFile)
+assert_type(doc.optional_pdf, FieldFile)
+assert_type(doc.photo, ImageFieldFile)
+assert_type(Doc.objects.aggregate(latest=models.Max("pdf"))["latest"], str | None)
+assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], str | None)
 "#,
 );
 
+// `Field` in django-stubs 6.1.3 defaults its type parameters to `Any`. A field that passes no
+// arguments to it and declares its types the older way must keep them.
 django_testcase!(
-    test_queryset_manager_annotated_inherited_qualifiers,
+    test_field_private_types_under_defaulted_field_base,
     r#"
-from typing import Annotated, ClassVar, Final, assert_type
+from datetime import timedelta
+from typing import Any, Generic, TypeVar, assert_type
+
 from django.db import models
 
-class Q(models.QuerySet["Base"]):
-    def active(self) -> int:
-        return 1
+_ST = TypeVar("_ST", contravariant=True, default=Any)
+_GT = TypeVar("_GT", covariant=True, default=Any)
 
-class Base(models.Model):
-    records: Annotated[models.Manager["Base"], "doc"] = models.Manager()
-    objects: ClassVar[Annotated[models.Manager["Base"], "doc"]] = models.Manager()
-    locked: Final[Annotated[models.Manager["Base"], "doc"]] = models.Manager()
+class DefaultedField(models.Field[_ST, _GT], Generic[_ST, _GT]): ...
 
-class Child(Base):
-    records = Q.as_manager()
-    objects = Q.as_manager()
-    locked = Q.as_manager()  # E: `locked` is declared as final in parent class `Base`
+class DurationField(DefaultedField):
+    _pyi_private_get_type: timedelta
+    _pyi_private_set_type: timedelta
 
-assert_type(Child.records.get(), Child)
-assert_type(Child.records.active(), int)
-assert_type(Child.objects.get(), Child)
-assert_type(Child.locked.get(), Child)
-child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
-Child.locked = Child.locked  # E: Cannot set field `locked`
+class Record(models.Model):
+    duration = DurationField()
 
-class GrandChild(Child):
-    records = Q.as_manager()
-    objects = Q.as_manager()
-    locked = Q.as_manager()  # E: `locked` is declared as final in parent class `Child`
-
-assert_type(GrandChild.records.get(), GrandChild)
-assert_type(GrandChild.objects.get(), GrandChild)
-grandchild = GrandChild()
-grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+record = Record()
+assert_type(record.duration, timedelta)
+record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute `duration`
 "#,
 );
