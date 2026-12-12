@@ -615,7 +615,18 @@ impl<'a> CallArg<'a> {
                         },
                     ] = iterables.as_slice()
                     {
-                        (prefix.clone(), middle.clone(), suffix.clone())
+                        // Iteration widens a `*Ts` middle to `object`. Keep `Ts` here so that
+                        // `tuple[str, *Ts]` can match a `*args: *tuple[str, *Ts]` parameter.
+                        let middle = match &ty {
+                            Type::Tuple(Tuple::Unpacked(unpacked))
+                                if let Type::Quantified(q) = unpacked.parts().1
+                                    && q.is_type_var_tuple() =>
+                            {
+                                solver.heap.mk_element_of_type_var_tuple((**q).clone())
+                            }
+                            _ => middle.clone(),
+                        };
+                        (prefix.clone(), middle, suffix.clone())
                     } else {
                         (Vec::new(), solver.get_produced_type(iterables), Vec::new())
                     };

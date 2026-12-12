@@ -197,6 +197,33 @@ class A:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5808
+testcase!(
+    test_type_var_tuple_unpack_quantified_with_fixed_ends,
+    r#"
+from typing import Callable, Generic, TypeVarTuple
+
+Ts = TypeVarTuple("Ts")
+
+class Item(Generic[*Ts]):
+    func: Callable[[str, *Ts], None]
+    args: tuple[str, *Ts]
+
+    def resolve(self) -> None:
+        self.func(*self.args)
+
+def prefix(f: Callable[[str, *Ts], None], t: tuple[str, *Ts]) -> None:
+    f(*t)
+    f("x", *t)  # E: Unpacked argument `tuple[Literal['x'], str, *Ts]` is not assignable to varargs type `tuple[str, *Ts]`
+
+def suffix(f: Callable[[*Ts, int], None], t: tuple[*Ts, int]) -> None:
+    f(*t)
+
+def wrong_prefix(f: Callable[[int, *Ts], None], t: tuple[str, *Ts]) -> None:
+    f(*t)  # E: Unpacked argument `tuple[str, *Ts]` is not assignable to varargs type `tuple[int, *Ts]`
+"#,
+);
+
 testcase!(
     test_type_var_tuple_unpack_quantified,
     r#"
