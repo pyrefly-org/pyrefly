@@ -70,3 +70,69 @@ book.authors.set([author_id])
 book.authors.add(42)  # E: Argument `Literal[42]` is not assignable to parameter `*objs` with type `Author | UUID`
 "#,
 );
+
+django_testcase!(
+    test_auto_created_through_model_fields,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Author(models.Model): ...
+
+class Book(models.Model):
+    authors = models.ManyToManyField(Author)
+
+row = Book.authors.through.objects.get()
+assert_type(row.book, Book)
+assert_type(row.book_id, int)
+assert_type(row.author, Author)
+assert_type(row.author_id, int)
+assert_type(row.id, int)
+assert_type(row.pk, int)
+row.bok_id  # E: Object of class `Model` has no attribute `bok_id`
+
+instance_row = Book().authors.through.objects.get()
+assert_type(instance_row.book_id, int)
+
+reverse_row = Author.books.through.objects.get()
+assert_type(reverse_row.book_id, int)
+assert_type(reverse_row.author_id, int)
+"#,
+);
+
+django_testcase!(
+    test_explicit_through_model,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Author(models.Model): ...
+class Membership(models.Model):
+    book = models.ForeignKey("Book", on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class Book(models.Model):
+    authors = models.ManyToManyField(Author, through=Membership)
+
+row = Book.authors.through.objects.get()
+assert_type(row, Membership)
+assert_type(row.book_id, int)
+row.bok_id  # E: Object of class `Membership` has no attribute `bok_id`
+"#,
+);
+
+django_testcase!(
+    test_self_many_to_many_through_model_fields,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Person(models.Model):
+    friends = models.ManyToManyField("self", symmetrical=False)
+
+row = Person.friends.through.objects.get()
+assert_type(row.from_person_id, int)
+assert_type(row.to_person_id, int)
+row.from_person_bogus_id  # E: Object of class `Model` has no attribute `from_person_bogus_id`
+"#,
+);
