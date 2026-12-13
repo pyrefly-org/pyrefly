@@ -1,3 +1,4 @@
+DISABLE_AUTOUPDATER=1 DISABLE_UPGRADE_COMMAND=1 fcc-claude
 # Pyrefly: A fast type checker and language server for Python with powerful IDE features
 
 [![pyrefly](https://img.shields.io/endpoint?url=https://pyrefly.org/badge.json)](https://github.com/pyrefly-org/pyrefly)
