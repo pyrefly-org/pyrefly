@@ -1513,6 +1513,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     |callable| callable,
                 )
             }
+            // A single tuple or bare variable needs no branch selection. In dict([...]),
+            // snapshotting either hint for each pair copies all previously collected bounds.
+            Expr::Tuple(x)
+                if hint.is_some_and(|h| matches!(h.types(), [Type::Tuple(_) | Type::Var(_)])) =>
+            {
+                self.tuple_infer(x, hint, errors)
+            }
             Expr::Tuple(x) => self.infer_with_decomposed_hint(
                 hint,
                 errors,
