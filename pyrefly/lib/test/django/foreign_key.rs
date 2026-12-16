@@ -160,6 +160,24 @@ assert_type(article.reporter_id, int | None)
 );
 
 django_testcase!(
+    test_foreign_key_annotated_without_arguments,
+    r#"
+from typing import assert_type
+
+from django.db import models
+
+class Reporter(models.Model): ...
+
+class Article(models.Model):
+    reporter: models.ForeignKey = models.ForeignKey(Reporter, on_delete=models.CASCADE)
+
+article = Article()
+assert_type(article.reporter, Reporter)
+assert_type(article.reporter_id, int)
+"#,
+);
+
+django_testcase!(
     test_foreign_key_string_literal,
     r#"
 from typing import assert_type

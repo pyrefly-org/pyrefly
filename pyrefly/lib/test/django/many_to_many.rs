@@ -70,3 +70,62 @@ book.authors.set([author_id])
 book.authors.add(42)  # E: Argument `Literal[42]` is not assignable to parameter `*objs` with type `Author | UUID`
 "#,
 );
+
+django_testcase!(
+    test_through_model,
+    r#"
+from typing import assert_type
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager, ManyToManyDescriptor
+
+class Author(models.Model): ...
+
+class Editorship(models.Model):
+    book = models.ForeignKey("Book", on_delete=models.CASCADE)
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class Book(models.Model):
+    authors = models.ManyToManyField(Author, through="Authorship", related_name="books")
+    editors = models.ManyToManyField(Author, through=Editorship, related_name="edited")
+    reviewers = models.ManyToManyField(Author, through="reviews.Review", related_name="+")
+
+class Authorship(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+assert_type(Book().authors, ManyRelatedManager[Author, Authorship])
+assert_type(Book().authors.through, type[Authorship])
+assert_type(Book().editors, ManyRelatedManager[Author, Editorship])
+assert_type(Author().books, ManyRelatedManager[Book, Authorship])
+assert_type(Author().edited, ManyRelatedManager[Book, Editorship])
+# The descriptor that class access returns also names both models, from strings too.
+assert_type(Book.authors, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book.editors, ManyToManyDescriptor[Author, Editorship])
+assert_type(Book.authors.through, type[Authorship])
+# A through model that is not in scope falls back to `Model`.
+assert_type(Book().reviewers, ManyRelatedManager[Author])
+"#,
+);
+
+// A target named by a string is resolved for class access as well as for instances.
+django_testcase!(
+    test_string_target,
+    r#"
+from typing import assert_type
+
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager, ManyToManyDescriptor
+
+class Book(models.Model):
+    authors = models.ManyToManyField("Author", through="Authorship")
+
+class Author(models.Model): ...
+
+class Authorship(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+assert_type(Book.authors, ManyToManyDescriptor[Author, Authorship])
+assert_type(Book().authors, ManyRelatedManager[Author, Authorship])
+"#,
+);
