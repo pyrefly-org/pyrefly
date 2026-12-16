@@ -806,6 +806,10 @@ def any_rhs(x: int, y: Any) -> None:
     if x is y:
         assert_type(x, int)
 
+def unknown_rhs(x: int, y) -> None:
+    if x is y:
+        assert_type(x, int)
+
 def any_lhs(x: int, y: Any) -> None:
     if y is x:
         assert_type(y, int)
