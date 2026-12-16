@@ -1,4 +1,4 @@
-from collections.abc import Callable, Collection, Sequence, Sized
+from collections.abc import Callable, Collection, Container, Sequence, Sized
 from decimal import Decimal
 from re import Pattern, RegexFlag
 from typing import Any, TypeAlias
@@ -6,12 +6,13 @@ from typing import Any, TypeAlias
 from django.core.files.base import File
 from django.utils.deconstruct import _Deconstructible
 from django.utils.functional import _StrOrPromise
+from typing_extensions import override
 
 EMPTY_VALUES: Any
 
 _Regex: TypeAlias = str | Pattern[str]
 
-_ValidatorCallable: TypeAlias = Callable[[Any], None]  # noqa: PYI047
+_ValidatorCallable: TypeAlias = Callable[[Any], None]
 
 class RegexValidator(_Deconstructible):
     regex: _Regex  # Pattern[str] on instance, but may be str on class definition
@@ -41,12 +42,12 @@ class DomainNameValidator(RegexValidator):
     max_length: int
 
     def __init__(self, *, accept_idna: bool = True, **kwargs: Any) -> None: ...
+    @override
     def __call__(self, value: Any) -> None: ...
 
 validate_domain_name: DomainNameValidator
 
 class URLValidator(RegexValidator):
-    ul: str
     ipv4_re: str
     ipv6_re: str
     hostname_re: str
@@ -56,7 +57,8 @@ class URLValidator(RegexValidator):
     schemes: Sequence[str]
     unsafe_chars: frozenset[str]
     max_length: int
-    def __init__(self, schemes: Sequence[str] | None = None, **kwargs: Any) -> None: ...
+    def __init__(self, schemes: Container[str] | None = None, **kwargs: Any) -> None: ...
+    @override
     def __call__(self, value: Any) -> None: ...
 
 integer_validator: RegexValidator
@@ -81,6 +83,7 @@ class EmailValidator(_Deconstructible):
     ) -> None: ...
     def __call__(self, value: str | None) -> None: ...
     def validate_domain_part(self, domain_part: str) -> bool: ...
+    @override
     def __eq__(self, other: object) -> bool: ...
 
 validate_email: EmailValidator
@@ -93,10 +96,9 @@ def validate_ipv4_address(value: str) -> None: ...
 def validate_ipv6_address(value: str) -> None: ...
 def validate_ipv46_address(value: str) -> None: ...
 
-_IPValidator: TypeAlias = tuple[list[Callable[[Any], None]], str]
-ip_address_validator_map: dict[str, _IPValidator]
+ip_address_validator_map: dict[str, list[_ValidatorCallable]]
 
-def ip_address_validators(protocol: str, unpack_ipv4: bool) -> _IPValidator: ...
+def ip_address_validators(protocol: str, unpack_ipv4: bool) -> list[_ValidatorCallable]: ...
 def int_list_validator(
     sep: str = ",", message: _StrOrPromise | None = None, code: str = "invalid", allow_negative: bool = False
 ) -> RegexValidator: ...
@@ -111,6 +113,7 @@ class BaseValidator(_Deconstructible):
     def __call__(self, value: Any) -> None: ...
     def compare(self, a: Any, b: Any) -> bool: ...
     def clean(self, x: Any) -> Any: ...
+    @override
     def __eq__(self, other: object) -> bool: ...
 
 class MaxValueValidator(BaseValidator): ...
@@ -123,17 +126,20 @@ class StepValueValidator(BaseValidator):
     ) -> None: ...
 
 class MinLengthValidator(BaseValidator):
+    @override
     def clean(self, x: Sized) -> int: ...
 
 class MaxLengthValidator(BaseValidator):
+    @override
     def clean(self, x: Sized) -> int: ...
 
 class DecimalValidator(_Deconstructible):
-    messages: dict[str, str]
+    messages: dict[str, _StrOrPromise]
     max_digits: int | None
     decimal_places: int | None
     def __init__(self, max_digits: int | None, decimal_places: int | None) -> None: ...
     def __call__(self, value: Decimal) -> None: ...
+    @override
     def __eq__(self, other: object) -> bool: ...
 
 class FileExtensionValidator(_Deconstructible):
@@ -146,10 +152,10 @@ class FileExtensionValidator(_Deconstructible):
         message: _StrOrPromise | None = None,
         code: str | None = None,
     ) -> None: ...
-    def __call__(self, value: File) -> None: ...
+    def __call__(self, value: File[Any]) -> None: ...
 
 def get_available_image_extensions() -> Sequence[str]: ...
-def validate_image_file_extension(value: File) -> None: ...
+def validate_image_file_extension(value: File[Any]) -> None: ...
 
 class ProhibitNullCharactersValidator(_Deconstructible):
     message: _StrOrPromise

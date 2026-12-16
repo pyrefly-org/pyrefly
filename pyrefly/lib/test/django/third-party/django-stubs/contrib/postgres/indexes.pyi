@@ -8,10 +8,13 @@ from django.db.models.expressions import BaseExpression, Combinable
 from django.db.models.query_utils import Q
 from django.utils.datastructures import _ListOrTuple
 from django.utils.functional import cached_property
+from typing_extensions import override
 
 class PostgresIndex(Index):
+    @override
     @cached_property
     def max_name_length(self) -> int: ...  # type: ignore[override]
+    @override
     def create_sql(
         self, model: type[Model], schema_editor: BaseDatabaseSchemaEditor, using: str = "", **kwargs: Any
     ) -> Statement: ...
@@ -21,7 +24,7 @@ class PostgresIndex(Index):
 class BloomIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         length: int | None = None,
         columns: _ListOrTuple[int] = (),
         fields: Sequence[str] = ...,
@@ -35,7 +38,7 @@ class BloomIndex(PostgresIndex):
 class BrinIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         autosummarize: bool | None = None,
         pages_per_range: int | None = None,
         fields: Sequence[str] = ...,
@@ -49,7 +52,7 @@ class BrinIndex(PostgresIndex):
 class BTreeIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         fillfactor: int | None = None,
         deduplicate_items: bool | None = None,
         fields: Sequence[str] = ...,
@@ -63,7 +66,7 @@ class BTreeIndex(PostgresIndex):
 class GinIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         fastupdate: bool | None = None,
         gin_pending_list_limit: int | None = None,
         fields: Sequence[str] = ...,
@@ -77,7 +80,7 @@ class GinIndex(PostgresIndex):
 class GistIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         buffering: bool | None = None,
         fillfactor: int | None = None,
         fields: Sequence[str] = ...,
@@ -91,7 +94,7 @@ class GistIndex(PostgresIndex):
 class HashIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         fillfactor: int | None = None,
         fields: Sequence[str] = ...,
         name: str | None = ...,
@@ -104,7 +107,7 @@ class HashIndex(PostgresIndex):
 class SpGistIndex(PostgresIndex):
     def __init__(
         self,
-        *expressions: BaseExpression | Combinable | str,
+        *expressions: BaseExpression | Combinable | Q | str,
         fillfactor: int | None = None,
         fields: Sequence[str] = ...,
         name: str | None = ...,
@@ -121,4 +124,4 @@ class OpClass(Func):
         name: str,
     ) -> None: ...
 
-__all__ = ["BloomIndex", "BrinIndex", "BTreeIndex", "GinIndex", "GistIndex", "HashIndex", "SpGistIndex"]
+__all__ = ["BTreeIndex", "BloomIndex", "BrinIndex", "GinIndex", "GistIndex", "HashIndex", "SpGistIndex"]

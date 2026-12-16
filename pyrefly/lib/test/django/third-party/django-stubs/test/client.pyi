@@ -4,9 +4,10 @@ from http.cookies import SimpleCookie
 from io import BytesIO, IOBase
 from json import JSONEncoder
 from re import Pattern
-from types import TracebackType
-from typing import Any, Generic, Literal, NoReturn, TypeAlias, TypedDict, TypeVar, type_check_only
+from typing import Any, Generic, Literal, TypeAlias, TypedDict, type_check_only
+from wsgiref.types import WSGIEnvironment
 
+from _typeshed import ExcInfo
 from asgiref.typing import ASGIVersions
 from django.contrib.auth.models import _User
 from django.contrib.sessions.backends.base import SessionBase
@@ -19,6 +20,7 @@ from django.template.base import Template
 from django.test.utils import ContextList
 from django.urls import ResolverMatch
 from django.utils.functional import _StrOrPromise, cached_property
+from typing_extensions import TypeVar, override
 
 BOUNDARY: str
 MULTIPART_CONTENT: str
@@ -35,15 +37,20 @@ class FakePayload(IOBase):
     read_started: bool
     def __init__(self, initial_bytes: bytes | str | None = ...) -> None: ...
     def __len__(self) -> int: ...
+    @override
     def read(self, size: int = ..., /) -> bytes: ...
+    @override
     def readline(self, size: int | None = ..., /) -> bytes: ...
+    @override
     def write(self, content: bytes | str, /) -> None: ...
 
 _T = TypeVar("_T")
+_ResponseT = TypeVar("_ResponseT", bound=HttpResponseBase)
 
 def closing_iterator_wrapper(iterable: Iterable[_T], close: Callable[[], Any]) -> Iterator[_T]: ...
 async def aclosing_iterator_wrapper(iterable: AsyncIterable[_T], close: Callable[[], Any]) -> AsyncIterator[_T]: ...
-def conditional_content_removal(request: HttpRequest, response: HttpResponseBase) -> HttpResponseBase: ...
+def conditional_content_removal(request: HttpRequest, response: _ResponseT) -> _ResponseT: ...
+
 @type_check_only
 class _WSGIResponse(HttpResponseBase):
     wsgi_request: WSGIRequest
@@ -55,7 +62,7 @@ class _ASGIResponse(HttpResponseBase):
 class ClientHandler(BaseHandler):
     enforce_csrf_checks: bool
     def __init__(self, enforce_csrf_checks: bool = ..., *args: Any, **kwargs: Any) -> None: ...
-    def __call__(self, environ: dict[str, Any]) -> _WSGIResponse: ...
+    def __call__(self, environ: WSGIEnvironment) -> _WSGIResponse: ...
 
 class AsyncClientHandler(BaseHandler):
     enforce_csrf_checks: bool
@@ -81,7 +88,7 @@ class _RequestFactory(Generic[_T]):
         self,
         *,
         json_encoder: type[JSONEncoder] = ...,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **defaults: Any,
     ) -> None: ...
@@ -92,7 +99,7 @@ class _RequestFactory(Generic[_T]):
         data: _GetDataType = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -103,7 +110,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -113,7 +120,7 @@ class _RequestFactory(Generic[_T]):
         data: Any = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -122,7 +129,7 @@ class _RequestFactory(Generic[_T]):
         path: _StrOrPromise,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -133,7 +140,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -144,7 +151,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -155,7 +162,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -166,7 +173,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -178,7 +185,7 @@ class _RequestFactory(Generic[_T]):
         content_type: str | None = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _T: ...
@@ -253,8 +260,8 @@ class _MonkeyPatchedASGIResponse(_ASGIResponse):
     redirect_chain: list[tuple[str, int]]
 
 class ClientMixin:
-    def store_exc_info(self, **kwargs: Any) -> None: ...
-    def check_exception(self, response: HttpResponseBase) -> NoReturn: ...
+    def store_exc_info(self, **kwargs: object) -> None: ...
+    def check_exception(self, response: HttpResponseBase) -> None: ...
     @property
     def session(self) -> SessionBase: ...
     async def asession(self) -> SessionBase: ...
@@ -268,19 +275,21 @@ class ClientMixin:
 class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
     handler: ClientHandler
     raise_request_exception: bool
-    exc_info: tuple[type[BaseException], BaseException, TracebackType] | None
+    exc_info: ExcInfo | None
     extra: dict[str, Any] | None
-    headers: dict[str, Any]
+    headers: Mapping[str, str] | None
     def __init__(
         self,
         enforce_csrf_checks: bool = ...,
         raise_request_exception: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **defaults: Any,
     ) -> None: ...
+    @override
     def request(self, **request: Any) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def get(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -288,10 +297,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def post(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -300,10 +310,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def head(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -311,10 +322,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def options(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -323,10 +335,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def put(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -335,10 +348,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def patch(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -347,10 +361,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def delete(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -359,10 +374,11 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
+    @override
     def trace(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -370,7 +386,7 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedWSGIResponse: ...
@@ -378,19 +394,21 @@ class Client(ClientMixin, _RequestFactory[_MonkeyPatchedWSGIResponse]):
 class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGIResponse]]):
     handler: AsyncClientHandler
     raise_request_exception: bool
-    exc_info: Any
+    exc_info: ExcInfo | None
     extra: dict[str, Any] | None
-    headers: dict[str, Any]
+    headers: Mapping[str, str] | None
     def __init__(
         self,
         enforce_csrf_checks: bool = ...,
         raise_request_exception: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **defaults: Any,
     ) -> None: ...
+    @override
     async def request(self, **request: Any) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def get(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -398,10 +416,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def post(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -410,10 +429,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def head(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -421,10 +441,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def options(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -433,10 +454,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def put(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -445,10 +467,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def patch(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -457,10 +480,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def delete(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -469,10 +493,11 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...
+    @override
     async def trace(  # type: ignore[override]
         self,
         path: _StrOrPromise,
@@ -480,7 +505,7 @@ class AsyncClient(ClientMixin, _AsyncRequestFactory[Awaitable[_MonkeyPatchedASGI
         follow: bool = ...,
         secure: bool = ...,
         *,
-        headers: Mapping[str, Any] | None = ...,
+        headers: Mapping[str, str] | None = ...,
         query_params: Mapping[Any, Any] | None = ...,
         **extra: Any,
     ) -> _MonkeyPatchedASGIResponse: ...

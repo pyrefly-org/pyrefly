@@ -1,8 +1,10 @@
 from enum import IntEnum
-from typing import Any, AnyStr, cast
+from typing import Any, AnyStr, Self, cast
 
 from django.contrib.gis.gdal.base import GDALBase
-from typing_extensions import Self
+
+papsz_options: list[bytes | None]
+PAPSZ_OPTIONS: Any
 
 class AxisOrder(IntEnum):
     TRADITIONAL = cast(int, ...)
@@ -58,9 +60,13 @@ class SpatialReference(GDALBase):
     @property
     def wkt(self) -> str: ...
     @property
+    def pretty_wkt(self) -> str: ...
+    @property
     def proj(self) -> str: ...
     @property
     def proj4(self) -> str: ...
+    @property
+    def xml(self) -> str: ...
 
 class CoordTransform(GDALBase):
     destructor: Any

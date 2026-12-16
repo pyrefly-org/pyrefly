@@ -159,6 +159,27 @@ assert_type(article.reporter_id, int | None)
 "#,
 );
 
+// A bare annotation takes the stubs' default type arguments, which are `Any` in
+// django-stubs 6.1.3, so the target model and its `<fk>_id` attribute are lost.
+django_testcase!(
+    bug = "A bare ForeignKey annotation reads Any instead of the target model",
+    test_foreign_key_annotated_without_arguments,
+    r#"
+from typing import Any, assert_type
+
+from django.db import models
+
+class Reporter(models.Model): ...
+
+class Article(models.Model):
+    reporter: models.ForeignKey = models.ForeignKey(Reporter, on_delete=models.CASCADE)
+
+article = Article()
+assert_type(article.reporter, Any)
+article.reporter_id  # E: Object of class `Article` has no attribute `reporter_id`
+"#,
+);
+
 django_testcase!(
     test_foreign_key_string_literal,
     r#"
