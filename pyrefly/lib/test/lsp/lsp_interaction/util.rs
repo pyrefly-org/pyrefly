@@ -15,8 +15,10 @@ use lsp_types::Definition;
 use lsp_types::DefinitionResponse;
 use lsp_types::Location;
 use lsp_types::TypeDefinitionResponse;
+use pyrefly_lsp_test::object_model::InitializeSettings;
 use pyrefly_lsp_test::object_model::RecordedTelemetryEvent;
 use pyrefly_util::telemetry::TelemetryEventKind;
+use serde_json::json;
 
 use crate::module::bundled::BundledStub;
 use crate::module::typeshed::typeshed;
@@ -155,5 +157,27 @@ pub(crate) fn wait_for_disk_invalidation(telemetry_events: &Receiver<Arc<Recorde
             );
             return;
         }
+    }
+}
+
+/// Waits until the server has applied a file watcher event.
+pub(crate) fn wait_for_watcher_invalidation(
+    telemetry_events: &Receiver<Arc<RecordedTelemetryEvent>>,
+) {
+    while !matches!(
+        telemetry_events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the server should apply the file watcher event within 30 seconds")
+            .event
+            .kind,
+        TelemetryEventKind::InvalidateFind
+    ) {}
+}
+
+/// Settings that turn on the replacement-free `State` for IDE requests.
+pub(crate) fn ide_types_for_replaced_imports() -> InitializeSettings {
+    InitializeSettings {
+        initialization_options: Some(json!({"ideTypesForReplacedImports": true})),
+        ..Default::default()
     }
 }

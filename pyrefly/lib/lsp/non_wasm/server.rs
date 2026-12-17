@@ -99,6 +99,7 @@ use lsp_types::DocumentSymbolParams;
 use lsp_types::DocumentSymbolProvider;
 use lsp_types::DocumentSymbolRequest;
 use lsp_types::DocumentSymbolResponse;
+use lsp_types::Documentation;
 use lsp_types::ExitNotification;
 use lsp_types::FileEvent;
 use lsp_types::FileSystemWatcher;
@@ -372,6 +373,7 @@ use crate::lsp::wasm::document::OpenFiles;
 use crate::lsp::wasm::document::apply_change_events;
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::HoverResult;
+use crate::lsp::wasm::hover::checked_as;
 use crate::lsp::wasm::hover::get_hover_with_verbosity;
 use crate::lsp::wasm::inlay_hints::ParameterHint;
 use crate::lsp::wasm::notebook::DidChangeNotebookDocumentNotification;
@@ -1208,6 +1210,76 @@ struct CompletionResolveData {
     auto_import: AutoImportCompletionData,
 }
 
+/// Marks each completion item that type checking does not offer with the same detail.
+fn mark_checked_as_completions(
+    items: &mut [CompletionItem],
+    checker: Vec<CompletionItem>,
+    supports_label_details: bool,
+) {
+    // Completion can offer several items with the same label, such as auto-imports of one name
+    // from different modules, so each label keeps every detail that type checking gives it.
+    let mut checker_details: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    for item in checker {
+        checker_details
+            .entry(item.label)
+            .or_default()
+            .push(item.detail);
+    }
+    for item in items {
+        let note = match checker_details.get(&item.label) {
+            Some(details) if details.contains(&item.detail) => continue,
+            Some(details) => checked_as(
+                details
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map_or("Any", String::as_str),
+            ),
+            None => checked_as("Any"),
+        };
+        let text = if supports_label_details {
+            &mut item.label_details.get_or_insert_default().description
+        } else {
+            &mut item.detail
+        };
+        *text = Some(match text.take() {
+            Some(text) => format!("{text} ({note})"),
+            None => note,
+        });
+    }
+}
+
+/// Puts the note at the start of the documentation of each signature that type checking does
+/// not give. Each signature is compared with the checker signature at the same overload
+/// position.
+fn mark_checked_as_signatures(help: &mut SignatureHelp, checker: Option<SignatureHelp>) {
+    let checker_labels: Vec<String> = checker
+        .map(|checker| checker.signatures.into_iter().map(|s| s.label).collect())
+        .unwrap_or_default();
+    for (index, signature) in help.signatures.iter_mut().enumerate() {
+        if checker_labels.contains(&signature.label) {
+            continue;
+        }
+        // Type checking gives one signature for a callee it sees as `Any`, so an overload past
+        // the end of `checker_labels` is checked as the first one.
+        let note = checked_as(
+            checker_labels
+                .get(index)
+                .or(checker_labels.first())
+                .map_or("Any", String::as_str),
+        );
+        let documentation = match signature.documentation.take() {
+            None => String::new(),
+            Some(Documentation::String(text)) => format!("\n\n---\n{text}"),
+            Some(Documentation::MarkupContent(markup)) => format!("\n\n---\n{}", markup.value),
+        };
+        signature.documentation = Some(Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: format!("`{note}`{documentation}"),
+        }));
+    }
+}
+
 pub(crate) struct Server {
     connection: ServerConnection,
     lsp_queue: LspQueue,
@@ -1235,6 +1307,13 @@ pub(crate) struct Server {
     /// [`Workspaces::apply_client_configuration`].
     server_mode: ServerMode,
     state: State,
+    /// Hover, completion, signature help and go-to-definition use this `State` while some loaded
+    /// config sets `replace-imports-with-any` or `replace-untyped-imports-with-any`, so that they
+    /// show the real types of the modules those settings replace with `Any`. Its configs ignore
+    /// both settings (`ConfigFile::ignore_import_replacements`) in the root config, sub-configs,
+    /// presets and build-system target configs, and it receives the same inputs as `state`. It
+    /// exists only when the `ideTypesForReplacedImports` initialization option is `true`.
+    replacement_free_state: Option<State>,
     /// This is a mapping from open notebook cells to the paths of the notebooks they belong to,
     /// which can be used to look up the notebook contents in `open_files`.
     ///
@@ -2597,8 +2676,18 @@ impl Server {
                     return Ok(ProcessEvent::Continue);
                 }
 
-                let mut transaction =
-                    ide_transaction_manager.non_committable_transaction(&self.state);
+                let replacement_free_state = self.routed_replacement_free_state(&x.method);
+                let mut request_transaction = ide_transaction_manager
+                    .non_committable_transaction(replacement_free_state.unwrap_or(&self.state));
+                // A routed request compares its answers with the checker `State`'s answers, so it
+                // also needs a checker transaction with the same open-file contents. While an
+                // input change is being applied to `replacement_free_state` (an update holds its
+                // committing lock), that `State` is behind the checker `State`, so the answers
+                // would differ for reasons other than import replacements.
+                let mut checker_view = replacement_free_state
+                    .is_some_and(|state| !state.is_committing())
+                    .then(|| ide_transaction_manager.non_committable_transaction(&self.state));
+                let transaction = &mut request_transaction;
 
                 // Store cancellation handle so the recheck thread can cancel this
                 // request if it needs to commit.
@@ -2622,10 +2711,26 @@ impl Server {
                 // Validating in-memory files is relatively cheap, since we only actually recheck open files which have
                 // changed file contents, so it's simpler to just always do it.
                 self.validate_in_memory_for_transaction(
-                    &mut transaction,
+                    transaction,
                     telemetry_event,
                     Some(&self.lsp_thread_pool),
                 );
+                // The recheck thread cancels the checker view with the request, under its own key.
+                let checker_view_cancellation = checker_view.as_ref().map(|checker| {
+                    let id = RequestId::from(format!("{request_id_for_cancel}/checker"));
+                    let handle = checker.get_cancellation_handle();
+                    self.cancellation_handles
+                        .lock()
+                        .insert(id.clone(), handle.dupe());
+                    (id, handle)
+                });
+                if let Some(checker) = &mut checker_view {
+                    self.validate_in_memory_for_transaction(
+                        checker,
+                        telemetry_event,
+                        Some(&self.lsp_thread_pool),
+                    );
+                }
                 info!("Handling non-canceled request {} ({})", x.method, &x.id);
                 if let Some(params) = as_request::<DefinitionRequest>(&x) {
                     if let Some(params) = self
@@ -2633,7 +2738,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.goto_definition(&mut transaction, params) {
+                        let response = match self.goto_definition(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2649,7 +2754,7 @@ impl Server {
                         )
                     {
                         let response = match self
-                            .goto_declaration(&transaction, params.text_document_position_params)
+                            .goto_declaration(transaction, params.text_document_position_params)
                         {
                             Ok(response) => response,
                             Err(reason) => {
@@ -2665,7 +2770,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.goto_type_definition(&transaction, params) {
+                        let response = match self.goto_type_definition(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2681,7 +2786,7 @@ impl Server {
                         )
                         && let Err(reason) = self.async_go_to_implementations(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -2697,7 +2802,7 @@ impl Server {
                     {
                         let sub_task_telemetry = SubTaskTelemetry::new(telemetry, telemetry_event);
                         let response =
-                            match self.code_action(&mut transaction, params, sub_task_telemetry) {
+                            match self.code_action(transaction, params, sub_task_telemetry) {
                                 Ok(response) => response,
                                 Err(reason) => {
                                     telemetry_event.set_empty_response_reason(reason);
@@ -2712,9 +2817,21 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        match self.completion(&transaction, params) {
-                            Ok(response) => {
-                                self.send_response(new_response(x.id, Ok(response)));
+                        match self.completion(transaction, params.clone()) {
+                            Ok(mut list) => {
+                                if let Some(checker) = &checker_view
+                                    && let Ok(checker) = self.completion(checker, params)
+                                {
+                                    mark_checked_as_completions(
+                                        &mut list.items,
+                                        checker.items,
+                                        self.supports_completion_item_details(),
+                                    );
+                                }
+                                self.send_response(new_response(
+                                    x.id,
+                                    Ok(CompletionResponse::CompletionList(list)),
+                                ));
                             }
                             Err(reason) => {
                                 self.send_response(new_response(
@@ -2732,7 +2849,7 @@ impl Server {
                         )
                     {
                         self.record_completion_mru(&params);
-                        let item = self.completion_resolve(&transaction, params);
+                        let item = self.completion_resolve(transaction, params);
                         self.send_response(new_response(x.id, Ok(item)));
                     }
                 } else if let Some(params) = as_request::<DocumentHighlightRequest>(&x) {
@@ -2741,7 +2858,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.document_highlight(&transaction, params) {
+                        let response = match self.document_highlight(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2757,7 +2874,7 @@ impl Server {
                         )
                         && let Err(reason) = self.references(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -2772,7 +2889,7 @@ impl Server {
                         )
                     {
                         let response = match self
-                            .prepare_rename(&transaction, params.text_document_position_params)
+                            .prepare_rename(transaction, params.text_document_position_params)
                         {
                             Ok(Ok(range)) => new_response(x.id, Ok(Some(range))),
                             Ok(Err(RenameRefusal::NotRenamable)) => {
@@ -2793,13 +2910,13 @@ impl Server {
                         // First check if rename is allowed via prepare_rename. If a rename is not allowed we
                         // send back an error. Otherwise we continue with the rename operation.
                         match self.prepare_rename(
-                            &transaction,
+                            transaction,
                             params.text_document_position_params.clone(),
                         ) {
                             Ok(Ok(_range)) => {
                                 if let Err(reason) = self.rename(
                                     x.id.clone(),
-                                    &transaction,
+                                    transaction,
                                     params,
                                     telemetry_event.activity_key.clone(),
                                 ) {
@@ -2822,13 +2939,19 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.signature_help(&transaction, params) {
+                        let mut response = match self.signature_help(transaction, params.clone()) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
                                 None
                             }
                         };
+                        if let Some(checker) = &checker_view
+                            && let Some(help) = &mut response
+                            && let Ok(checker) = self.signature_help(checker, params)
+                        {
+                            mark_checked_as_signatures(help, checker);
+                        }
                         self.send_response(new_response(x.id, Ok(response)));
                     }
                 } else if let Some(params) = as_request::<HoverRequestWithVerbosity>(&x) {
@@ -2837,18 +2960,22 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response =
-                            match self.hover(&transaction, params.params, params.verbosity_level) {
-                                Ok(response) => response,
-                                Err(reason) => {
-                                    telemetry_event.set_empty_response_reason(reason);
-                                    None
-                                }
+                        let response = match self.hover(
+                            transaction,
+                            params.params,
+                            params.verbosity_level,
+                            checker_view.as_ref(),
+                        ) {
+                            Ok(response) => response,
+                            Err(reason) => {
+                                telemetry_event.set_empty_response_reason(reason);
+                                None
                             }
-                            .map(|result| HoverWithVerbosity {
-                                hover: result.hover,
-                                can_increase_verbosity: result.can_increase_verbosity,
-                            });
+                        }
+                        .map(|result| HoverWithVerbosity {
+                            hover: result.hover,
+                            can_increase_verbosity: result.can_increase_verbosity,
+                        });
                         self.send_response(new_response(x.id, Ok(response)));
                     }
                 } else if let Some(params) = as_request::<InlayHintRequest>(&x) {
@@ -2857,7 +2984,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.inlay_hints(&transaction, params) {
+                        let response = match self.inlay_hints(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2872,7 +2999,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let hint = self.inlay_hint_resolve(&transaction, params);
+                        let hint = self.inlay_hint_resolve(transaction, params);
                         self.send_response(new_response(x.id, Ok(hint)));
                     }
                 } else if let Some(params) = as_request::<OverrideCodeLensRequest>(&x) {
@@ -2903,7 +3030,7 @@ impl Server {
                         )
                     {
                         self.set_file_stats(params.text_document.uri.clone(), telemetry_event);
-                        let response = match self.code_lens(&transaction, params) {
+                        let response = match self.code_lens(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2919,7 +3046,7 @@ impl Server {
                         )
                         && let Err(error) = self.resolve_code_lens(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             &params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -2935,7 +3062,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.semantic_tokens_full(&transaction, params) {
+                        let response = match self.semantic_tokens_full(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2950,7 +3077,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.semantic_tokens_full_delta(&transaction, params) {
+                        let response = match self.semantic_tokens_full_delta(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2965,7 +3092,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.semantic_tokens_ranged(&transaction, params) {
+                        let response = match self.semantic_tokens_ranged(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2980,7 +3107,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.document_symbol(&transaction, params) {
+                        let response = match self.document_symbol(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -2999,7 +3126,7 @@ impl Server {
                             x.id,
                             Ok(WorkspaceSymbolResponse::SymbolInformationList(
                                 self.workspace_symbols(
-                                    &transaction,
+                                    transaction,
                                     &params.query,
                                     telemetry,
                                     telemetry_event,
@@ -3013,7 +3140,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let mut report = self.document_diagnostics(&transaction, params);
+                        let mut report = self.document_diagnostics(transaction, params);
                         if self.diagnostic_markdown_support {
                             apply_markdown_to_document_report(&mut report);
                         }
@@ -3037,7 +3164,7 @@ impl Server {
                         transaction.reset_cancellation();
                         self.send_response(new_response(
                             x.id,
-                            Ok(self.provide_type(&mut transaction, params)),
+                            Ok(self.provide_type(transaction, params)),
                         ));
                     }
                 } else if let Some(params) = as_request::<WillRenameFilesRequest>(&x) {
@@ -3057,7 +3184,7 @@ impl Server {
                         self.send_response(new_response(
                             x.id,
                             Ok(self.will_rename_files(
-                                &transaction,
+                                transaction,
                                 params,
                                 supports_document_changes,
                             )),
@@ -3069,7 +3196,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let result = match self.folding_ranges(&transaction, params) {
+                        let result = match self.folding_ranges(transaction, params) {
                             Ok(response) => response.unwrap_or_default(),
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -3084,7 +3211,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.selection_ranges(&transaction, params) {
+                        let response = match self.selection_ranges(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -3099,7 +3226,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.prepare_call_hierarchy(&transaction, params) {
+                        let response = match self.prepare_call_hierarchy(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -3115,7 +3242,7 @@ impl Server {
                         )
                         && let Err(reason) = self.async_call_hierarchy_incoming_calls(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -3130,7 +3257,7 @@ impl Server {
                         )
                         && let Err(reason) = self.async_call_hierarchy_outgoing_calls(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -3144,7 +3271,7 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        let response = match self.prepare_type_hierarchy(&transaction, params) {
+                        let response = match self.prepare_type_hierarchy(transaction, params) {
                             Ok(response) => response,
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
@@ -3160,7 +3287,7 @@ impl Server {
                         )
                         && let Err(reason) = self.async_type_hierarchy_supertypes(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -3175,7 +3302,7 @@ impl Server {
                         )
                         && let Err(reason) = self.async_type_hierarchy_subtypes(
                             x.id.clone(),
-                            &transaction,
+                            transaction,
                             params,
                             telemetry_event.activity_key.clone(),
                         )
@@ -3186,7 +3313,7 @@ impl Server {
                 } else if &x.method == "pyrefly/textDocument/docstringRanges" {
                     let text_document: TextDocumentIdentifier = serde_json::from_value(x.params)?;
                     let ranges = self
-                        .docstring_ranges(&transaction, &text_document)
+                        .docstring_ranges(transaction, &text_document)
                         .unwrap_or_default();
                     self.send_response(new_response(x.id, Ok(ranges)));
                 } else if x.method == TypeErrorDisplayStatusRequest::METHOD.as_str() {
@@ -3237,8 +3364,34 @@ impl Server {
                     {
                         handles.remove(&request_id_for_cancel);
                     }
+                    if let Some((id, handle)) = &checker_view_cancellation
+                        && handles.get(id).is_some_and(|h| h.ptr_eq(handle))
+                    {
+                        handles.remove(id);
+                    }
                 }
-                ide_transaction_manager.save(transaction, telemetry_event);
+                match replacement_free_state {
+                    // Like `with_query_transaction`, a routed request commits what it solved. It
+                    // takes the committing lock only now, so an update of `replacement_free_state`
+                    // never waits for its solve. Queries queue eager follow-up steps, which a
+                    // commit must not carry. A cancelled run leaves modules dirty, so a cancelled
+                    // request is saved, not committed.
+                    Some(state) if !request_cancellation.is_cancelled() => {
+                        match request_transaction.try_upgrade() {
+                            Ok(mut transaction) => {
+                                transaction.as_mut().discard_queued_steps();
+                                state.commit_transaction(transaction, Some(telemetry_event));
+                            }
+                            Err(transaction) => {
+                                ide_transaction_manager.save(transaction, telemetry_event)
+                            }
+                        }
+                    }
+                    _ => ide_transaction_manager.save(request_transaction, telemetry_event),
+                }
+                if let Some(transaction) = checker_view {
+                    ide_transaction_manager.save(transaction, telemetry_event);
+                }
             }
         }
         Ok(ProcessEvent::Continue)
@@ -3281,8 +3434,6 @@ impl Server {
 
         let workspaces = Arc::new(Workspaces::new(Workspace::default(), &folders));
 
-        let config_finder = Workspaces::config_finder(workspaces.dupe(), wrapper);
-
         // Parse commentFoldingRanges from initialization options, defaults to false
         let comment_folding_ranges = initialize_params
             .initialization_options
@@ -3297,6 +3448,20 @@ impl Server {
         let push_type_error_display_status = should_push_type_error_display_status(
             initialize_params.initialization_options.as_ref(),
         );
+
+        // IDE requests run its work on `lsp_thread_pool`, so it needs no threads of its own.
+        let replacement_free_state = (initialize_params
+            .initialization_options
+            .as_ref()
+            .and_then(|options| options.get("ideTypesForReplacedImports"))
+            .and_then(Value::as_bool)
+            == Some(true))
+        .then(|| {
+            State::new(
+                Workspaces::config_finder(workspaces.dupe(), wrapper.clone(), true),
+                ThreadCount::Inline,
+            )
+        });
 
         let supports_references_code_lens = initialize_params
             .initialization_options
@@ -3327,7 +3492,11 @@ impl Server {
             workspace_indexing_limit,
             build_system_blocking,
             server_mode,
-            state: State::new(config_finder, thread_count),
+            state: State::new(
+                Workspaces::config_finder(workspaces.dupe(), wrapper, false),
+                thread_count,
+            ),
+            replacement_free_state,
             open_notebook_cells: RwLock::new(HashMap::new()),
             open_files: OpenFiles::default(),
             files_saved_pending_baseline_prune: Mutex::new(HashMap::new()),
@@ -3833,6 +4002,29 @@ impl Server {
         }
     }
 
+    /// The replacement-free `State`, if IDE request `method` reads it: the option is on, the
+    /// method shows the types of imported modules, and some loaded config replaces imports.
+    fn routed_replacement_free_state(&self, method: &str) -> Option<&State> {
+        let state = self.replacement_free_state.as_ref()?;
+        const METHODS: &[&str] = &[
+            HoverRequest::METHOD.as_str(),
+            CompletionRequest::METHOD.as_str(),
+            CompletionResolveRequest::METHOD.as_str(),
+            SignatureHelpRequest::METHOD.as_str(),
+            DefinitionRequest::METHOD.as_str(),
+            DeclarationRequest::METHOD.as_str(),
+            TypeDefinitionRequest::METHOD.as_str(),
+        ];
+        (METHODS.contains(&method)
+            && self
+                .workspaces
+                .loaded_configs
+                .clean_and_get_configs()
+                .iter()
+                .any(|config| config.has_import_replacements()))
+        .then_some(state)
+    }
+
     /// All server commits must use these helpers: the lens gate precedes the state
     /// write lock, so a starting lens reader never waits behind a writer.
     fn commit_transaction<'a>(
@@ -3928,7 +4120,7 @@ impl Server {
             TelemetryEventKind::InvalidateFind,
             Some(TelemetryInvalidateFindReason::SourceDbConfigChanged),
             false,
-            |t| t.invalidate_find_for_configs(invalidated_configs),
+            move |t| t.invalidate_find_for_configs(invalidated_configs.clone()),
         );
     }
 
@@ -4023,7 +4215,7 @@ impl Server {
         server: &Server,
         telemetry_event: &mut TelemetryEvent,
         open_handles: Vec<Handle>,
-        f: Option<impl FnOnce(&mut Transaction) + Send + Sync + 'static>,
+        mut f: Option<impl FnMut(&mut Transaction) + Send + Sync + 'static>,
     ) {
         // Filter to only include handles from workspaces with streaming enabled
         let streaming_handles: SmallSet<Handle> = open_handles
@@ -4058,12 +4250,12 @@ impl Server {
             .new_committable_transaction(Require::Exports, Some(subscriber));
         let invalidate_start = Instant::now();
         let has_f = f.is_some();
-        if let Some(i) = f {
-            // Mark files as dirty
-            i(transaction.as_mut());
-        } else {
-            transaction.as_mut().invalidate_config();
-        }
+        // Mark files as dirty
+        let mut invalidate = |transaction: &mut Transaction| match &mut f {
+            Some(f) => f(transaction),
+            None => transaction.invalidate_config(),
+        };
+        invalidate(transaction.as_mut());
 
         telemetry_event.set_invalidate_duration(invalidate_start.elapsed());
 
@@ -4077,18 +4269,39 @@ impl Server {
             }
         }
 
-        // Commit will be blocked until there are no ongoing reads.
-        // If we have some long running read jobs that can be cancelled, we should cancel them
-        // to unblock committing transactions.
-        for (_, cancellation_handle) in server.cancellation_handles.lock().drain() {
-            cancellation_handle.cancel();
-        }
+        server.cancel_requests();
 
         // We have to run, not just commit, to process updates.
         transaction.as_mut().run(&[], Require::Everything, None);
         server.commit_transaction(transaction, telemetry_event);
-
         *server.currently_streaming_diagnostics_for_handles.write() = None;
+        server.update_replacement_free_state(invalidate);
+    }
+
+    /// Applies an input change to `replacement_free_state`, so that it sees the same files and
+    /// configs as `state`.
+    fn update_replacement_free_state(&self, f: impl FnOnce(&mut Transaction)) {
+        let Some(state) = &self.replacement_free_state else {
+            return;
+        };
+        let mut transaction = state.new_committable_transaction(Require::Exports, None);
+        f(transaction.as_mut());
+        transaction
+            .as_mut()
+            .run(&[], Require::Exports, Some(&self.lsp_thread_pool));
+        // A routed request holds a read lock of `state` until it ends, and the commit waits for
+        // the read locks.
+        self.cancel_requests();
+        state.commit_transaction(transaction, None);
+    }
+
+    /// Commit will be blocked until there are no ongoing reads.
+    /// If we have some long running read jobs that can be cancelled, we should cancel them
+    /// to unblock committing transactions.
+    fn cancel_requests(&self) {
+        for (_, cancellation_handle) in self.cancellation_handles.lock().drain() {
+            cancellation_handle.cancel();
+        }
     }
 
     fn invalidate(
@@ -4096,7 +4309,7 @@ impl Server {
         kind: TelemetryEventKind,
         invalidate_find_reason: Option<TelemetryInvalidateFindReason>,
         rewatch: bool,
-        f: impl FnOnce(&mut Transaction) + Send + Sync + 'static,
+        f: impl FnMut(&mut Transaction) + Send + Sync + 'static,
     ) {
         let open_handles = self.get_open_file_handles();
         self.recheck_queue.queue_task(
@@ -4563,7 +4776,7 @@ impl Server {
                     .insert(path.clone(), saved);
             }
             self.invalidate(TelemetryEventKind::InvalidateDisk, None, false, move |t| {
-                t.invalidate_disk(&[path])
+                t.invalidate_disk(std::slice::from_ref(&path))
             })
         }
     }
@@ -4911,24 +5124,31 @@ impl Server {
             TelemetryEventKind::InvalidateFind,
             Some(TelemetryInvalidateFindReason::WatcherEvents),
             rewatch,
-            move |t| {
-                let events = std::mem::take(&mut *pending.lock());
-                if !events.is_empty() {
-                    // Exact registrations are monotonic, so stale path events can still arrive.
-                    let explicit_config_paths = workspaces.explicit_config_paths();
-                    let config_override_changed = events
-                        .iter()
-                        .any(|path| explicit_config_paths.contains(path));
-                    if config_override_changed {
-                        t.invalidate_config();
-                    }
-                    let config_changed = t.invalidate_events(&events);
-                    if config_override_changed || config_changed {
-                        Self::notify_type_error_display_status_changed(
-                            &sender,
-                            push_type_error_display_status,
-                            type_error_display_status_version,
-                        );
+            // The closure can run more than once: the first run takes the pending events, and later
+            // runs reuse them without notifying again.
+            {
+                let mut taken_events = None;
+                move |t| {
+                    let first_run = taken_events.is_none();
+                    let events =
+                        taken_events.get_or_insert_with(|| std::mem::take(&mut *pending.lock()));
+                    if !events.is_empty() {
+                        // Exact registrations are monotonic, so stale path events can still arrive.
+                        let explicit_config_paths = workspaces.explicit_config_paths();
+                        let config_override_changed = events
+                            .iter()
+                            .any(|path| explicit_config_paths.contains(path));
+                        if config_override_changed {
+                            t.invalidate_config();
+                        }
+                        let config_changed = t.invalidate_events(events);
+                        if first_run && (config_override_changed || config_changed) {
+                            Self::notify_type_error_display_status_changed(
+                                &sender,
+                                push_type_error_display_status,
+                                type_error_display_status_version,
+                            );
+                        }
                     }
                 }
             },
@@ -5015,6 +5235,7 @@ impl Server {
                     None,
                 );
                 server.commit_transaction(transaction, telemetry_event);
+                server.update_replacement_free_state(|t| t.set_memory(vec![(path.clone(), None)]));
                 if server.workspaces.diagnostic_mode(&path) == DiagnosticMode::Workspace
                     && path
                         .extension()
@@ -5447,7 +5668,7 @@ impl Server {
         &self,
         transaction: &Transaction<'_>,
         params: CompletionParams,
-    ) -> Result<CompletionResponse, EmptyResponseReason> {
+    ) -> Result<CompletionList, EmptyResponseReason> {
         let uri = &params.text_document_position_params.text_document.uri;
         let (handle, lsp_config) = self.make_handle_with_lsp_analysis_config_if_enabled(
             uri,
@@ -5496,12 +5717,12 @@ impl Server {
                 .expect("a URI and auto-import data should serialize to JSON");
             }
         }
-        Ok(CompletionResponse::CompletionList(CompletionList {
+        Ok(CompletionList {
             is_incomplete,
             item_defaults: None,
             apply_kind: None,
             items,
-        }))
+        })
     }
 
     /// Adds the parameter documentation that inlay hints leave out of parameter-name hints.
@@ -6269,6 +6490,7 @@ impl Server {
         transaction: &Transaction<'_>,
         params: HoverParams,
         verbosity_level: usize,
+        checker: Option<&Transaction<'_>>,
     ) -> Result<Option<HoverResult>, EmptyResponseReason> {
         let uri = &params.text_document_position_params.text_document.uri;
         let (handle, lsp_config) = self.make_handle_with_lsp_analysis_config_if_enabled(
@@ -6291,6 +6513,7 @@ impl Server {
                 show_go_to_links,
                 verbosity_level,
             },
+            checker,
         ))
     }
 

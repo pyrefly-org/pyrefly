@@ -209,6 +209,9 @@ enum ResolvedConfigKey {
     SubConfigs(Vec<usize>),
 }
 
+/// Reads one module-pattern option from a resolved config.
+type ModuleWildcardGetter = for<'a> fn(&'a ConfigBase) -> Option<&'a [ModuleWildcard]>;
+
 const RESOLVED_SETTING: &str = "resolved configs set every setting that has a built-in default";
 
 /// The settings for a file. See [`ConfigFile::resolved`].
@@ -787,6 +790,11 @@ pub struct ConfigFile {
     #[serde(skip)]
     pub reveal_type_qualified_names: bool,
 
+    /// Makes `replace-imports-with-any` and `replace-untyped-imports-with-any` replace no
+    /// import. The language server sets it for the configs that IDE features use.
+    #[serde(skip)]
+    pub ignore_import_replacements: bool,
+
     /// Project-wide choice of shape comments and shape-stub packages. Native annotations are unaffected.
     pub use_shape_comments_and_stubs: Option<bool>,
 
@@ -1008,6 +1016,7 @@ impl Default for ConfigFile {
             },
             search_path_from_args: Vec::new(),
             reveal_type_qualified_names: false,
+            ignore_import_replacements: false,
             use_shape_comments_and_stubs: None,
             search_path_from_file: Vec::new(),
             disable_search_path_heuristics: false,
@@ -1522,7 +1531,8 @@ impl ConfigFile {
     }
 
     pub fn replace_imports_with_any(&self, path: Option<&ModulePath>, module: ModuleName) -> bool {
-        self.module_matches_config(path, module, ConfigBase::get_replace_imports_with_any)
+        !self.ignore_import_replacements
+            && self.module_matches_config(path, module, ConfigBase::get_replace_imports_with_any)
     }
 
     pub fn ignore_missing_imports(&self, path: Option<&ModulePath>, module: ModuleName) -> bool {
@@ -1535,27 +1545,30 @@ impl ConfigFile {
         path: Option<&ModulePath>,
         module: ModuleName,
     ) -> bool {
-        self.module_matches_config(
-            path,
-            module,
-            ConfigBase::get_replace_untyped_imports_with_any,
-        )
+        !self.ignore_import_replacements
+            && self.module_matches_config(
+                path,
+                module,
+                ConfigBase::get_replace_untyped_imports_with_any,
+            )
     }
 
-    /// Whether `replace-imports-with-any` or `replace-untyped-imports-with-any` has any pattern
-    /// configured for `path`.
-    #[expect(dead_code, reason = "preparatory plumbing for an upcoming commit")]
-    pub(crate) fn has_import_replacements(&self, path: Option<&ModulePath>) -> bool {
-        let resolved = match path {
-            Some(path) => self.resolved(path),
-            None => self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]),
-        };
-        !ConfigBase::get_replace_imports_with_any(&resolved.settings)
-            .expect(RESOLVED_SETTING)
-            .is_empty()
-            || !ConfigBase::get_replace_untyped_imports_with_any(&resolved.settings)
-                .expect(RESOLVED_SETTING)
-                .is_empty()
+    /// Whether `replace-imports-with-any` or `replace-untyped-imports-with-any` has a pattern
+    /// for some path, ignoring `ignore_import_replacements`. Build-system target configs are
+    /// not checked.
+    pub fn has_import_replacements(&self) -> bool {
+        once(self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]))
+            .chain(self.sub_configs.iter().enumerate().map(|(i, sub)| {
+                self.resolve(ResolvedConfigKey::SubConfigs(vec![i]), &[&sub.settings])
+            }))
+            .any(|resolved| {
+                !ConfigBase::get_replace_imports_with_any(&resolved.settings)
+                    .expect(RESOLVED_SETTING)
+                    .is_empty()
+                    || !ConfigBase::get_replace_untyped_imports_with_any(&resolved.settings)
+                        .expect(RESOLVED_SETTING)
+                        .is_empty()
+            })
     }
 
     /// Whether to use shape comments and shape-stub packages throughout this project.
@@ -1685,8 +1698,21 @@ impl ConfigFile {
         &self,
         path: Option<&ModulePath>,
         module: ModuleName,
-        getter: for<'a> fn(&'a ConfigBase) -> Option<&'a [ModuleWildcard]>,
+        getter: ModuleWildcardGetter,
     ) -> bool {
+        self.matching_module_wildcard(path, module, getter)
+            .is_some()
+    }
+
+    /// The pattern of the option that `getter` reads which matches `module` for `path`, as
+    /// written in the config. The first pattern that matches decides, so a negated pattern
+    /// (`!pkg.*`) that matches first gives `None`.
+    fn matching_module_wildcard(
+        &self,
+        path: Option<&ModulePath>,
+        module: ModuleName,
+        getter: ModuleWildcardGetter,
+    ) -> Option<String> {
         let resolved = match path {
             Some(path) => self.resolved(path),
             None => self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]),
@@ -1695,11 +1721,35 @@ impl ConfigFile {
             .expect(RESOLVED_SETTING)
             .iter()
             .find_map(|wildcard| match wildcard.matches(module) {
-                Match::Positive => Some(true),
-                Match::Negative => Some(false),
+                Match::Positive => Some(Some(wildcard.origin().to_owned())),
+                Match::Negative => Some(None),
                 Match::NoMatch => None,
             })
-            == Some(true)
+            .flatten()
+    }
+
+    /// The option (`replace-imports-with-any` or `replace-untyped-imports-with-any`) and its
+    /// pattern that match `module` for imports from `path`, ignoring
+    /// `ignore_import_replacements`. `replace-untyped-imports-with-any` replaces only untyped
+    /// modules, which this does not check.
+    pub fn import_replacement(
+        &self,
+        path: Option<&ModulePath>,
+        module: ModuleName,
+    ) -> Option<(&'static str, String)> {
+        let options: [(&'static str, ModuleWildcardGetter); 2] = [
+            (
+                "replace-imports-with-any",
+                ConfigBase::get_replace_imports_with_any,
+            ),
+            (
+                "replace-untyped-imports-with-any",
+                ConfigBase::get_replace_untyped_imports_with_any,
+            ),
+        ];
+        options.into_iter().find_map(|(option, getter)| {
+            Some((option, self.matching_module_wildcard(path, module, getter)?))
+        })
     }
 
     /// The settings for `path`. See [`ConfigFile::resolve`].
@@ -3271,6 +3321,7 @@ mod tests {
                 project_excludes: Globs::new(vec!["tests/untyped/**".to_owned()]).unwrap(),
                 search_path_from_args: Vec::new(),
                 reveal_type_qualified_names: false,
+                ignore_import_replacements: false,
                 use_shape_comments_and_stubs: None,
                 search_path_from_file: vec![PathBuf::from("../..")],
                 disable_search_path_heuristics: false,
@@ -3701,6 +3752,7 @@ mod tests {
             project_excludes: Globs::new(vec!["tests/untyped/**".to_owned()]).unwrap(),
             search_path_from_args: Vec::new(),
             reveal_type_qualified_names: false,
+            ignore_import_replacements: false,
             use_shape_comments_and_stubs: None,
             search_path_from_file: vec![PathBuf::from("../..")],
             disable_search_path_heuristics: false,
@@ -3802,6 +3854,7 @@ mod tests {
             },
             search_path_from_args: Vec::new(),
             reveal_type_qualified_names: false,
+            ignore_import_replacements: false,
             use_shape_comments_and_stubs: None,
             search_path_from_file: search_path,
             disable_search_path_heuristics: false,
@@ -6273,6 +6326,21 @@ output-format = "omit-errors"
             Some(&test_path("example/path")),
             ModuleName::from_str("example.path.b")
         ));
+        assert_eq!(
+            config.import_replacement(
+                Some(&test_path("example/path")),
+                ModuleName::from_str("example.path.specific.a")
+            ),
+            None,
+            "the negated pattern matches first, so nothing replaces the module"
+        );
+        assert_eq!(
+            config.import_replacement(
+                Some(&test_path("example/path")),
+                ModuleName::from_str("example.path.b")
+            ),
+            Some(("replace-imports-with-any", "example.path.*".to_owned()))
+        );
     }
 
     #[test]
@@ -6986,6 +7054,7 @@ bad-override = "error"
         let mut config = ConfigFile {
             search_path_from_args: vec![mylib_dir.clone()],
             reveal_type_qualified_names: false,
+            ignore_import_replacements: false,
             use_shape_comments_and_stubs: None,
             import_root: Some(root.path().to_path_buf()),
             interpreters: Interpreters {
