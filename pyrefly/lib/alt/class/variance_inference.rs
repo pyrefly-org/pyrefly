@@ -749,10 +749,11 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
 
         let fields = self.get_class_field_map(class);
 
-        // todo zeina: check if we need to check for things like __init_subclass__
-        // in pyre 1, we didn't need to.
+        // Skip `__init__`, `__new__` and `__init_subclass__`: they take `T` as input,
+        // but only while creating an instance or a subclass, before the object can be
+        // used as a different type, so they can't break variance.
         for (name, field) in fields.iter() {
-            if name == &dunder::INIT || name == &dunder::NEW {
+            if name == &dunder::INIT || name == &dunder::NEW || name == &dunder::INIT_SUBCLASS {
                 continue;
             }
 

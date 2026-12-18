@@ -855,6 +855,18 @@ class Foo(Generic[T_co]):
 );
 
 testcase!(
+    test_dunder_init_subclass_does_not_constrain_variance,
+    r#"
+from typing import TypeVar, Generic
+T_co = TypeVar("T_co", covariant=True)
+
+class Foo(Generic[T_co]):
+    def __init_subclass__(cls, value: T_co) -> None: ...
+    def put(self, value: T_co) -> None: ...  # E: is used in contravariant position
+"#,
+);
+
+testcase!(
     test_receiver_not_checked_for_variance,
     r#"
 from typing import TypeVar, Generic
