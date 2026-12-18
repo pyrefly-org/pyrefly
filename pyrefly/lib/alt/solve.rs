@@ -9402,7 +9402,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::ClassType(ref cls) if self.is_typed_dict_class(cls.class_object()) => {
                 self.heap.mk_class_def(*self.stdlib.dict_object())
             }
-            Type::ClassType(_) | Type::SelfType(_) => self.heap.mk_type_of(ty),
+            Type::ClassType(_) | Type::SelfType(_) | Type::Quantified(_) => {
+                self.heap.mk_type_of(ty)
+            }
             Type::Literal(lit) => self
                 .heap
                 .mk_class_def(*lit.value.general_class_type(self.stdlib).class_object()),
