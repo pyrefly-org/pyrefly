@@ -1293,7 +1293,7 @@ class A: ...
 def f[T](x: T, y: T | None) -> None:
     reveal_type(type(x))  # E: revealed type: type[T]
     assert_type(type(x)(), T)
-    reveal_type(type(y))  # E: revealed type: type[T] | type[None]
+    reveal_type(type(y))  # E: revealed type: type[NoneType] | type[T]
 def g[T: A](x: T) -> None:
     reveal_type(type(x))  # E: revealed type: type[T]
 "#,
