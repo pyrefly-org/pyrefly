@@ -4853,6 +4853,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             metadata,
             is_explicit_override,
         ) {
+            // Constructors skip the signature checks, but `@final` still forbids overriding them.
+            if field_name == &dunder::NEW
+                || field_name == &dunder::INIT
+                || field_name == &dunder::INIT_SUBCLASS
+            {
+                for parent in bases.iter() {
+                    if let Some(want_field) =
+                        self.get_class_member_with_defining_class(parent.class_object(), field_name)
+                        && want_field.value.is_final()
+                    {
+                        self.error(
+                            errors,
+                            range,
+                            ErrorKind::BadOverride,
+                            format!(
+                                "`{}` is declared as final in parent class `{}`",
+                                field_name,
+                                parent.name(self)
+                            ),
+                        );
+                    }
+                }
+            }
             return;
         }
 
