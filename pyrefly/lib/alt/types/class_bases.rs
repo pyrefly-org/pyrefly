@@ -212,15 +212,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.apply_special_form(special, slice, range, type_form_context, errors)
             }
             Type::Any(style) => style.propagate(),
-            t => self.error(
-                errors,
-                range,
-                ErrorKind::UnsupportedOperation,
-                format!(
-                    "`{}` is not a subscriptable type on base class list",
-                    self.display(t)
-                ),
-            ),
+            // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
+            t => self.subscript_infer_for_type(&t, slice, range, errors),
         };
         (result, has_strict)
     }
