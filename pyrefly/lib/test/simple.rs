@@ -798,6 +798,46 @@ assert_type(B().x, str)
     "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5422
+testcase!(
+    test_value_subscripts_in_bases,
+    r#"
+from typing import Any, TypedDict, Unpack
+
+class Base[T]:
+    x: T
+
+class Person(TypedDict):
+    base: Any
+
+def f(d: dict[str, Any], t: tuple[Any, ...], *args: Any, **kwargs: Unpack[Person]) -> None:
+    class A(kwargs['base']): pass
+    class B(d['missing']): pass
+    class C(t[0]): pass
+    class D(args[0]): pass
+
+class E(Base["F"]):
+    pass
+
+class F: pass
+
+class G(Base["Missing"]):  # E: Expected a type form, got instance of `Literal['Missing']`
+    pass
+    "#,
+);
+
+testcase!(
+    bug = "A string that names a defined variable is read as a forward reference",
+    test_value_subscript_in_base_naming_variable,
+    r#"
+from typing import Any
+
+def f(d: dict[str, Any]) -> None:
+    x = 1
+    class A(d['x']): pass  # E: Cannot index into `dict[str, Any]`
+    "#,
+);
+
 testcase!(
     test_class_var,
     r#"

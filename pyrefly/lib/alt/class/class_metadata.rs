@@ -1712,6 +1712,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     {
                         self.base_class_expr_infer_for_metadata(&subscript_base_expr, errors)
                     }
+                    // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
+                    _ if self.untype_opt(ty.clone(), *range, errors).is_none() => {
+                        self.subscript_infer_for_type(&ty, slice, *range, errors)
+                    }
                     _ => ty,
                 }
             }

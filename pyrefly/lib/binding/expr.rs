@@ -1430,6 +1430,9 @@ impl<'a> BindingsBuilder<'a> {
                     );
                 }
                 match Ast::parse_type_literal(expr_literal, self.module_info.contents()) {
+                    Ok(expr)
+                        if self.strings_may_be_values
+                            && !self.names_defined(&expr, &usage.as_postponed()) => {}
                     Ok(expr) => {
                         self.check_decoded_annotation(&expr);
                         self.forward_ref_ranges.insert(expr_range);
@@ -1541,6 +1544,21 @@ impl<'a> BindingsBuilder<'a> {
         }
         if !is_name {
             self.scopes.raise_point(Op::Expression(raise));
+        }
+    }
+
+    /// Whether every name read by the type expression `x` is defined.
+    fn names_defined(&self, x: &Expr, usage: &Usage) -> bool {
+        match x {
+            Expr::Name(name) => !matches!(
+                self.look_up_name_for_read(Hashed::new(&name.id), usage),
+                NameReadInfo::NotFound
+            ),
+            _ => {
+                let mut defined = true;
+                x.recurse(&mut |x| defined &= self.names_defined(x, usage));
+                defined
+            }
         }
     }
 

@@ -376,12 +376,16 @@ impl<'a> BindingsBuilder<'a> {
                 .map(|comment| comment.range);
             may_have_legacy_tparams |=
                 base_comment_range.is_some() || matches!(base, Expr::Subscript(_));
+            // A subscripted base may index a value, as in `kwargs["key"]`, which is only known
+            // once it is solved.
+            self.strings_may_be_values = true;
             self.with_evaluated_types(|this| {
                 this.ensure_type_with_usage(
                     &mut base,
                     &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
                 )
             });
+            self.strings_may_be_values = false;
 
             if let Some(comment_range) = base_comment_range {
                 self.shape_declarations
