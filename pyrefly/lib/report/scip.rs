@@ -127,10 +127,8 @@ impl Package {
     }
 }
 
-/// Writes a SCIP index as a stream of `Index` messages, which a reader merges into one: the
-/// metadata, then each document in path order, then the external symbols. Documents can be
-/// built while the files are being checked, from a solutions hook, and are kept serialized
-/// until they are written.
+/// Writes a SCIP index as a stream of `Index` messages, which a reader later merges.
+/// Documents are constructed using a solution hook, and kept serialized until they are written.
 pub(crate) struct ScipWriter<W> {
     writer: Mutex<W>,
     handles: SmallSet<Handle>,
@@ -223,7 +221,7 @@ impl<W: Write + Send> ScipWriter<W> {
         }
     }
 
-    /// Builds the document of `handle`, if it is one of the indexed files.
+    /// Build the document of `handle`, if it is one of the indexed files.
     fn write_document(&self, transaction: &Transaction, handle: &Handle) -> anyhow::Result<()> {
         if !self.handles.contains(handle) {
             return Ok(());
@@ -241,7 +239,7 @@ impl<W: Write + Send> ScipWriter<W> {
         Ok(())
     }
 
-    /// Detaches the solutions hook, then writes the documents and the external symbols.
+    /// Detach the solutions hook, write the documents and external symbols.
     pub(crate) fn finish(self: Arc<Self>, transaction: &mut Transaction) -> anyhow::Result<W> {
         transaction.set_solutions_hook(None);
         transaction.set_evict_answers_after_scip_hook(false);
@@ -264,8 +262,9 @@ impl<W: Write + Send> ScipWriter<W> {
         }
         let mut first_uses: Vec<(String, ExternalUse)> =
             external_symbols.into_inner().into_iter().collect();
-        // Most external symbols are documented at their first use. When that hover has no
-        // documentation, retain the defining module's answers to document the symbol there.
+        // When a file is solved, we attempt to get the hover text for externally-defined symbols
+        // to populate the `documentation` field.
+        // For some symbols the hover text is empty, so we extract the hover text when we solve the defining module.
         let dependencies: Vec<Handle> = first_uses
             .iter()
             .filter(|(_, first_use)| first_use.documentation.is_empty())
@@ -308,8 +307,6 @@ impl<W: Write + Send> ScipWriter<W> {
     }
 }
 
-/// Top-level names whose kind in the bundled stubs differs from how other indexers name them:
-/// `Any` was a variable in older stubs, and `NotImplemented` and `Ellipsis` are named as types.
 const SPECIAL_FORMS: &[(&str, &str, Suffix)] = &[
     ("typing", "Any", Suffix::Term),
     ("builtins", "NotImplemented", Suffix::Type),
@@ -323,28 +320,23 @@ struct Indexer<'a> {
     test_files: &'a TestFiles,
     /// The definitions of every module seen so far, keyed by the range of the defining identifier.
     definitions: &'a Mutex<HashMap<Handle, Arc<SmallMap<TextRange, ScipSymbol>>>>,
-    /// The parsed AST of every dependency seen so far, since only the indexed files keep theirs.
+    /// The parsed AST of every dependency seen so far.
     asts: &'a Mutex<HashMap<Handle, Arc<ModModule>>>,
     /// The installed distributions of every site-packages directory seen so far.
     distributions: &'a Mutex<HashMap<PathBuf, Arc<HashMap<Name, Package>>>>,
-    /// The first use, in path and position order, of every symbol defined outside the project and
-    /// referenced so far. The symbol is documented with the hover there, so its documentation
-    /// doesn't depend on the order documents are built in.
+    /// The first use, in path and position order, of symbols defined outside the project.
     external_symbols: &'a Mutex<HashMap<String, ExternalUse>>,
 }
 
-/// The parts of a document that are test code, whose occurrences get the `Test` role.
 enum TestCode {
-    /// The document is a test module, which is test code throughout.
+    /// The entire module is tests.
     Module,
-    /// The ranges of the class statements, decorators included, that are test code in a module
-    /// that isn't a test module.
+    /// The positions of test classes in a non-test module.
     TestCases(Vec<TextRange>),
 }
 
 impl TestCode {
-    /// The `Test` role if the occurrence at `range` is in test code, where the module's own
-    /// occurrence has no range.
+    /// The `Test` role if the occurrence at `range` is in test code, otherwise 0.
     fn role(&self, range: Option<TextRange>) -> i32 {
         let in_test_code = match (self, range) {
             (Self::Module, _) => true,
@@ -361,15 +353,20 @@ impl TestCode {
     }
 }
 
-/// For a symbol defined outside the project, where to document it when the hover at its use has
-/// nothing.
-type External = Option<Option<(Handle, TextSize)>>;
+/// Where a referenced symbol is defined.
+enum Origin {
+    Project,
+    /// A symbol defined outside the project. `definition` is `None`
+    /// for symbols with no definition position, like modules and `__name__`.
+    External {
+        definition: Option<(Handle, TextSize)>,
+    },
+}
 
 struct ExternalUse {
     relative_path: PathBuf,
     position: TextSize,
     documentation: Vec<String>,
-    /// Where the symbol is defined, to document it there when the hover at the use has nothing.
     definition: Option<(Handle, TextSize)>,
 }
 
@@ -398,12 +395,12 @@ impl Indexer<'_> {
         ast.body
             .iter()
             .for_each(|x| collect_enclosing_ranges(x, &mut enclosing_ranges));
-        // Only the first binding of a symbol defines it, and later ones refer to it. A parameter
-        // is defined again by each overload.
         let mut parameters = SmallSet::new();
         ast.body
             .iter()
             .for_each(|x| collect_parameters(x, &mut parameters));
+        // To align with scip-python, only the first syntactic definition of a symbol in a file is treated
+        // as its definition. Subsequent definitions are treated as uses, even if they are assignments to the same name.
         let mut defined = SmallSet::new();
         occurrences.extend(definitions.iter().map(|(range, symbol)| {
             let symbol = format_scip_symbol(self.project, symbol);
@@ -424,8 +421,7 @@ impl Indexer<'_> {
             }
         }));
 
-        // Names that resolve to no definition get one local per name, numbered after the
-        // module's own locals.
+        // Synthesize local definitions for unresolved names
         let first_unresolved = definitions
             .values()
             .filter_map(|symbol| match symbol {
@@ -438,7 +434,6 @@ impl Indexer<'_> {
         let mut uses = Vec::new();
         ast.visit(&mut |x| collect_expr_uses(x, &mut uses));
         ast.body.iter().for_each(|x| collect_imports(x, &mut uses));
-        // The first `self.x = ...` of an attribute is its definition, not a use.
         uses.retain(|x| !definitions.contains_key(&x.range));
         uses.sort_by_key(|x| x.range.start());
         for x in uses {
@@ -451,12 +446,12 @@ impl Indexer<'_> {
                         unresolved.entry(x.identifier.id.clone()).or_insert(id)
                     )]
                 }
-                // An unresolved attribute or keyword isn't a variable, so it gets no local.
+                // Do not synthesize locals for unresolved attribute or keywords
                 (true, UseKind::Attribute | UseKind::Keyword(_)) => continue,
                 (false, _) => references
                     .into_iter()
-                    .map(|(symbol, external)| {
-                        if let Some(definition) = external {
+                    .map(|(symbol, origin)| {
+                        if let Origin::External { definition } = origin {
                             let position = use_position(&x);
                             let is_first = |external_symbols: &HashMap<String, ExternalUse>| {
                                 external_symbols.get(&symbol).is_none_or(|first_use| {
@@ -464,7 +459,6 @@ impl Indexer<'_> {
                                         < (first_use.relative_path.as_path(), first_use.position)
                                 })
                             };
-                            // Documented here, while this file's answers are still in memory.
                             if is_first(&self.external_symbols.lock()) {
                                 let documentation =
                                     documentation(self.transaction, handle, position);
@@ -486,8 +480,6 @@ impl Indexer<'_> {
                     })
                     .collect(),
             };
-            // A use with several possible definitions, like a method on a union, gets an
-            // occurrence for each of them.
             for symbol in symbols {
                 occurrences.push(Occurrence {
                     range: scip_range(&module, x.range),
@@ -497,7 +489,7 @@ impl Indexer<'_> {
                 });
             }
         }
-        // A symbol defined more than once is documented at its first definition.
+        // If a symbol is defined more than once, we use the hover text from the first definition.
         let mut symbols: SmallMap<String, SymbolInformation> = SmallMap::new();
         let mut module_documentation = format!("```python\n(module) {}\n```", module.name());
         if let Some(range) = Docstring::range_from_stmts(&ast.body) {
@@ -558,9 +550,9 @@ impl Indexer<'_> {
         })
     }
 
-    /// The test code of a document. A module that pytest collects tests or loads fixtures from
-    /// is test code throughout. Elsewhere, test code is the classes that derive from
-    /// `unittest.TestCase`, whose tests unittest runs wherever they are defined.
+    /// Extract the test code of a document.
+    /// - A module that pytest collects tests or loads fixtures from is treated as a test module.
+    /// - In regular modules, extract the ranges of classes that derive from `unittest.TestCase`.
     fn test_code(&self, handle: &Handle, module: &Module, classes: &[&StmtClassDef]) -> TestCode {
         if self.test_files.contains(module.path().as_path()) {
             return TestCode::Module;
@@ -591,8 +583,8 @@ impl Indexer<'_> {
         TestCode::TestCases(test_cases)
     }
 
-    /// The symbols that a class and its methods implement, keyed by the range of the defining
-    /// name. A class implements each of its bases, and a method implements the first method of
+    /// The symbols implemented by a class and its methods, keyed by the symbol's definition range.
+    /// A class implements each of its bases, and a method implements the first method of
     /// the same name found through the bases, in order. A method whose name starts with `__`
     /// implements nothing.
     fn implementations(
@@ -653,9 +645,10 @@ impl Indexer<'_> {
         implementations
     }
 
-    /// The symbols a use refers to, each with where it is defined if that is outside the
-    /// project. Empty if it has no definition we can name.
-    fn references(&self, handle: &Handle, module: &Module, x: &Use) -> Vec<(String, External)> {
+    /// Get the list of symbols for the definitions referenced by a usage.
+    /// A usage can reference multiple definitions, for example if the variable is a union type.
+    /// Empty vec if there is no definition found.
+    fn references(&self, handle: &Handle, module: &Module, x: &Use) -> Vec<(String, Origin)> {
         let preference = preference();
         let definition = match &x.kind {
             UseKind::Name => {
@@ -664,8 +657,7 @@ impl Indexer<'_> {
                     .find_definition_for_name_use(handle, &x.identifier, preference)
                     .ok()
                     .flatten();
-                // Implicit module globals like `__name__` have no definition, so they are named
-                // as stdlib builtins.
+                // Implicit module globals like `__name__` have no definition
                 if definition.is_none()
                     && ImplicitGlobal::implicit_globals(false).any(|g| *g.name() == x.identifier.id)
                 {
@@ -675,14 +667,14 @@ impl Indexer<'_> {
                     ];
                     return vec![(
                         global_symbol(&stdlib_package(handle), descriptors),
-                        Some(None),
+                        Origin::External { definition: None },
                     )];
                 }
                 definition
             }
             UseKind::Keyword(callee_kind) => {
-                // Dependencies keep no AST, so the callee's module comes from our cache rather
-                // than being parsed again for every keyword.
+                // We don't retain the AST for solved dependencies; read it from the cache instead of
+                // re-parsing.
                 let definition = self
                     .transaction
                     .find_definition_for_keyword_argument_with_ast(
@@ -722,14 +714,14 @@ impl Indexer<'_> {
         self.symbols(handle, module, definition)
     }
 
-    /// The distinct symbols of some definitions, in order, skipping those we can't name.
+    /// Get the deduped list of symbol names for the list of definitions referenced by a usage.
     fn symbols(
         &self,
         handle: &Handle,
         module: &Module,
         definitions: impl IntoIterator<Item = FindDefinitionItemWithDocstring>,
-    ) -> Vec<(String, External)> {
-        let mut symbols: Vec<(String, External)> = Vec::new();
+    ) -> Vec<(String, Origin)> {
+        let mut symbols: Vec<(String, Origin)> = Vec::new();
         for definition in definitions {
             if let Some(symbol) = self.symbol(handle, module, definition)
                 && !symbols.iter().any(|(seen, _)| *seen == symbol.0)
@@ -740,40 +732,46 @@ impl Indexer<'_> {
         symbols
     }
 
-    /// The symbol of a definition, and whether it is defined outside the project, or `None` if
+    /// Get the symbol of a definition, and whether it is defined outside the project, or `None` if
     /// it is a local of another module or has no definition we can name.
     fn symbol(
         &self,
         handle: &Handle,
         module: &Module,
         definition: FindDefinitionItemWithDocstring,
-    ) -> Option<(String, External)> {
-        let external = (!self.in_project(&definition.module, handle)).then(|| {
+    ) -> Option<(String, Origin)> {
+        let in_project = self.in_project(&definition.module, handle);
+        let origin = |offset: Option<TextSize>| {
+            if in_project {
+                return Origin::Project;
+            }
             let defining = Handle::new(
                 definition.module.name(),
                 definition.module.path().dupe(),
                 handle.sys_info().dupe(),
             );
-            Some((defining, definition.definition_range.start()))
-        });
+            Origin::External {
+                definition: offset.map(|offset| (defining, offset)),
+            }
+        };
         let package = self.package(&definition.module, handle);
-        // A submodule accessed as an attribute resolves to the empty range at the module's start.
+        // A submodule accessed as an attribute resolves to an empty range at the start of the module.
         if definition.metadata.symbol_kind() == Some(SymbolKind::Module)
             || definition.definition_range.is_empty()
         {
             return Some((
                 module_symbol(&package, definition.module.name()),
-                external.map(|_| None),
+                origin(None),
             ));
         }
         let symbols = self.definitions(&definition.module, handle.sys_info().dupe())?;
         match symbols.get(&definition.definition_range)? {
-            ScipSymbol::Global(descriptors) => {
-                Some((global_symbol(&package, descriptors.clone()), external))
-            }
-            ScipSymbol::Local(id) => {
-                (definition.module.path() == module.path()).then(|| (format!("local {id}"), None))
-            }
+            ScipSymbol::Global(descriptors) => Some((
+                global_symbol(&package, descriptors.clone()),
+                origin(Some(definition.definition_range.start())),
+            )),
+            ScipSymbol::Local(id) => (definition.module.path() == module.path())
+                .then(|| (format!("local {id}"), Origin::Project)),
         }
     }
 
@@ -806,7 +804,8 @@ impl Indexer<'_> {
         Some(table)
     }
 
-    /// The AST of `module`, parsed again if it is a dependency.
+    /// Get the AST of `module`. If we retain the AST after solving, we get it from the transaction.
+    /// Otherwise, we see if it is cached, and re-parse/cache if necessary.
     fn ast(&self, module: &Module, handle: &Handle) -> Arc<ModModule> {
         if let Some(ast) = self.transaction.get_ast(handle) {
             return ast;
@@ -820,7 +819,7 @@ impl Indexer<'_> {
     }
 
     /// Whether a module referenced from `handle` belongs to the project: it is under the project
-    /// root, and not in an installed package there, such as one in a virtual environment.
+    /// root, and not in an installed package (such as one in a venv).
     fn in_project(&self, module: &Module, handle: &Handle) -> bool {
         let path = module.path().as_path();
         path.starts_with(self.project_root)
@@ -830,8 +829,8 @@ impl Indexer<'_> {
                 .is_some_and(|config| config.is_third_party_path(path, None))
     }
 
-    /// The package of a module referenced from `handle`, whose site-packages are searched for
-    /// installed distributions.
+    /// Get the package information of a module referenced from `handle`, searching
+    /// site-packages for installed distributions.
     fn package(&self, module: &Module, handle: &Handle) -> Package {
         let bundled = matches!(
             module.path().details(),
@@ -840,8 +839,7 @@ impl Indexer<'_> {
         if !bundled && self.in_project(module, handle) {
             return self.project.clone();
         }
-        // Match by top-level module, so that bundled stubs get the installed package too, even for
-        // a stdlib module like `typing_extensions`.
+        // Match by top-level module, so that the package can be resolved for bundled stubs.
         let top_level = module.name().first_component();
         let config = self.transaction.get_config(handle);
         let installed = config
@@ -870,7 +868,7 @@ impl Indexer<'_> {
     }
 }
 
-/// The hover text at a position, as SCIP documentation.
+/// Get the hover text at a position, for SCIP's `documentation` field.
 fn documentation(transaction: &Transaction, handle: &Handle, position: TextSize) -> Vec<String> {
     let options = HoverOptions {
         show_go_to_links: false,
@@ -897,8 +895,8 @@ fn stdlib_package(handle: &Handle) -> Package {
     }
 }
 
-/// The distributions installed in a site-packages directory, keyed by each top-level module they
-/// installed. A distribution whose metadata can't be read is left out.
+/// Get the distributions installed in a site-packages directory, keyed by top-level module.
+/// Omits distributions whose metadata cannot be read.
 fn distributions(site_packages: &Path) -> HashMap<Name, Package> {
     let mut modules = HashMap::new();
     let pattern = site_packages.join("*.dist-info");
@@ -924,9 +922,9 @@ fn distributions(site_packages: &Path) -> HashMap<Name, Package> {
             continue;
         };
         let package = Package { name, version };
-        // Each RECORD line is a CSV row whose first column is the installed file. Its first path
-        // component, up to the first `.`, names a top-level module (or a `-stubs` package), unless
-        // it isn't an identifier, as for the `.dist-info` directory itself.
+        // Each RECORD line is a file path like `requests/api.py`. The text before the first `/` or `.`
+        // is a top-level module this package provides (`foo-stubs` counts as `foo`). Skip it if it
+        // isn't a valid identifier, e.g. the `requests-2.31.dist-info` directory.
         for line in record.lines() {
             let component = line.split(['/', ',']).next().unwrap_or_default();
             let module = component
@@ -944,9 +942,7 @@ fn distributions(site_packages: &Path) -> HashMap<Name, Package> {
     modules
 }
 
-/// A name that refers to a definition elsewhere.
 struct Use {
-    /// The range of the occurrence. For a relative module, it also covers the leading dots.
     range: TextRange,
     identifier: Identifier,
     kind: UseKind,
@@ -988,15 +984,14 @@ fn collect_expr_uses(x: &Expr, uses: &mut Vec<Use>) {
     x.recurse(&mut |x| collect_expr_uses(x, uses));
 }
 
-/// The position at which a use is resolved. At the identifier's last character, a dotted module
-/// name in an import resolves to the whole module rather than to its first component.
+/// Run "go-to-definition" for a use from its last character.
 fn use_position(x: &Use) -> TextSize {
     x.identifier.range.end() - TextSize::from(1)
 }
 
 fn preference() -> FindPreference {
     FindPreference {
-        // A call like `C()` refers to the class `C`, not to `C.__init__`.
+        // `C()` refers to the class `C`, not to `C.__init__`.
         resolve_call_dunders: false,
         ..Default::default()
     }
