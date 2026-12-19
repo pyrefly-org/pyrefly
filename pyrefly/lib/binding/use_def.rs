@@ -742,6 +742,7 @@ impl LookupExport for NoModules {
             origin: (module, name.clone()),
             is_final: false,
             final_has_declared_type: false,
+            type_check_only: false,
             defined_under_environment: false,
             ends_at_definition: false,
         }

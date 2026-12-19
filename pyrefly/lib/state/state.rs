@@ -4400,7 +4400,7 @@ impl<'a> LookupExport for TransactionHandle<'a> {
         let mut name = name.clone();
         let mut under_environment = false;
 
-        // The finality of the definition the chain ends at, if it ends at one.
+        // The metadata of the definition the chain ends at, if it ends at one.
         let definition = loop {
             // A chain may pass through a module more than once under different
             // names, so only a repeated (module, name) pair is a real cycle.
@@ -4423,6 +4423,7 @@ impl<'a> LookupExport for TransactionHandle<'a> {
                                 ExportStep::Resolved(Some((
                                     *is_final,
                                     exports.final_has_declared_type(&name),
+                                    exports.is_type_check_only(&name),
                                 )))
                             }
                             Some(ExportLocation::OtherModule(other_module, original_name)) => {
@@ -4450,8 +4451,9 @@ impl<'a> LookupExport for TransactionHandle<'a> {
 
         ExportOrigin {
             origin: (module, name),
-            is_final: definition.is_some_and(|(is_final, _)| is_final),
-            final_has_declared_type: definition.is_some_and(|(_, declared)| declared),
+            is_final: definition.is_some_and(|(is_final, _, _)| is_final),
+            final_has_declared_type: definition.is_some_and(|(_, declared, _)| declared),
+            type_check_only: definition.is_some_and(|(_, _, type_check_only)| type_check_only),
             ends_at_definition: definition.is_some(),
             defined_under_environment: under_environment,
         }

@@ -374,6 +374,8 @@ pub(crate) struct Definitions {
     pub(crate) deprecated: SmallMap<Name, Deprecation>,
     /// Names that are marked `Final`.
     pub(crate) final_names: SmallMap<Name, FinalName>,
+    /// Names whose definitions are decorated with `@type_check_only`.
+    pub(crate) type_check_only: SmallSet<Name>,
     /// Names with a definition inside an `if` whose tests depend on the environment, which
     /// another configuration would replace with another definition or none.
     pub(crate) environment_names: SmallSet<Name>,
@@ -786,6 +788,22 @@ impl DefinitionsBuilder {
             || self.decorator_special_export(func) == Some(SpecialExport::Deprecated)
     }
 
+    fn is_type_check_only_decorator(&self, expr: &Expr) -> bool {
+        let local_name = match expr {
+            Expr::Name(name) => Some(&name.id),
+            Expr::Attribute(ExprAttribute { value, .. }) => match &**value {
+                Expr::Name(base) => Some(&base.id),
+                _ => None,
+            },
+            _ => None,
+        };
+        let resolved = local_name.is_some_and(|name| self.inner.definitions.contains_key(name))
+            && self.decorator_special_export(expr) == Some(SpecialExport::TypeCheckOnly);
+        resolved
+            || (matches!(self.module_name.as_str(), "typing" | "typing_extensions")
+                && SpecialExport::from_syntax(expr) == Some(SpecialExport::TypeCheckOnly))
+    }
+
     fn stmts(&mut self, xs: &[Stmt]) {
         for x in xs {
             let previous = self.inner.last_finally_or_class;
@@ -1097,8 +1115,10 @@ impl DefinitionsBuilder {
             ) => {
                 self.inner.last_finally_or_class = Some(x.range());
                 let mut deprecated_decoration = None;
+                let mut is_type_check_only = false;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
+                    is_type_check_only |= self.is_type_check_only_decorator(&d.expression);
                     if deprecated_decoration.is_none() {
                         deprecated_decoration = parse_deprecation(&d.expression, |func| {
                             self.is_deprecated_decorator(func)
@@ -1119,6 +1139,9 @@ impl DefinitionsBuilder {
                 }
                 if let Some(decoration) = deprecated_decoration {
                     self.inner.deprecated.insert(name.id.clone(), decoration);
+                }
+                if is_type_check_only {
+                    self.inner.type_check_only.insert(name.id.clone());
                 }
                 self.add_identifier_with_docs(
                     name,
@@ -1389,12 +1412,14 @@ impl DefinitionsBuilder {
                 },
             ) => {
                 let mut is_overload = false;
+                let mut is_type_check_only = false;
                 let mut deprecated_decoration = None;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
                     is_overload = is_overload
                         || self.decorator_special_export(&d.expression)
                             == Some(SpecialExport::Overload);
+                    is_type_check_only |= self.is_type_check_only_decorator(&d.expression);
                     if deprecated_decoration.is_none() {
                         deprecated_decoration = parse_deprecation(&d.expression, |func| {
                             self.is_deprecated_decorator(func)
@@ -1409,6 +1434,9 @@ impl DefinitionsBuilder {
                     self.inner
                         .deprecated
                         .insert(name.id.clone(), deprecated_decoration);
+                }
+                if is_type_check_only {
+                    self.inner.type_check_only.insert(name.id.clone());
                 }
                 // The defaults are evaluated here, before the function is defined. A walrus in an
                 // annotation assigns here only where annotations are evaluated eagerly, which this
