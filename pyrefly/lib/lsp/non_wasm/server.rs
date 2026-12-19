@@ -3786,6 +3786,20 @@ impl Server {
         self.publish_diagnostics(diags, notebook_cell_urls, versions, source);
         if !matches!(source, DiagnosticSource::Streaming) {
             self.refresh_reference_code_lenses();
+            if !handles.is_empty()
+                && self
+                    .override_code_lens_refresh_support
+                    .load(Ordering::Relaxed)
+            {
+                self.connection
+                    .send(Message::Notification(new_notification::<
+                        OverrideCodeLensRefreshNotification,
+                    >(
+                        serde_json::json!(
+                        {}
+                    )
+                    )));
+            }
         }
         if self
             .initialize_params
@@ -3797,18 +3811,6 @@ impl Server {
             .unwrap_or(false)
         {
             self.send_request::<SemanticTokensRefreshRequest>(());
-        }
-        if !handles.is_empty()
-            && self
-                .override_code_lens_refresh_support
-                .load(Ordering::Relaxed)
-        {
-            self.connection
-                .send(Message::Notification(new_notification::<
-                    OverrideCodeLensRefreshNotification,
-                >(serde_json::json!(
-                    {}
-                ))));
         }
     }
 
