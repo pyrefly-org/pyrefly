@@ -928,6 +928,21 @@ class Foo:
 );
 
 testcase!(
+    test_invalid_abstract_method_sequence_subclass,
+    TestEnv::new().enable_invalid_abstract_method_error(),
+    r#"
+from abc import abstractmethod
+from collections.abc import Sequence
+
+class Child(Sequence[int]):
+    @abstractmethod
+    def f(self) -> None: ...
+
+Child()  # E: Cannot instantiate `Child` because the following members are abstract: `__len__`, `__getitem__`, `f`
+"#,
+);
+
+testcase!(
     test_abstract_method_with_implementation,
     TestEnv::new().enable_abstract_method_with_implementation_error(),
     r#"

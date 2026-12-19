@@ -87,7 +87,6 @@ use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
-use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
@@ -141,6 +140,7 @@ use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationStyle;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::AnnotationWithTarget;
+use crate::binding::binding::AssignToAttribute;
 use crate::binding::binding::AttrsSpecifier;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
@@ -438,11 +438,15 @@ pub(crate) enum TypeFormContext<'a> {
     FunctionArgument,
     /// Arguments to Generic[] or Protocol[]
     GenericBase,
-    /// Parameter annotation for a function
+    /// Ordinary parameter annotation. The initializer's explicit receiver is tracked separately.
     ParameterAnnotation,
+    /// The receiver of an instance `__init__`, which can specialize the constructed type.
+    InitReceiverAnnotation,
     ParameterArgsAnnotation,
     ParameterKwargsAnnotation,
     ReturnAnnotation,
+    /// The return annotation of a marked lookup's `__class_getitem__`.
+    TypeLookupDefinition,
     /// Constraints or upper bound for type variables
     TypeVarConstraint,
     /// Default values for each kind of type variable
@@ -1183,7 +1187,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> AnnotationWithTarget {
         match binding {
             BindingAnnotation::AnnotateExpr(target, x, class_key, override_func) => {
-                let type_form_context = target.type_form_context();
+                let type_form_context = if matches!(target, AnnotationTarget::Return(name) if name == &dunder::CLASS_GETITEM)
+                    && let Some(class_key) = class_key
+                    && let Some(class) = self.get_idx(*class_key).0.as_ref()
+                    && self.has_type_lookup_marker(class)
+                {
+                    TypeFormContext::TypeLookupDefinition
+                } else {
+                    target.type_form_context()
+                };
                 // Filter repeated inherited `Any` only when both this operation and
                 // its module collect diagnostics. Binding solves use active local
                 // collectors even for silent dependencies, whose module collector
@@ -1194,6 +1206,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && matches!(
                         type_form_context,
                         TypeFormContext::ParameterAnnotation
+                            | TypeFormContext::InitReceiverAnnotation
                             | TypeFormContext::ParameterArgsAnnotation
                             | TypeFormContext::ParameterKwargsAnnotation
                             | TypeFormContext::ReturnAnnotation
@@ -3353,10 +3366,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // ForwardToFirstUse is handled here too: the partial answer shortcut
         // lives in get_idx (before push), so by the time we reach solve_binding
         // the shortcut didn't match and we fall through to normal resolution.
-        if let Binding::Forward(fwd)
-        | Binding::PatternCapture(fwd)
-        | Binding::ForwardToFirstUse(fwd) = binding
-        {
+        let fwd = match binding {
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                Some(&checkpoint.target)
+            }
+            Binding::FieldRead { source: fwd, .. }
+            | Binding::Forward(fwd)
+            | Binding::PatternCapture(fwd)
+            | Binding::ForwardToFirstUse(fwd) => Some(fwd),
+            _ => None,
+        };
+        if let Some(fwd) = fwd {
             // An alias shares the target slot's allocation, so it can only be
             // recorded once that slot holds the answer. An answer the
             // `AnswerScope` holds instead must be copied.
@@ -3908,6 +3929,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || matches!(test.ty(), Type::Literal(lit) if lit.value == Lit::Bool(!runs_when))
     }
 
+    /// Solve the checkpoints that a checkpoint names, and the unsolved checkpoints that they name in
+    /// turn, oldest first. A checkpoint names only checkpoints made before it, so each finds those
+    /// it names solved, and solving a long chain of checkpoints takes a loop rather than a stack
+    /// frame per checkpoint. A checkpoint that the SCC being solved has already started in this
+    /// iteration counts as solved, so that each iteration visits each checkpoint once.
+    fn solve_checkpoints_first(&self, previous: &[Idx<Key>]) {
+        let unsolved = |idx: &Idx<Key>| !self.is_solved_or_started(*idx);
+        let mut pending: Vec<Idx<Key>> = previous.iter().copied().filter(unsolved).collect();
+        let mut found = SmallSet::new();
+        while let Some(idx) = pending.pop() {
+            if found.insert(idx)
+                && let Binding::FlowCheckpoint(checkpoint) = self.bindings().get(idx)
+            {
+                pending.extend(checkpoint.previous.iter().copied().filter(unsolved));
+            }
+        }
+        let mut found: Vec<Idx<Key>> = found.into_iter().collect();
+        found.sort();
+        for idx in found {
+            self.force_idx(idx);
+        }
+    }
+
     /// The binding that a read of `name` starts from, before any forwarding or flow narrowing.
     /// A merge in which every branch only narrowed the name, as after an earlier `if name:`,
     /// starts from the binding it narrowed.
@@ -3916,16 +3960,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .bindings()
             .read_target(ShortIdentifier::expr_name(name))
             .expect("a name read in a solved binding has a read");
-        loop {
-            let binding = self.bindings().get(idx);
-            idx = match binding {
-                Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => *next,
-                binding => match binding.forward_target() {
-                    Some(next) => next,
-                    None => return idx,
-                },
-            };
+        while let Some(next) = self.bindings().get(idx).before_narrowing_step() {
+            idx = next;
         }
+        idx
     }
 
     pub(crate) fn solve_expectation(
@@ -4739,6 +4777,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(cls) = &class.0 {
             let class_bases = self.get_base_types_for_class(cls);
             let class_field_map = self.get_class_field_map(cls);
+            self.validate_type_lookup_class(cls, cls.range(self), errors);
             self.check_consistent_override_for_class(cls, class_bases, &class_field_map, errors);
             self.check_descriptor_inheritance(cls, class_bases, errors);
             self.check_variance_for_class(cls, errors);
@@ -4954,10 +4993,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// #3728: flag `@abstractmethod` on a method of a class that is not abstract
-    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Such a class is
-    /// directly instantiable yet carries an unimplemented method. This runs as a
-    /// class-level diagnostic (alongside the override checks), so it forces no
-    /// field resolution for importers of the class and stays lazy.
+    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Stubs
+    /// can omit the runtime metaclass, so defer to the abstract-member check
+    /// if it already treats the method as abstract. This runs as a class-level
+    /// diagnostic without forcing field resolution for importers.
     fn check_invalid_abstract_methods(
         &self,
         cls: &Class,
@@ -4977,6 +5016,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // ones) and gives the definition range to report at.
             if field.is_abstract()
                 && let Some(range) = cls_fields.field_decl_range(name)
+                && !self
+                    .get_abstract_members_for_class(cls)
+                    .unimplemented_abstract_methods()
+                    .contains(name)
             {
                 self.error(
                     errors,
@@ -7697,21 +7740,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if ks.len() == 1 {
             self.get_idx(*ks.first().unwrap()).clone()
         } else {
-            let type_infos = ks
-                .iter()
-                .filter_map(|k| {
-                    let t = self.get_idx(*k);
-                    // Filter out all `@overload`-decorated types except the one that
-                    // accumulates all signatures into a Type::Overload.
-                    if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
-                        || !t.ty().is_overload()
-                    {
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
+            let type_infos = if let Some(effects) = &phi.effects {
+                self.loop_field_answers(phi.entering, effects)
+            } else {
+                ks.iter()
+                    .filter_map(|k| {
+                        let t = self.get_idx(*k);
+                        // Filter out all `@overload`-decorated types except the one that
+                        // accumulates all signatures into a Type::Overload.
+                        if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
+                            || !t.ty().is_overload()
+                        {
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let union_types = |ts| widen_loop_tuples(self.unions(ts), self, self.heap);
             if let Some(written_facets) = phi.written_facets {
                 // Every back edge keeps the value entering the loop, so the phi narrows it.
@@ -7733,35 +7779,67 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Handle `Binding::AssignToAttribute` in binding_to_type_info.
-    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    /// A field absent on entry cannot survive a join with the zero-iteration path.
+    /// Read only the last store of each field that can survive. The ordinary bindings still
+    /// check all the stores and retain the intermediate states for reads and exceptional exits.
+    #[inline(never)]
+    fn loop_field_answers(
+        &self,
+        entering: Idx<Key>,
+        effects: &[(Name, Idx<Key>)],
+    ) -> Vec<TypeInfo> {
+        let entering = self.get_idx(entering);
+        let mut back = entering.clone();
+        for (field, key) in effects {
+            let facet = FacetKind::Attribute(field.clone());
+            if entering.has_facet(&facet) {
+                let ty = self.get_idx(*key).type_at_facet(&facet).cloned();
+                back.update_for_assignment(&Vec1::new(facet), ty);
+            }
+        }
+        vec![back, entering.clone()]
+    }
+
+    /// A store reads its actual receiver even if the loop head has already checked the RHS.
     #[inline(never)]
     fn binding_to_type_info_assign_to_attribute(
         &self,
-        attr: &ExprAttribute,
-        got: &ExprOrBinding,
-        allow_assign_to_final: bool,
+        store: &AssignToAttribute,
         errors: &ErrorCollector,
     ) -> TypeInfo {
-        // NOTE: Deterministic pinning of placeholder types based on first use relies on an
-        // invariant: if `got` is used in the binding for a class field, we must always solve
-        // that `ClassField` binding *before* analyzing `got`.
-        //
-        // This should be the case since contextual typing requires working out the class field
-        // type information first, but is difficult to see from a skim.
+        let attr = &store.attr;
+        // Resolve the field before the RHS: a class field can pin its first use here.
         let base = self.expr_infer(&attr.value, errors);
-        self.check_private_module_attribute_access(&base, &attr.attr, errors);
+        let narrowed = match store.effect {
+            Some(effect) => self
+                .get_idx(effect)
+                .type_at_facet(&FacetKind::Attribute(attr.attr.id.clone()))
+                .cloned(),
+            None => self.check_attribute_effect(&base, store, errors),
+        };
+        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), narrowed)
+    }
+
+    #[inline(never)]
+    fn check_attribute_effect(
+        &self,
+        base: &Type,
+        store: &AssignToAttribute,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let attr = &store.attr;
+        self.check_private_module_attribute_access(base, &attr.attr, errors);
         self.record_attribute_definition_index(
-            &base,
+            base,
             &attr.attr.id,
             attr.attr.range,
             AttributeReferenceKind::Textual,
         );
         let res = self.check_assign_to_attribute_and_infer_narrow(
-            &base,
+            base,
             &attr.attr.id,
-            got,
-            allow_assign_to_final,
+            &store.value,
+            store.allow_assign_to_final,
             attr.range,
             errors,
         );
@@ -7769,7 +7847,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(ty) = &res.target_type {
             self.record_type_trace(attr.range, ty);
         }
-        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), res.narrowed)
+        res.narrowed
     }
 
     /// The value of the name that a store to the facet `target`, an attribute or an item, goes
@@ -7979,7 +8057,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         match binding {
-            Binding::Forward(k) | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FieldRead { source: k, .. }
+            | Binding::Forward(k)
+            | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                self.get_idx(checkpoint.target).clone()
+            }
             Binding::PromoteForward(k) => self.resolve_promote_forward(*k),
             Binding::ForwardToFirstUse(k) => {
                 if let Some(def_idx) = self.def_idx_for_forward_to_first_use(*k)
@@ -8017,12 +8101,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.binding_to_type_info_name_assign(binding, x.expr.as_ref(), errors)
                 }
             }
-            Binding::AssignToAttribute(x) => self.binding_to_type_info_assign_to_attribute(
-                &x.attr,
-                &x.value,
-                x.allow_assign_to_final,
-                errors,
-            ),
+            Binding::AttributeEffect(store, receiver) => {
+                self.attribute_effect(*store, *receiver, errors)
+            }
+            Binding::AssignToAttribute(x) => {
+                self.binding_to_type_info_assign_to_attribute(x, errors)
+            }
             Binding::AssignToSubscript(x) => {
                 self.binding_to_type_info_assign_to_subscript(&x.0, &x.1, errors)
             }
@@ -8034,6 +8118,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 TypeInfo::of_ty(self.binding_to_type(binding, errors))
             }
         }
+    }
+
+    #[inline(never)]
+    fn attribute_effect(
+        &self,
+        store: Idx<Key>,
+        receiver: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let Binding::AssignToAttribute(x) = self.bindings().get(store) else {
+            unreachable!("an attribute effect belongs to a direct attribute assignment")
+        };
+        let base = self.get_idx(receiver).ty().clone();
+        let narrowed = self.check_attribute_effect(&base, x, errors);
+        let mut result = TypeInfo::of_ty(base);
+        result.update_for_assignment(
+            &Vec1::new(FacetKind::Attribute(x.attr.attr.id.clone())),
+            narrowed,
+        );
+        result
     }
 
     fn populate_dict_literal_facets(
@@ -8510,6 +8614,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_to_type(&self, binding: &Binding, errors: &ErrorCollector) -> Type {
         match binding {
             Binding::Forward(..)
+            | Binding::FlowCheckpoint(..)
             | Binding::PatternCapture(..)
             | Binding::PromoteForward(..)
             | Binding::ForwardToFirstUse(..)
@@ -8517,6 +8622,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Binding::LoopPhi(..)
             | Binding::Gated(..)
             | Binding::Narrow(..)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(..)

@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
+use std::ptr;
 use std::slice;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -102,6 +103,7 @@ use crate::binding::binding::KeyExport;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::scope::is_constant_name;
+use crate::binding::use_def::UseDefWalk;
 use crate::error::error::ErrorQuickFix;
 use crate::error::suppress::detect_line_ending;
 use crate::export::doc_ranges::class_doc_ranges;
@@ -592,10 +594,13 @@ fn reference_assignment_group<'a>(
         let Binding::Phi(_, branches, _) = bindings.get(idx) else {
             unreachable!("An Anywhere binding must merge assignments");
         };
-        branches
-            .iter()
-            .any(|branch| bindings.idx_to_key(branch.value_key).range() == definition_range)
-            .then_some((name_and_range.1, branches.as_ref()))
+        // The scope's static range is its first definition of the name, which the group leaves
+        // out when it is a parameter.
+        (name_and_range.1 == definition_range
+            || branches
+                .iter()
+                .any(|branch| bindings.idx_to_key(branch.value_key).range() == definition_range))
+        .then_some((name_and_range.1, branches.as_ref()))
     })
 }
 
@@ -2478,15 +2483,16 @@ impl<'a> Transaction<'a> {
     }
 
     /// The export the key `idx` of `handle`'s bindings (a key of the main table, or a read's
-    /// target) leads to.
-    pub(crate) fn key_to_export(
+    /// target) leads to, found by `walk`, a walk over those bindings.
+    fn key_to_export(
         &self,
+        walk: &mut UseDefWalk<'_>,
         handle: &Handle,
         idx: Idx<Key>,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         self.ad_hoc_solve(handle, "key_to_export", |solver| {
-            self.key_to_export_with_solver(&solver, handle, idx, preference)
+            self.key_to_export_with_solver(&solver, walk, handle, idx, preference)
         })
         .flatten()
     }
@@ -2617,18 +2623,24 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    /// Like `key_to_export`, with a solver for `handle` that the caller creates. A caller that
-    /// looks up many keys, such as semantic tokens, shares one solver between them.
+    /// Like `key_to_export`, with a solver for `handle` and a walk over its bindings that the caller
+    /// creates. A caller that looks up many keys, such as semantic tokens, shares one solver and one
+    /// walk between them.
     pub(crate) fn key_to_export_with_solver(
         &self,
         solver: &AnswersSolver<TransactionHandle<'_>>,
+        walk: &mut UseDefWalk<'_>,
         handle: &Handle,
         idx: Idx<Key>,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         let answers = solver.current();
         let bindings = answers.bindings();
-        let def_key = find_definition_key_from(bindings, idx)?;
+        debug_assert!(
+            ptr::eq(walk.bindings(), bindings),
+            "the walk is over the bindings of another module"
+        );
+        let def_key = find_definition_key_from(walk, idx)?;
         let intermediate_definition = create_intermediate_definition_from(bindings, def_key)?;
         let (definition_handle, mut export) =
             self.resolve_intermediate_definition(handle, intermediate_definition, preference)?;
@@ -2712,34 +2724,27 @@ impl<'a> Transaction<'a> {
         key: &Key,
         preference: FindPreference,
     ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
-        self.find_export_at(handle, preference, |bindings| {
-            bindings.key_to_idx_hashed_opt(Hashed::new(key))
-        })
-    }
-
-    fn find_export_for_read(
-        &self,
-        handle: &Handle,
-        read: ShortIdentifier,
-        preference: FindPreference,
-    ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
-        self.find_export_at(handle, preference, |bindings| bindings.read_target(read))
-    }
-
-    /// The export of the key of `handle`'s bindings that `idx` finds, if it finds one.
-    fn find_export_at(
-        &self,
-        handle: &Handle,
-        preference: FindPreference,
-        idx: impl FnOnce(&Bindings) -> Option<Idx<Key>>,
-    ) -> Result<Option<(Handle, Export)>, EmptyResponseReason> {
         let answers = self
             .get_answers(handle)
             .ok_or(EmptyResponseReason::AnswersNotFound)?;
-        let Some(idx) = idx(answers.bindings()) else {
+        let bindings = answers.bindings();
+        let Some(idx) = bindings.key_to_idx_hashed_opt(Hashed::new(key)) else {
             return Ok(None);
         };
-        Ok(self.key_to_export(handle, idx, preference))
+        Ok(self.key_to_export(&mut bindings.use_def(), handle, idx, preference))
+    }
+
+    /// The export that the name read at `read` finds, by `walk`, a walk over the bindings of
+    /// `handle`.
+    fn find_export_for_read(
+        &self,
+        walk: &mut UseDefWalk<'_>,
+        handle: &Handle,
+        read: ShortIdentifier,
+        preference: FindPreference,
+    ) -> Option<(Handle, Export)> {
+        let idx = walk.bindings().read_target(read)?;
+        self.key_to_export(walk, handle, idx, preference)
     }
 
     fn find_definition_for_name_def(
@@ -2786,6 +2791,27 @@ impl<'a> Transaction<'a> {
         name: &Identifier,
         preference: FindPreference,
     ) -> Result<Option<FindDefinitionItemWithDocstring>, EmptyResponseReason> {
+        let answers = self
+            .get_answers(handle)
+            .ok_or(EmptyResponseReason::AnswersNotFound)?;
+        self.find_definition_for_name_use_with_walk(
+            &mut answers.bindings().use_def(),
+            handle,
+            name,
+            preference,
+        )
+    }
+
+    /// Like `find_definition_for_name_use`, with a walk over the bindings of `handle` that the
+    /// caller creates. A caller that looks up many names of one module, such as a report, shares
+    /// one walk between them.
+    pub(crate) fn find_definition_for_name_use_with_walk(
+        &self,
+        walk: &mut UseDefWalk<'_>,
+        handle: &Handle,
+        name: &Identifier,
+        preference: FindPreference,
+    ) -> Result<Option<FindDefinitionItemWithDocstring>, EmptyResponseReason> {
         let Some((
             handle,
             Export {
@@ -2794,7 +2820,7 @@ impl<'a> Transaction<'a> {
                 doc_ranges,
                 ..
             },
-        )) = self.find_export_for_read(handle, ShortIdentifier::new(name), preference)?
+        )) = self.find_export_for_read(walk, handle, ShortIdentifier::new(name), preference)
         else {
             return Ok(None);
         };
@@ -5567,9 +5593,17 @@ impl<'a> Transaction<'a> {
         let name = Name::new(module.code_at(range));
         let assignments = |range: TextRange| {
             let (static_range, branches) = reference_assignment_group(bindings, &name, range)?;
+            // A parameter is bound before the assignments in its body, so it is the scope's
+            // static definition of the name, and the assignment group leaves it out.
+            let parameter = Key::Definition(ShortIdentifier::from_text_range(static_range));
+            let parameter = bindings
+                .key_to_idx_hashed_opt(Hashed::new(&parameter))
+                .filter(|idx| bindings.get(*idx).symbol_kind() == Some(SymbolKind::Parameter))
+                .map(|idx| bindings.idx_to_key(idx));
             let ranges = branches
                 .iter()
                 .map(|branch| bindings.idx_to_key(branch.value_key))
+                .chain(parameter)
                 .filter(|key| self.local_definition_range(handle, key).is_some())
                 .map(Ranged::range)
                 .filter(|range| module.code_at(*range) == name.as_str())
@@ -5987,7 +6021,8 @@ impl<'a> Transaction<'a> {
                 self.local_definition_range(handle, key)
                     .is_some_and(|location| definition_ranges.contains(&location))
             };
-            if let Some(answers) = self.get_answers(handle) {
+            let answers = self.get_answers(handle);
+            if let Some(answers) = &answers {
                 let bindings = answers.bindings();
                 references.extend(bindings.dunder_all_entries().iter().filter_map(|entry| {
                     (entry.id == *expected_name
@@ -6002,16 +6037,23 @@ impl<'a> Transaction<'a> {
                 prefer_pyi: false,
                 ..Default::default()
             };
+            let walk = answers
+                .as_deref()
+                .map(|answers| RefCell::new(answers.bindings().use_def()));
             let is_valid_use = |x: &ExprName| {
                 x.id() == expected_name
-                    && self
-                        .find_export_for_read(handle, ShortIdentifier::expr_name(x), preference)
-                        .ok()
-                        .flatten()
+                    && walk.as_ref().is_some_and(|walk| {
+                        self.find_export_for_read(
+                            &mut walk.borrow_mut(),
+                            handle,
+                            ShortIdentifier::expr_name(x),
+                            preference,
+                        )
                         .is_some_and(|(def_handle, export)| {
                             def_handle.path() == handle.path()
                                 && definition_ranges.contains(&export.location)
                         })
+                    })
             };
             let module_info = self.get_module_info(handle);
             // Only strings that mention the name can hold a forward reference to it.

@@ -299,6 +299,42 @@ impl AnswerScope {
         })
     }
 
+    /// Whether the scope retains nothing, as a new scope does.
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        generations.len() == 0
+            && generation_indices.borrow().is_empty()
+            && module_providers.len() == 0
+            && module_provider_indices.borrow().is_empty()
+            && temporary_answers.len() == 0
+    }
+
+    /// Drop everything the scope retains, so that it serves the next calculation as a new scope
+    /// would. A scope that retains nothing is left alone, without zeroing its inline storage.
+    pub(crate) fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        *generations = AppendOnlyVec::new();
+        generation_indices.get_mut().clear();
+        *module_providers = AppendOnlyVec::new();
+        module_provider_indices.get_mut().clear();
+        *temporary_answers = AppendOnlyVec::new();
+    }
+
     fn retain_answer<'answer>(&'answer self, answer: GenerationAnswer<'_>) -> &'answer AnyAnswer {
         let generation_id = Rc::as_ptr(answer.generation) as usize;
         let generation_index = match self.generation_indices.borrow_mut().entry(generation_id) {
@@ -1085,6 +1121,16 @@ impl CalcStack {
         scc_stack
             .last()
             .is_some_and(|scc| scc.iterative.iteration <= 1)
+    }
+
+    /// Whether `target` is a member of the top SCC whose calculation has started in the current
+    /// iteration.
+    fn is_started_iteration_member(&self, target: &CalcId) -> bool {
+        self.scc_stack
+            .borrow()
+            .last()
+            .and_then(|scc| scc.node_state.get(target))
+            .is_some_and(|state| !matches!(state, SccNodeState::Fresh))
     }
 
     /// Get the lightweight summary of a target's iteration node state in
@@ -3016,6 +3062,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.force_idx(idx).0
     }
 
+    /// Whether the answer for `idx` is published, or `idx` is a member of the SCC being solved whose
+    /// calculation has started in the current iteration.
+    pub(crate) fn is_solved_or_started(&self, idx: Idx<Key>) -> bool {
+        self.current().get_idx(idx).is_some()
+            || self.stack().is_started_iteration_member(&CalcId(
+                self.answers.handle().dupe(),
+                Key::to_anyidx(idx),
+            ))
+    }
+
     /// Calculate `idx` and report whether the returned answer is the one
     /// published in its result slot.
     ///
@@ -3407,8 +3463,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // for convergence comparisons: without forcing, structurally identical
         // answers can appear different due to unresolved Var IDs.
         let mut forced = answer;
-        forced.visit_mut(&mut |x| self.current.solver().force_mut(x, self));
-        K::seal(&mut forced);
+        K::force_and_seal(&mut forced, &mut |x| {
+            self.current.solver().force_mut(x, self)
+        });
 
         let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(forced));
 
@@ -4870,6 +4927,29 @@ mod scc_tests {
     }
 
     #[test]
+    fn test_checkpoint_is_started_only_in_the_current_iteration() {
+        let key = CalcId::for_test("m", 0);
+        let stack = make_calc_stack(&[]);
+        let mut scc = make_test_scc(fresh_nodes(&[key.dupe()]), key.dupe(), 0);
+        scc.reset_for_cold_start();
+        stack.push_scc(scc);
+        assert!(!stack.is_started_iteration_member(&key));
+        stack.set_iteration_node_in_progress(&key);
+        assert!(stack.is_started_iteration_member(&key));
+        let mut scc = stack.scc_stack.borrow_mut().pop().unwrap();
+        scc.node_state.insert(key.dupe(), done_for_test());
+        stack.push_scc(scc);
+        assert!(stack.is_started_iteration_member(&key));
+        stack
+            .scc_stack
+            .borrow_mut()
+            .last_mut()
+            .unwrap()
+            .advance_to_next_warm_iteration();
+        assert!(!stack.is_started_iteration_member(&key));
+    }
+
+    #[test]
     fn test_driver_defers_scc_with_live_member_frame() {
         let member = CalcId::for_test("m", 0);
         let calc_stack = make_calc_stack(&[member.dupe()]);
@@ -5899,5 +5979,39 @@ mod scc_tests {
             BTreeSet::from([own, imported[0].dupe(), imported[1].dupe()]).len(),
             3,
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_scope_tests {
+    use super::*;
+    use crate::test::util::mk_state;
+
+    #[test]
+    fn test_clear_drops_everything_the_scope_retains() {
+        let (handle, state) = mk_state("x = 1");
+        let solutions = Arc::new(state.reader().get_solutions(&handle).unwrap().clone());
+        let answer = || AnswerBox::new(TypeInfo::of_ty(Type::None));
+        let generation = Rc::new(AnswerGeneration::new());
+        let answer_index = generation.answers.push(AnyAnswer::new::<Key>(answer()));
+        let module = ArcId::new(());
+
+        let mut scope = AnswerScope::new();
+        scope.retain_answer(GenerationAnswer {
+            generation: &generation,
+            answer_index,
+        });
+        scope.retain_module(&module, || AnswerProvider::Solutions(solutions));
+        scope.hold_temporary::<Key>(answer());
+        assert!(scope.generations.len() == 1 && scope.generation_indices.borrow().len() == 1);
+        assert!(
+            scope.module_providers.len() == 1 && scope.module_provider_indices.borrow().len() == 1
+        );
+        assert_eq!(scope.temporary_answers.len(), 1);
+
+        scope.clear();
+        assert!(scope.is_empty());
+        // The scope gave up its references to what it retained.
+        assert_eq!(Rc::strong_count(&generation), 1);
     }
 }

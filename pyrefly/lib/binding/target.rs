@@ -235,7 +235,7 @@ impl<'a> BindingsBuilder<'a> {
             NameReadInfo::ImplicitImport { .. } | NameReadInfo::NotFound => false,
         };
         if name_is_defined {
-            self.scopes.write_facet_in_current_flow(name, idx);
+            self.write_facet_in_current_flow(name, idx);
         }
     }
 
@@ -294,6 +294,7 @@ impl<'a> BindingsBuilder<'a> {
         let idx = self.insert_binding_current(
             user,
             Binding::AssignToAttribute(Box::new(AssignToAttribute {
+                effect: None,
                 attr,
                 value: Box::new(value.clone()),
                 // An augmented assignment reads the attribute first, so it never initializes it.

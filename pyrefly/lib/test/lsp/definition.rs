@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::fmt::Write;
 use std::fs;
 use std::slice;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::lsp::fastapi_endpoint_support::report_with_framework;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::code_frame_of_source_at_range;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
@@ -201,6 +203,105 @@ def foo(xs: list[int]) -> None:
         report.contains("2 | def foo(xs: list[int]) -> None:\n            ^^"),
         "{report}"
     );
+}
+
+// A forward reference to a class in a string in its own decorators goes to the class, which typing
+// reads it as.
+#[test]
+fn goto_def_forward_ref_to_class_in_its_own_decorator() {
+    let code = r#"
+from typing import Callable, cast
+
+@cast("Callable[[type[Foo]], int]", lambda cls: 1)
+#                      ^
+class Foo: ...
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("6 | class Foo: ...\n          ^^^"),
+        "{report}"
+    );
+}
+
+// A class body reads `x` from the module on the branch that sets no value of the class's own, so
+// both definitions reach the read. Bug: the walk's shortcut for a join of narrows of one value
+// skips that branch, so go-to-definition goes to the class's value.
+#[test]
+fn goto_def_class_body_value_after_a_branch() {
+    let code = r#"
+def foo() -> bool: ...
+x = "a"
+class Foo:
+    if foo():
+        pass
+    else:
+        x = 2
+    y = x
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("8 |         x = 2\n            ^"),
+        "{report}"
+    );
+}
+
+// A read after many narrows of a name, each by an `if` statement, goes to the name's definition,
+// however long the chain of narrows is.
+#[test]
+fn goto_def_after_many_narrows() {
+    let code = format!(
+        "\ndef foo(x: int | None) -> None:\n{}    print(x)\n#         ^\n",
+        "    if x is not None:\n        pass\n".repeat(150)
+    );
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("2 | def foo(x: int | None) -> None:\n            ^"),
+        "{report}"
+    );
+}
+
+// With no import of `a` before a loop, `a` may be unset at the loop's head, so `import a.b` in the
+// loop extends no earlier import of `a`: it is an import of `a` itself.
+#[test]
+fn goto_def_module_import_in_loop() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    for x in xs:
+        import a.b
+    print(a)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("a", "x = 1\n"), ("a.b", "x = 1\n")],
+        get_test_report,
+    );
+    assert!(!report.contains("Definition Result: None"), "{report}");
+}
+
+// With an import of `a` before a loop, `import a.b` in the loop makes a module alias that extends the
+// value of `a` at the loop's head, which goes to that import before the alias's own loop back edge.
+#[test]
+fn goto_def_module_alias_in_loop_after_import() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    import a.c
+    for x in xs:
+        import a.b
+    print(a)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[
+            ("main", code),
+            ("a", "x = 1\n"),
+            ("a.b", "x = 1\n"),
+            ("a.c", "x = 1\n"),
+        ],
+        get_test_report,
+    );
+    assert!(!report.contains("Definition Result: None"), "{report}");
 }
 
 #[test]
@@ -5835,4 +5936,84 @@ Definition Result: None
         .trim(),
         report.trim(),
     );
+}
+
+#[test]
+fn goto_def_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(report.contains("def f(x: C) -> None:"), "got: {report}");
+}
+
+#[test]
+fn goto_def_of_import_after_long_narrow_chain() {
+    let mut library = String::from(
+        "class Function:\n    restype: object\nclass Library:\n    def __getattr__(self, name: str) -> Function: ...\n\
+         def load() -> Library | None: ...\nlib = load()\nif lib is None:\n    raise ImportError()\n",
+    );
+    for i in 0..150 {
+        library.push_str(&format!("lib.f{i}.restype = {i}\n"));
+    }
+    let main = "from library import lib\nlib\n# ^\n";
+    let report = get_batched_lsp_operations_report(
+        &[("main", main), ("library", &library)],
+        get_test_report,
+    );
+    assert!(report.contains("lib = load()"), "got: {report}");
+}
+
+// A merge before a long chain of narrows still leads back to the parameter.
+#[test]
+fn goto_def_after_merge_and_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str(
+        "def f(x: C, cond: bool) -> None:\n    if cond:\n        assert x.a0 is not None\n",
+    );
+    for i in 1..199 {
+        writeln!(code, "    assert x.a{i} is not None").unwrap();
+    }
+    code.push_str("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(
+        report.contains("def f(x: C, cond: bool) -> None:"),
+        "got: {report}"
+    );
+}
+
+// Neither scope binds the global that it narrows.
+#[test]
+fn goto_def_of_global_after_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str("g = C()\nclass K:\n");
+    for i in 0..150 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\ndef f() -> None:\n");
+    for i in 0..199 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("g = C()").count(), 2, "got: {report}");
+}
+
+// A write to an attribute of a global in a function starts from a promoted read.
+#[test]
+fn goto_def_of_global_written_in_function() {
+    let mut code = String::from("class C:\n    a: int = 0\ng = C()\n");
+    for writes in [99, 199] {
+        writeln!(code, "def f{writes}() -> None:").unwrap();
+        for _ in 0..writes {
+            code.push_str("    g.a = 1\n");
+        }
+        code.push_str("    g\n#   ^\n");
+    }
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("3 | g = C()").count(), 2, "got: {report}");
 }

@@ -32,6 +32,7 @@ use crate::state::lsp::FindPreference;
 use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
@@ -1900,17 +1901,7 @@ Record(value='text')
             let call_type = transaction
                 .get_expected_type_at(&main, position)
                 .map(|ty| ty.display_with(&type_env).to_string());
-            // Signature help cannot currently recover this generic call's parameter type.
-            if caller[..offset]
-                .lines()
-                .last()
-                .unwrap()
-                .starts_with("generic(")
-            {
-                assert!(call_type.is_none());
-            } else {
-                assert_eq!(call_type, Some("str".to_owned()));
-            }
+            assert_eq!(call_type, Some("str".to_owned()));
             let expected = if retention == Require::Everything {
                 Some("str".to_owned())
             } else {
@@ -5209,8 +5200,7 @@ class Container[T]:
 }
 
 #[test]
-fn hover_on_class_type_parameter_shows_bivariant_as_invariant() {
-    // T is unused in the class body — bivariant, but displayed as invariant
+fn hover_on_unused_class_type_parameter_shows_covariance() {
     let code = r#"
 class Phantom[T]:
 #             ^
@@ -5218,8 +5208,8 @@ class Phantom[T]:
 "#;
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(
-        report.contains("(type parameter) T: T@Phantom (invariant)"),
-        "Expected bivariant displayed as invariant, got: {report}"
+        report.contains("(type parameter) T: T@Phantom (covariant)"),
+        "Expected covariant hover, got: {report}"
     );
 }
 
@@ -6268,4 +6258,176 @@ def f(v: object) -> None:
 "#;
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(report.contains("(attribute) x: int"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_after_one_more_narrow_than_listed() {
+    let mut code = String::from("class C:\n");
+    for i in 0..11 {
+        code.push_str(&format!("    a{i}: int | None\n"));
+    }
+    code.push_str("def f(x: C) -> None:\n");
+    for i in 0..11 {
+        code.push_str(&format!("    assert x.a{i} is not None\n"));
+    }
+    code.push_str("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    assert!(
+        report.contains("Narrowed by 1 earlier condition"),
+        "got: {report}"
+    );
+    assert!(!report.contains("earlier conditions"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_of_attribute_after_narrows_of_another() {
+    let mut code =
+        String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
+    code.push_str("    assert x.a is not None\n");
+    for _ in 0..20 {
+        code.push_str("    assert x.b is not None\n");
+    }
+    code.push_str("    x.a\n#     ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // Only the narrow of `x.a` is a source of its type.
+    assert!(report.contains("`x.a is not None`"), "got: {report}");
+    assert!(!report.contains("x.b"), "got: {report}");
+}
+
+#[test]
+fn hover_after_writes_at_checkpoint_boundary() {
+    for writes in [99, 100, 199, 200] {
+        let code = format!(
+            "def f() -> dict[str, int]:\n    foo: dict[str, int] = {{}}\n{}    return foo\n#          ^\n",
+            "    foo['x'] = 1\n".repeat(writes)
+        );
+        let report =
+            get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+                match get_hover(&state.transaction(), handle, position, false) {
+                    Some(Hover {
+                        contents: Contents::MarkupContent(markup),
+                        ..
+                    }) => markup.value,
+                    _ => "None".to_owned(),
+                }
+            });
+        assert!(
+            report.contains("(variable) foo: dict[str, int]"),
+            "{writes}: {report}"
+        );
+        assert!(
+            !report.contains("Inferred from first use"),
+            "{writes}: {report}"
+        );
+    }
+}
+
+#[test]
+fn hover_type_sources_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // The sources list the latest narrows and count the earlier ones, back through the chain's
+    // checkpoints to its first narrow.
+    assert!(report.contains("x: C"), "got: {report}");
+    assert!(report.contains("`x.a149 is not None`"), "got: {report}");
+    assert!(!report.contains("`x.a0 is not None`"), "got: {report}");
+    assert!(
+        report.contains("Narrowed by 140 earlier conditions"),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_type_sources_of_attribute_after_long_narrow_chain() {
+    let mut code =
+        String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
+    code.push_str("    assert x.a is not None\n");
+    for _ in 0..300 {
+        code.push_str("    assert x.b is not None\n");
+    }
+    code.push_str("    x.a\n#     ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // Only the narrow of `x.a` is a source of its type.
+    assert!(report.contains("`x.a is not None`"), "got: {report}");
+    assert!(!report.contains("x.b"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_of_attribute_in_class_pattern() {
+    let code = r#"
+class Foo:
+    __match_args__ = ("a", "b")
+    a: int | None
+    b: int | None
+def f(x: Foo):
+    match x:
+        case Foo(a=int()):
+            x.a
+#             ^
+            x.b
+#             ^
+    match x:
+        case Foo(int()):
+            x.a
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    let (keyword, rest) = report
+        .split_once("11 |")
+        .expect("hover on `x.b` in the keyword pattern");
+    let (sibling, positional) = rest
+        .split_once("15 |")
+        .expect("hover on `x.a` in the positional pattern");
+    // The keyword pattern's guard of `a` explains `a`, and not its sibling `b`.
+    assert!(keyword.contains("`isinstance(x.a, int)`"), "got: {report}");
+    assert!(!sibling.contains("x.a"), "got: {report}");
+    // A positional slot may be any attribute, so it explains `a`.
+    assert!(
+        positional.contains("`isinstance(x.<match_arg 0>, int)`"),
+        "got: {report}"
+    );
 }

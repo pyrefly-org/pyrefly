@@ -81,6 +81,7 @@ use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
 use crate::type_level_dsl::ShapeDslDiagnostic;
 use crate::type_level_dsl::TypeLevelDslCall;
+use crate::type_lookup::TypeLookupApplication;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::Restriction;
@@ -1145,6 +1146,8 @@ pub enum Type {
     /// boundaries; experimental `MapIntTuples` parameter patterns instead expose the ordinary
     /// collection view appropriate to regular or unpacked variadic parameters.
     TypeLevelDslCall(Box<TypeLevelDslCall>),
+    /// A type lookup whose operands have not yet been specialized.
+    TypeLookupApplication(Box<TypeLookupApplication>),
     /// A function declared using the `def` keyword.
     /// Note that the FunctionKind metadata doesn't participate in subtyping, and thus two types with distinct metadata are still subtypes.
     Function(Box<Function>),
@@ -1315,6 +1318,7 @@ impl Visit for Type {
             Type::Callable(x) => x.visit(f),
             Type::Overloaded(x) => x.visit(f),
             Type::TypeLevelDslCall(x) => x.visit(f),
+            Type::TypeLookupApplication(x) => x.args.visit(f),
             Type::Function(x) => x.visit(f),
             Type::BoundMethod(x) => x.visit(f),
             Type::Overload(x) => x.visit(f),
@@ -1378,6 +1382,7 @@ impl VisitMut for Type {
             Type::Callable(x) => x.visit_mut(f),
             Type::Overloaded(x) => x.visit_mut(f),
             Type::TypeLevelDslCall(x) => x.visit_mut(f),
+            Type::TypeLookupApplication(x) => x.args.visit_mut(f),
             Type::Function(x) => x.visit_mut(f),
             Type::BoundMethod(x) => x.visit_mut(f),
             Type::Overload(x) => x.visit_mut(f),
@@ -1752,14 +1757,35 @@ impl Type {
     }
 
     fn visit_type_variables<'a>(&'a self, f: &mut dyn FnMut(TypeVariable<'a>)) {
-        fn visit<'a>(ty: &'a Type, f: &mut dyn FnMut(TypeVariable<'a>)) {
-            if let Some(tv) = TypeVariable::new(ty) {
-                f(tv);
-                return;
-            }
-            ty.recurse_type_variable_positions(&mut |inside| visit(inside, f));
+        self.visit_type_variables_impl::<true>(f);
+    }
+
+    fn visit_type_variables_impl<'a, const VISIT_LOOKUP_OPERANDS: bool>(
+        &'a self,
+        f: &mut dyn FnMut(TypeVariable<'a>),
+    ) {
+        if !VISIT_LOOKUP_OPERANDS && matches!(self, Type::TypeLookupApplication(_)) {
+            return;
         }
-        visit(self, f)
+        if let Some(tv) = TypeVariable::new(self) {
+            f(tv);
+        } else {
+            self.recurse_type_variable_positions(&mut |inside| {
+                inside.visit_type_variables_impl::<VISIT_LOOKUP_OPERANDS>(f);
+            });
+        }
+    }
+
+    /// Variables that a gradual comparison may constrain. A lookup's result
+    /// does not provide evidence about its operands.
+    pub fn collect_maybe_placeholder_vars_for_any(&self) -> Vec<Var> {
+        let mut vars = Vec::new();
+        self.visit_type_variables_impl::<false>(&mut |t| {
+            if let TypeVariable::Var(var) = t {
+                vars.push(var);
+            }
+        });
+        vars
     }
 
     pub fn for_each_quantified<'a>(&'a self, f: &mut impl FnMut(&'a Quantified)) {
@@ -1825,8 +1851,8 @@ impl Type {
         }
     }
 
-    /// The mutable form of [`Type::recurse_with_type_parameter_scopes`].
-    pub(crate) fn recurse_with_type_parameter_scopes_mut(
+    /// Visit immediate children, threading enclosing type parameter binders into the visitor.
+    pub fn recurse_with_type_parameter_scopes_mut(
         &mut self,
         in_scope: &mut Vec<Quantified>,
         f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
@@ -2831,6 +2857,11 @@ impl Type {
         match self {
             Type::Callable(callable) => Some(*callable),
             Type::Function(function) => Some(function.signature),
+            Type::Forall(forall) => match forall.body {
+                Forallable::Function(function) => Some(function.signature),
+                Forallable::Callable(callable) => Some(callable),
+                Forallable::TypeAlias(_) => None,
+            },
             Type::BoundMethod(bound_method) => match bound_method.func {
                 BoundMethodType::Function(function) => Some(function.signature),
                 BoundMethodType::Forall(forall) => Some(forall.body.signature),
@@ -2845,9 +2876,10 @@ impl Type {
         self.toplevel_func_metadata().map(|meta| &meta.kind)
     }
 
-    /// Returns whether some type annotation expresses a type equivalent to this one. The
-    /// annotation may refer to newly defined classes, such as a callback protocol for a callable
-    /// type that the `Callable` special form cannot express.
+    /// Returns whether an annotation usable in `assert_type` can express an equivalent type.
+    /// This does not include forms that are only allowed in a return annotation, such as
+    /// type lookup applications. The annotation may refer to newly defined classes, such as
+    /// a callback protocol for a callable type that the `Callable` special form cannot express.
     pub fn is_spellable(&self) -> bool {
         !self.any(|ty| match ty {
             Type::Overloaded(_)
@@ -2855,7 +2887,8 @@ impl Type {
             | Type::Module(_)
             | Type::SpecialForm(_)
             | Type::TypeAlias(_)
-            | Type::SuperInstance(_) => true,
+            | Type::SuperInstance(_)
+            | Type::TypeLookupApplication(_) => true,
             Type::Literal(_)
             | Type::LiteralString(_)
             | Type::Callable(_)
@@ -2918,6 +2951,11 @@ impl Type {
 
     /// Materializes `self` in place, children first.
     fn materialize_mut(&mut self, env: &dyn TypeEnv) {
+        // A gradual input is still part of an opaque lookup's identity, not a
+        // gradual part of the result to materialize during assignability checks.
+        if matches!(self, Type::TypeLookupApplication(_)) {
+            return;
+        }
         if self.is_any() {
             *self = Type::Materialization;
             return;

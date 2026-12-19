@@ -929,6 +929,8 @@ pub(crate) enum Key {
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
+    /// A checked attribute write, independent of the other fields its receiver carries.
+    AttributeEffect(ShortIdentifier),
     /// I am a name on a path out of the `finally` body of the `try` statement at this location,
     /// which assigned some of its attributes or items: the path that reached the end of the
     /// statement, or the n-th that left it early.
@@ -973,6 +975,9 @@ pub(crate) enum Key {
     MatchSubject(TextRange),
     /// I am the result of joining several branches.
     Phi(Box<(Name, TextRange)>),
+    /// I am a checkpoint of a long chain of narrows and merges of a name, after the narrow with
+    /// this key and at its range (see `Binding::FlowCheckpoint`).
+    FlowCheckpoint(Box<(Idx<Key>, TextRange)>),
     /// I am the result of narrowing a type. The two ranges are the range at which the operation is
     /// defined and the one at which it is used. For example, in:
     ///   if x is None:
@@ -1042,7 +1047,7 @@ impl Ranged for Key {
             Self::OverlayImport(x) => x.1,
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
-            Self::FacetAssign(x) => x.range(),
+            Self::FacetAssign(x) | Self::AttributeEffect(x) => x.range(),
             Self::FinallyFacets(x) => x.1,
             Self::LoopBackEdge(x) => x.1,
             Self::LoopUnset(x) => *x,
@@ -1051,6 +1056,7 @@ impl Ranged for Key {
             Self::ReturnType(x) => x.range(),
             Self::ComputedRead(x) => x.range(),
             Self::PromotedRead(x) => x.1,
+            Self::FlowCheckpoint(x) => x.1,
             Self::Anon(r) => *r,
             Self::InvalidTarget(r) => *r,
             Self::StmtExpr(r) => *r,
@@ -1096,6 +1102,7 @@ impl DisplayWith<Module> for Key {
             Self::UpstreamExport(n) => write!(f, "Key::UpstreamExport({n})"),
             Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
+            Self::AttributeEffect(x) => write!(f, "Key::AttributeEffect({})", short(ctx, *x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
             Self::LoopUnset(x) => write!(f, "Key::LoopUnset({})", ctx.display(x)),
             Self::FinallyFacets(x) => {
@@ -1117,6 +1124,9 @@ impl DisplayWith<Module> for Key {
             Self::ComputedRead(x) => write!(f, "Key::ComputedRead({})", short(ctx, *x)),
             Self::PromotedRead(x) => {
                 write!(f, "Key::PromotedRead({:?} {})", x.0, ctx.display(&x.1))
+            }
+            Self::FlowCheckpoint(x) => {
+                write!(f, "Key::FlowCheckpoint({:?} {})", x.0, ctx.display(&x.1))
             }
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
@@ -1484,6 +1494,19 @@ pub(crate) struct MatchCaseNegations {
     /// The match subject before `op` applies, so diagnostics can name it when
     /// `op` has already reduced the case subject to `Never`.
     pub(crate) declared_subject_idx: Idx<Key>,
+}
+
+/// A checkpoint of a long chain of narrows and merges of a name (see `Binding::FlowCheckpoint`).
+#[derive(Clone, Debug)]
+pub(crate) struct FlowCheckpoint {
+    /// The chain's newest narrow, whose answer the checkpoint has.
+    pub(crate) target: Idx<Key>,
+    /// The checkpoints that the paths back from `target` reach first.
+    pub(crate) previous: Box<[Idx<Key>]>,
+    /// How far the walk to the binding that a read starts from before narrowing gets from
+    /// `target` with the bindings that existed when the binder made the checkpoint (see
+    /// `Binding::before_narrowing_step`), which spares walking the chain on every read.
+    pub(crate) before_narrowing: Idx<Key>,
 }
 
 #[derive(Clone, Debug)]
@@ -1926,11 +1949,33 @@ pub(crate) enum ReadKind {
     Computed,
 }
 
-/// The entry of a read in the read table: the key whose answer is the read's type.
+/// Whether a read's name is set where it is read, as the binder decided it for a read that
+/// checks it (see `InitializationStatus`). For `Deferred`, the read's
+/// `KeyExpect::UninitializedCheck` holds the paths on which it is unset, which the solver
+/// decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadInitialization {
+    NotChecked,
+    Set,
+    PossiblyUnset,
+    Unset,
+    Deferred,
+}
+
+/// The entry of a read in the read table: the key whose answer is the read's type, and whether
+/// its name is set there.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadEntry {
     pub(crate) target: Idx<Key>,
     pub(crate) kind: ReadKind,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The use-def queries have no consumer outside their tests yet."
+        )
+    )]
+    pub(crate) initialization: ReadInitialization,
 }
 
 impl DisplayWith<Bindings> for ReadEntry {
@@ -2670,6 +2715,8 @@ pub(crate) enum FirstUse {
 /// A phi node for a name defined above a loop that the loop may reassign.
 #[derive(Clone, Debug)]
 pub(crate) struct LoopPhi {
+    /// On a back edge consisting solely of direct attribute stores, the last write to each field.
+    pub(crate) effects: Option<Box<[(Name, Idx<Key>)]>>,
     /// The type from above the loop.
     pub(crate) prior: Idx<Key>,
     /// The value entering the loop, one of `branches`, which the solver starts from when the
@@ -2814,6 +2861,8 @@ pub(crate) struct TypeAliasRefBinding {
 /// Data for assigning to an attribute.
 #[derive(Clone, Debug)]
 pub(crate) struct AssignToAttribute {
+    /// When the write contributes independently to a loop head, share its check with the head.
+    pub(crate) effect: Option<Idx<Key>>,
     pub(crate) attr: ExprAttribute,
     pub(crate) value: Box<ExprOrBinding>,
     /// `Final` fields may be assigned inside `__init__`
@@ -3102,6 +3151,11 @@ pub(crate) enum Binding {
     ClassDef(Idx<KeyClass>, Box<[Idx<KeyDecorator>]>),
     /// A forward reference to another binding.
     Forward(Idx<Key>),
+    /// A checkpoint of a long chain of narrows and merges of a name: a forward reference to the
+    /// chain's newest narrow. Solving it solves the checkpoints it names first, so that solving the
+    /// end of a long chain recurses through at most one stretch of narrows and merges at a time
+    /// (see `MAX_FLOW_NARROW_DEPTH`).
+    FlowCheckpoint(Box<FlowCheckpoint>),
     /// A definition boundary for a capture pattern. It forwards type information during solving,
     /// but origin and definition lookups must not follow it through to the matched subject.
     PatternCapture(Idx<Key>),
@@ -3197,6 +3251,14 @@ pub(crate) enum Binding {
     /// The result of assigning to an attribute. This operation cannot change the *type* of the
     /// name to which we are assigning, but it *can* change the live attribute narrows.
     AssignToAttribute(Box<AssignToAttribute>),
+    /// The store and its receiver before the loop. Only the single assigned field is returned.
+    AttributeEffect(Idx<Key>, Idx<Key>),
+    /// The receiver of a single attribute load. Solve the field's source, but follow
+    /// the actual receiver for navigation and other walks to the name's definition.
+    FieldRead {
+        source: Idx<Key>,
+        receiver: Idx<Key>,
+    },
     /// The result of assigning to a subscript, used for narrowing.
     AssignToSubscript(Box<(ExprSubscript, Box<ExprOrBinding>)>),
     /// A placeholder binding, used to force the solving of some other `K::Value` (for
@@ -3380,6 +3442,14 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ClassDef(x, _) => write!(f, "ClassDef({})", ctx.display(*x)),
             Self::Forward(k) => write!(f, "Forward({})", ctx.display(*k)),
+            Self::FlowCheckpoint(checkpoint) => {
+                write!(f, "FlowCheckpoint({}", ctx.display(checkpoint.target))?;
+                for (i, previous) in checkpoint.previous.iter().enumerate() {
+                    let separator = if i == 0 { " after " } else { ", " };
+                    write!(f, "{separator}{}", ctx.display(*previous))?;
+                }
+                write!(f, ")")
+            }
             Self::PatternCapture(k) => write!(f, "PatternCapture({})", ctx.display(*k)),
             Self::PromoteForward(k) => write!(f, "PromoteForward({})", ctx.display(*k)),
             Self::ForwardToFirstUse(k) => {
@@ -3511,6 +3581,18 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 SuperStyle::Any => write!(f, "SuperInstance::Any"),
             },
+            Self::FieldRead { source, receiver } => write!(
+                f,
+                "FieldRead({}, {})",
+                ctx.display(*source),
+                ctx.display(*receiver)
+            ),
+            Self::AttributeEffect(store, receiver) => write!(
+                f,
+                "AttributeEffect({}, {})",
+                ctx.display(*store),
+                ctx.display(*receiver)
+            ),
             Self::AssignToAttribute(x) => {
                 write!(
                     f,
@@ -3620,17 +3702,31 @@ impl Binding {
         }))
     }
 
-    /// The key that this binding takes its value from, if it forwards one. A `Forward` has that
-    /// key's answer, a `PromoteForward` has it with implicit literals promoted, and a
-    /// `ForwardToFirstUse` has it once the first use has pinned it, and the provisional answer
-    /// before. Walkers that look for where a value comes from follow it, so that they all see
-    /// through every kind of forward. A `PatternCapture` is not one: origin and definition lookups
-    /// stop at it.
+    /// The next step of the walk from a read to the binding it starts from before narrowing: the
+    /// binding that a narrow, or a join of narrows of one base, narrows; the key a forward takes its
+    /// value from; and from a checkpoint, as far as the binder walked when it made it. The binder's
+    /// and the solver's walks share it, so they agree on where a read starts.
+    pub(crate) fn before_narrowing_step(&self) -> Option<Idx<Key>> {
+        match self {
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.before_narrowing),
+            Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => Some(*next),
+            binding => binding.forward_target(),
+        }
+    }
+
+    /// The key that this binding takes its value from, if it forwards one. A `Forward` and a
+    /// `FlowCheckpoint` have that key's answer, a `PromoteForward` has it with implicit literals
+    /// promoted, and a `ForwardToFirstUse` has it once the first use has pinned it, and the
+    /// provisional answer before. Walkers that look for where a value comes from follow it, so
+    /// that they all see through every kind of forward. A `PatternCapture` is not one: origin and
+    /// definition lookups stop at it.
     pub(crate) fn forward_target(&self) -> Option<Idx<Key>> {
         match self {
             Binding::Forward(target)
             | Binding::PromoteForward(target)
             | Binding::ForwardToFirstUse(target) => Some(*target),
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.target),
+            Binding::FieldRead { receiver, .. } => Some(*receiver),
             Binding::Expr(..)
             | Binding::StmtExpr(..)
             | Binding::MultiTargetAssign(..)
@@ -3675,6 +3771,7 @@ impl Binding {
             | Binding::TypeLevelLambdaParameter(..)
             | Binding::FunctionParameter(..)
             | Binding::SuperInstance(..)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::UsageLink(..)
@@ -3752,6 +3849,7 @@ impl Binding {
             | Binding::None
             | Binding::Any(_)
             | Binding::Forward(_)
+            | Binding::FlowCheckpoint(..)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
             | Binding::Phi(..)
@@ -3761,6 +3859,8 @@ impl Binding {
             | Binding::PatternMatchClassPositional(_)
             | Binding::PatternMatchClassKeyword(_)
             | Binding::SuperInstance(_)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(_)
             | Binding::UsageLink(_)
             | Binding::AssignToSubscript(_)
@@ -3895,6 +3995,8 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
 pub(crate) enum AnnotationTarget {
     /// A function parameter with a type annotation
     Param(Name),
+    /// The first positional parameter of an instance `__init__` method.
+    InitReceiver(Name),
     ArgsParam(Name),
     KwargsParam(Name),
     /// A return type annotation on a function. The name is that of the function
@@ -3911,7 +4013,7 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name) | Self::InitReceiver(name) => write!(f, "parameter `{name}`"),
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
@@ -3926,6 +4028,7 @@ impl AnnotationTarget {
     pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
             Self::Param(_) => TypeFormContext::ParameterAnnotation,
+            Self::InitReceiver(_) => TypeFormContext::InitReceiverAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
             Self::KwargsParam(_) => TypeFormContext::ParameterKwargsAnnotation,
             Self::Return(_) => TypeFormContext::ReturnAnnotation,

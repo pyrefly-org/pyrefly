@@ -1813,9 +1813,13 @@ impl Answers {
                 // No point doing anything here.
                 return;
             }
+            // One scope serves every key, cleared between them: a new scope per key costs an
+            // allocation and the zeroing of its inline storage.
+            let mut answer_scope = AnswerScope::new();
             for idx in answers.bindings().keys::<K>() {
-                let answer_scope = AnswerScope::new();
+                debug_assert!(answer_scope.is_empty());
                 answers.for_answer_scope(&answer_scope).get_idx(idx);
+                answer_scope.clear();
             }
         }
         let recurser = &VarRecurser::new();
@@ -1867,11 +1871,12 @@ impl Answers {
         }
         if let Some(index) = &self.index {
             let mut index = index.lock();
+            let mut walk = bindings.use_def();
             // Retain export occurrences so unopened reverse dependencies need no AST or answers.
             for entry in bindings.dunder_all_entries() {
                 if let Some(key) = bindings.dunder_all_binding(&entry.id)
                     && let Some(IntermediateDefinition::NamedImport(_, module, name, alias)) =
-                        key_to_intermediate_definition(bindings, bindings.key_to_idx(key))
+                        key_to_intermediate_definition(&mut walk, bindings.key_to_idx(key))
                     && !matches!(alias, ImportAlias::Renamed(_))
                 {
                     index
@@ -1899,7 +1904,7 @@ impl Answers {
                 );
             for (idx, reference_range) in references {
                 let (imported_module_name, imported_name) =
-                    match key_to_intermediate_definition(bindings, idx) {
+                    match key_to_intermediate_definition(&mut walk, idx) {
                         None => continue,
                         Some(IntermediateDefinition::Local(_)) => continue,
                         Some(IntermediateDefinition::Module(..)) => continue,

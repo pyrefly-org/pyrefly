@@ -857,17 +857,47 @@ impl TerminationKind {
     }
 }
 
-/// Bound names can accumulate facet narrows from long assignment chains (e.g. huge
-/// literal dictionaries). Limiting how many consecutive narrows we remember keeps
-/// the flow graph shallow enough to avoid recursive explosions in the solver.
+/// Bound names can accumulate long chains of narrows, such as the writes to the items of a huge
+/// literal dictionary, and of merges of them. Each narrow's answer starts from the one before, and
+/// each merge's from its branches, so solving the end of a chain first recurses through the whole
+/// chain, which can overflow the stack.
 ///
-/// When this limit is reached, lookups return the base value instead of the narrow
-/// chain, breaking the recursion, and the next narrow narrows the value, starting a new
-/// chain. This is checked in `FlowInfo::capped_value()`.
+/// Once solving a name's entry may recurse through this many narrows and merges, the binder
+/// inserts a checkpoint (`Binding::FlowCheckpoint`) after the name's next narrow, which lookups see
+/// instead of the narrow. A checkpoint names the checkpoints that the paths back from it reach
+/// first, and solving it solves those first, in a loop, so no narrow is lost. Within an
+/// uninterrupted chain, solving an entry can recurse through the tail up to its nearest
+/// checkpoint, and through one more stretch while solving an earlier checkpoint. A gate
+/// (`Binding::Gated`) cuts the chain: no work behind it is scheduled until the gate opens, so the
+/// bound applies on each side separately. A checkpoint that the current iteration of an SCC has
+/// already started is left to the cycle solver.
 const MAX_FLOW_NARROW_DEPTH: usize = 100;
 
 /// How deep a loop's back edge is searched through nested merges for the loop-head phi.
 const MAX_BACK_EDGE_MERGE_DEPTH: usize = 4;
+
+/// The narrows and merges that solving a name's entry may recurse through, back to the binding
+/// of its value or to the checkpoints that the paths back from it reach first (see
+/// `MAX_FLOW_NARROW_DEPTH`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct NarrowChain {
+    /// How many narrows and merges the longest of those paths goes through.
+    depth: usize,
+    /// The checkpoints that those paths reach first.
+    checkpoints: ThinVec<Idx<Key>>,
+}
+
+impl NarrowChain {
+    /// A join is one step past its deepest branch and depends on each branch's checkpoints.
+    fn include_branch(&mut self, branch: &Self) {
+        self.depth = self.depth.max(branch.depth + 1);
+        for checkpoint in &branch.checkpoints {
+            if !self.checkpoints.contains(checkpoint) {
+                self.checkpoints.push(*checkpoint);
+            }
+        }
+    }
+}
 
 /// Flow information about a name. At least one of `narrow` and `value` will always
 /// be non-None (although in some cases the value may have FlowStyle::Uninitialized,
@@ -880,8 +910,8 @@ struct FlowInfo {
     /// The most recent narrow for this name, if any. Always set to `None` when
     /// `value` is re-bound.
     narrow: Option<FlowNarrow>,
-    /// How many consecutive narrows have been recorded since the last value assignment.
-    narrow_depth: usize,
+    /// The consecutive narrows since the last value assignment or merge.
+    chain: NarrowChain,
     /// An idx used to wrap loop Phi with our guess at the type above the loop.
     /// - Always set to our current inferred type when a flow info is created
     /// - Updated whenever we update the inferred type outside of all loops, but not inside
@@ -1099,7 +1129,7 @@ impl FlowInfo {
                 style,
             }),
             narrow: None,
-            narrow_depth: 0,
+            chain: NarrowChain::default(),
             loop_prior: FlowIdx::Key(idx),
             facet_writes: None,
         }
@@ -1121,7 +1151,7 @@ impl FlowInfo {
                 },
             }),
             narrow: None,
-            narrow_depth: 0,
+            chain: NarrowChain::default(),
             loop_prior: FlowIdx::Key(unset),
             facet_writes: None,
         }
@@ -1172,7 +1202,10 @@ impl FlowInfo {
             narrow: Some(FlowNarrow {
                 idx: FlowIdx::Key(idx),
             }),
-            narrow_depth: 1,
+            chain: NarrowChain {
+                depth: 1,
+                checkpoints: ThinVec::new(),
+            },
             loop_prior: FlowIdx::Key(idx),
             facet_writes: None,
         }
@@ -1186,7 +1219,7 @@ impl FlowInfo {
             }),
             // Note that any existing narrow is wiped when a new value is bound.
             narrow: None,
-            narrow_depth: 0,
+            chain: NarrowChain::default(),
             loop_prior: if in_loop {
                 self.loop_prior
             } else {
@@ -1202,11 +1235,9 @@ impl FlowInfo {
             narrow: Some(FlowNarrow {
                 idx: FlowIdx::Key(idx),
             }),
-            // Past the limit, `idx` is the value, so a narrow made from it starts a new chain.
-            narrow_depth: if self.capped_value().is_some() {
-                1
-            } else {
-                self.narrow_depth + 1
+            chain: NarrowChain {
+                depth: self.chain.depth + 1,
+                checkpoints: self.chain.checkpoints.clone(),
             },
             loop_prior: if in_loop {
                 self.loop_prior
@@ -1217,20 +1248,27 @@ impl FlowInfo {
         }
     }
 
-    /// The value, when the narrow chain is past the depth limit: lookups then see the value
-    /// instead of the chain, which breaks recursion in the solver.
-    fn capped_value(&self) -> Option<FlowIdx> {
-        if self.narrow_depth >= MAX_FLOW_NARROW_DEPTH {
-            self.value.as_ref().map(|value| value.idx)
-        } else {
-            None
+    /// The entry with the checkpoint `idx` of its chain, which lookups see instead of the chain's
+    /// newest narrow.
+    fn after_checkpoint(self, idx: Idx<Key>, in_loop: bool) -> Self {
+        Self {
+            narrow: Some(FlowNarrow {
+                idx: FlowIdx::Key(idx),
+            }),
+            chain: NarrowChain {
+                depth: 0,
+                checkpoints: ThinVec::from([idx]),
+            },
+            loop_prior: if in_loop {
+                self.loop_prior
+            } else {
+                FlowIdx::Key(idx)
+            },
+            ..self
         }
     }
 
     fn idx(&self) -> FlowIdx {
-        if let Some(idx) = self.capped_value() {
-            return idx;
-        }
         match (&self.narrow, &self.value) {
             (Some(FlowNarrow { idx, .. }), _) => *idx,
             (None, Some(FlowValue { idx, .. })) => *idx,
@@ -1819,7 +1857,7 @@ enum TestExit {
     /// The test assigned the name, which leaves with the entry the test gave it.
     Assigned(FlowInfo),
     /// The test only narrowed the name, which leaves with its merged entry narrowed this way.
-    Narrowed(Option<FlowNarrow>, usize),
+    Narrowed(Option<FlowNarrow>, NarrowChain),
 }
 
 /// Flow snapshots for all possible exitpoints from a loop.
@@ -1963,7 +2001,6 @@ impl Loop {
                 // A narrow from before the loop holds only on the first iteration; the phi
                 // joins it, as the value entering the loop, with what the back edges carry.
                 info.narrow = None;
-                info.narrow_depth = 0;
             }
             None => {
                 // Because we don't yet know whether the name might be assigned, we have to
@@ -1973,9 +2010,9 @@ impl Loop {
                     style: FlowStyle::LoopRecursion,
                 });
                 info.narrow = None;
-                info.narrow_depth = 0;
             }
         }
+        info.chain.depth += 1;
         info
     }
 }
@@ -4830,36 +4867,23 @@ impl Scopes {
         matches!(self.current().kind, ScopeKind::Comprehension)
     }
 
-    /// Track a narrow for a name in the current flow. This should result from options
-    /// that only narrow an existing value, not operations that assign a new value at runtime.
-    ///
-    /// A caller of this function promises to create a binding for `idx`.
-    pub(crate) fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
-        let in_loop = self.loop_depth() != 0;
-        self.current_mut().update_flow(name, |info| {
-            Some(match info {
-                None => FlowInfo::new_narrow(idx),
-                Some(info) => info.updated_narrow(idx, in_loop),
-            })
-        });
+    /// The entry of `name` in the current flow after its narrow `idx`. A narrow should result from
+    /// an operation that only narrows an existing value, not one that assigns a new value at
+    /// runtime.
+    fn narrowed_entry(&self, name: Hashed<&Name>, idx: Idx<Key>) -> FlowInfo {
+        match self.current().flow_info(name) {
+            None => FlowInfo::new_narrow(idx),
+            Some(info) => info.updated_narrow(idx, self.loop_depth() != 0),
+        }
     }
 
-    /// Track a write to an attribute or item of a name in the current flow: an assignment, a `del`,
-    /// or a binding that forgets the narrows of some of them. The write narrows the name to its
-    /// binding `idx` and joins the name's facet writes.
-    ///
-    /// A caller of this function promises to create a binding for `idx`.
-    pub(crate) fn write_facet_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
-        let in_loop = self.loop_depth() != 0;
-        let facet_writes = &mut self.facet_writes;
-        self.scopes.last_mut().scope.update_flow(name, |info| {
-            let mut info = match info {
-                None => FlowInfo::new_narrow(idx),
-                Some(info) => info.updated_narrow(idx, in_loop),
-            };
-            info.facet_writes = Some(facet_writes.push(idx, info.facet_writes));
-            Some(info)
-        });
+    /// The entry of `name` in the current flow after a write `idx` to one of its attributes or
+    /// items: an assignment, a `del`, or a binding that forgets the narrows of some of them. The
+    /// write narrows the name to its binding and joins the name's facet writes.
+    fn facet_written_entry(&mut self, name: Hashed<&Name>, idx: Idx<Key>) -> FlowInfo {
+        let mut info = self.narrowed_entry(name, idx);
+        info.facet_writes = Some(self.facet_writes.push(idx, info.facet_writes));
+        info
     }
 
     /// Build additional operations from relationships valid at their creation sites.
@@ -5775,7 +5799,7 @@ impl Scopes {
                         let exit = if value(before.as_ref()) != value(Some(&info)) {
                             TestExit::Assigned(info)
                         } else {
-                            TestExit::Narrowed(info.narrow, info.narrow_depth)
+                            TestExit::Narrowed(info.narrow, info.chain)
                         };
                         Some((id, exit))
                     })
@@ -7138,6 +7162,35 @@ impl PhiKey {
 }
 
 impl<'a> BindingsBuilder<'a> {
+    /// Track the narrow `idx` of `name` in the current flow (see `Scopes::narrowed_entry`). A
+    /// caller promises to create a binding for `idx`.
+    pub(crate) fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
+        let info = self.scopes.narrowed_entry(name, idx);
+        self.write_chain_entry(name, info);
+    }
+
+    /// Track the write `idx` to an attribute or item of `name` in the current flow (see
+    /// `Scopes::facet_written_entry`). A caller promises to create a binding for `idx`.
+    pub(crate) fn write_facet_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
+        let info = self.scopes.facet_written_entry(name, idx);
+        self.write_chain_entry(name, info);
+    }
+
+    /// Write `info`, the entry of `name` after a narrow, a write to an attribute or item, or a
+    /// merge, to the current flow. Where the name's chain is due for a checkpoint after that step
+    /// (see `MAX_FLOW_NARROW_DEPTH`), the checkpoint is made first and the entry holds it.
+    fn write_chain_entry(&mut self, name: Hashed<&Name>, mut info: FlowInfo) {
+        if info.chain.depth >= MAX_FLOW_NARROW_DEPTH {
+            let end = self.flow_idx_key(name.key(), info.idx());
+            let previous = mem::take(&mut info.chain.checkpoints);
+            let checkpoint = self.insert_checkpoint(end, previous);
+            info = info.after_checkpoint(checkpoint, self.scopes.loop_depth() != 0);
+        }
+        let flow = &mut self.scopes.current_mut().flow;
+        let id = flow.intern(name);
+        flow.write(id, Some(info));
+    }
+
     /// Build initialization facts once the branches and their assignments have been merged.
     pub(crate) fn add_guarded_initializations(&mut self, branches: Vec<GuardedBranch>) {
         for branch in branches {
@@ -7479,6 +7532,10 @@ impl<'a> BindingsBuilder<'a> {
         if depth >= MAX_BACK_EDGE_MERGE_DEPTH {
             return None;
         }
+        // A checkpoint after a merge has the merge's value.
+        if let Some(Binding::FlowCheckpoint(checkpoint)) = self.idx_to_binding(idx) {
+            return self.back_edge_without_head(name, checkpoint.target, head, depth);
+        }
         let Some(Binding::Phi(JoinStyle::SimpleMerge, branches, None)) = self.idx_to_binding(idx)
         else {
             return None;
@@ -7715,7 +7772,13 @@ impl<'a> BindingsBuilder<'a> {
             info.narrow = Some(FlowNarrow {
                 idx: FlowIdx::Key(key),
             });
-            info.narrow_depth = 1;
+            // The gate decides whether the path's value is solved at all, so the checkpoints on
+            // the path stay behind it: a checkpoint after the merge does not name them. Solving the
+            // path once the gate lets it through reaches them within the depth counted here.
+            info.chain = NarrowChain {
+                depth: info.chain.depth + 1,
+                checkpoints: ThinVec::new(),
+            };
         }
         let paths = iter::once(MergePath::new(end, Unwritten::AtMark))
             .chain(raised.into_iter().map(RaisePaths::into_merge_path))
@@ -7820,9 +7883,141 @@ impl<'a> BindingsBuilder<'a> {
                 label,
             );
             let merged = self.flow_idx_key(&name, merged);
-            self.scopes
-                .narrow_in_current_flow(Hashed::new(&name), merged);
+            self.narrow_in_current_flow(Hashed::new(&name), merged);
         }
+    }
+
+    /// If a back edge changes only fields, each field is determined by its last store. Follow
+    /// the actual receiver reads so a merge, rebinding or narrow stops the projection.
+    fn loop_attribute_effects(
+        &mut self,
+        name: &Name,
+        head: Idx<Key>,
+        entering: Idx<Key>,
+        branches: &SmallSet<Idx<Key>>,
+        writes: &SmallSet<Idx<Key>>,
+    ) -> Option<Box<[(Name, Idx<Key>)]>> {
+        // Short chains already fit in one stretch. Splitting each of their fields into a
+        // separate calculation can be pure overhead when the writes read each other.
+        if writes.len() < MAX_FLOW_NARROW_DEPTH
+            || branches.len() != 2
+            || !branches.contains(&entering)
+        {
+            return None;
+        }
+        let mut cursor = *branches.iter().find(|idx| **idx != entering)?;
+        let mut last = SmallMap::new();
+        let mut count = 0;
+        let mut first = SmallMap::new();
+        while cursor != head {
+            match self.idx_to_binding(cursor)? {
+                Binding::FlowCheckpoint(checkpoint) => cursor = checkpoint.target,
+                Binding::AssignToAttribute(store)
+                    if writes.contains(&cursor) && store.effect.is_none() =>
+                {
+                    let Expr::Name(base) = store.attr.value.as_ref() else {
+                        return None;
+                    };
+                    let ExprOrBinding::Expr(_) = &*store.value else {
+                        return None;
+                    };
+                    if base.id != *name || count == writes.len() {
+                        return None;
+                    }
+                    count += 1;
+                    let read = ShortIdentifier::expr_name(base);
+                    first.insert(store.attr.attr.id.clone(), count);
+                    if !last.contains_key(&store.attr.attr.id) {
+                        if self.owns_lambda_parameters(cursor) {
+                            return None;
+                        }
+                        last.insert(store.attr.attr.id.clone(), (read, cursor, count));
+                    }
+                    cursor = self.keys_at_name_read(read)?.0;
+                }
+                _ => return None,
+            }
+        }
+        // The reads must account for the entire back edge. In particular, do not project
+        // across a restart that discarded a prefix of the chain.
+        if count != writes.len() {
+            return None;
+        }
+        // Process final stores in execution order, so a read's source, when known, has
+        // already been checked for the length of the dependency chain it would introduce.
+        let mut effects = SmallMap::new();
+        for (field, (read, idx, position)) in last.into_iter().rev() {
+            let mut depth = 1;
+            if let Some((load, attr, receiver)) = self.copied_field(idx, read, name) {
+                let input = if let Some(&(source, previous_depth)) = effects.get(&attr) {
+                    Some((source, previous_depth))
+                } else if first.get(&attr).is_none_or(|first| *first <= position) {
+                    // Positions count backwards from the end. The first write is this
+                    // store or a later one, so the read still sees the head's field.
+                    Some((head, 0))
+                } else {
+                    // An intermediate write, not the final one. Read the full receiver.
+                    None
+                };
+                if let Some((source, previous_depth)) = input
+                    && previous_depth < MAX_FLOW_NARROW_DEPTH
+                    && source != receiver
+                {
+                    self.loop_field_reads.insert(load, (receiver, source));
+                    depth += previous_depth;
+                }
+            }
+            let key = self.insert_binding(
+                Key::AttributeEffect(read),
+                Binding::AttributeEffect(idx, entering),
+            );
+            let Some(Binding::AssignToAttribute(store)) = self.idx_to_binding_mut(idx) else {
+                unreachable!("only direct attribute stores contribute effects")
+            };
+            store.effect = Some(key);
+            effects.insert(field, (key, depth));
+        }
+        Some(
+            effects
+                .into_iter()
+                .map(|(field, (idx, _))| (field, idx))
+                .collect(),
+        )
+    }
+
+    /// A direct field copy, possibly through a local. Check that the read saw the exact
+    /// receiver the store sees, so a write between a temporary and its use cannot leak back.
+    fn copied_field(
+        &self,
+        idx: Idx<Key>,
+        target: ShortIdentifier,
+        name: &Name,
+    ) -> Option<(ShortIdentifier, Name, Idx<Key>)> {
+        let Binding::AssignToAttribute(store) = self.idx_to_binding(idx)? else {
+            return None;
+        };
+        let ExprOrBinding::Expr(value) = &*store.value else {
+            return None;
+        };
+        let value = if let Expr::Name(local) = value {
+            let (idx, _) = self.keys_at_name_read(ShortIdentifier::expr_name(local))?;
+            let Binding::NameAssign(assign) = self.idx_to_binding(idx)? else {
+                return None;
+            };
+            &assign.expr
+        } else {
+            value
+        };
+        let Expr::Attribute(attr) = value else {
+            return None;
+        };
+        let Expr::Name(base) = &*attr.value else {
+            return None;
+        };
+        let read = ShortIdentifier::expr_name(base);
+        let (receiver, _) = self.keys_at_name_read(read)?;
+        (base.id == *name && self.keys_at_name_read(target)?.0 == receiver)
+            .then(|| (read, attr.attr.id.clone(), receiver))
     }
 
     /// The idx holding the merged type, given the idxs of the branch types, the writes to the
@@ -7879,9 +8074,20 @@ impl<'a> BindingsBuilder<'a> {
                         .into_iter()
                         .map(|idx| self.flow_idx_key(name, idx))
                         .collect();
+                    let entering = self.flow_idx_key(name, entering);
+                    let effects = written_facets.and_then(|_| {
+                        self.loop_attribute_effects(
+                            name,
+                            phi_idx,
+                            entering,
+                            &branches,
+                            facet_writes,
+                        )
+                    });
                     Binding::LoopPhi(Box::new(LoopPhi {
+                        effects,
                         prior,
-                        entering: self.flow_idx_key(name, entering),
+                        entering,
                         branches,
                         written_facets,
                     }))
@@ -7945,6 +8151,7 @@ impl<'a> BindingsBuilder<'a> {
             .and_then(|base| Some(base.value.as_ref()?.idx));
         let base_facet_writes = merge_item.base.as_ref().and_then(|base| base.facet_writes);
         let base_entry_idx = merge_item.base.as_ref().map(FlowInfo::idx);
+        let base_chain = merge_item.base.as_ref().map(|base| base.chain.clone());
         let mut merge_branches = merge_item.branches;
         // Track if base has a value for this name (for LoopDefinitelyRuns init check)
         let base_has_value = merge_item.base.as_ref().is_some_and(|b| b.value.is_some());
@@ -7996,6 +8203,8 @@ impl<'a> BindingsBuilder<'a> {
         let mut branch_idxs = SmallSet::with_capacity(merge_branches.len());
         let mut branch_facet_writes = Vec::with_capacity(merge_branches.len());
         let mut branch_infos = Vec::with_capacity(merge_branches.len());
+        // The chains of the branches that the merge joins.
+        let mut chain = NarrowChain::default();
         let mut styles = Vec::with_capacity(merge_branches.len());
         // For each distinct value and style, the value, the position of its style, and the
         // termination keys of the branches that carry it, or `None` once one of them has no key.
@@ -8075,13 +8284,17 @@ impl<'a> BindingsBuilder<'a> {
             // A back edge whose value is a plain merge with the loop-head phi among its operands
             // carries the merge without the phi instead, so the phi and the merge make no cycle.
             let without_head = if merge_style.is_loop()
-                && flow_info.narrow.is_none()
                 && let Some(head) = phi_key.promised
                 && let Some(FlowValue {
                     idx: FlowIdx::Key(value),
                     ..
                 }) = &flow_info.value
-            {
+                // A checkpoint after the value has the value's answer.
+                && flow_info.narrow.as_ref().is_none_or(|narrow| {
+                    matches!(narrow.idx, FlowIdx::Key(idx)
+                        if matches!(self.idx_to_binding(idx),
+                            Some(Binding::FlowCheckpoint(checkpoint)) if checkpoint.target == *value))
+                }) {
                 self.back_edge_without_head(name, *value, head, 0)
             } else {
                 None
@@ -8130,6 +8343,7 @@ impl<'a> BindingsBuilder<'a> {
                             && base_entry_idx.is_some_and(|idx| self.may_have_facets(name, idx, 0))
                         {
                             branch_idxs.insert(branch_idx);
+                            chain.include_branch(&flow_info.chain);
                         }
                         // Such a back edge may still have left the name unset on some of its
                         // paths, as when it deleted the name on one of them, so its style joins
@@ -8209,6 +8423,7 @@ impl<'a> BindingsBuilder<'a> {
                 continue;
             }
             branch_idxs.insert(branch_idx);
+            chain.include_branch(&flow_info.chain);
         }
 
         // A path on which the name is unset reaches this merge only through the branches that
@@ -8239,6 +8454,20 @@ impl<'a> BindingsBuilder<'a> {
                 Some(self.scopes.unset_nodes.push_start(keys.clone()))
             }
             DefinitionStatus::Defined | DefinitionStatus::NotDefined => None,
+        };
+
+        // A join that is the base's own entry, as where no branch changed the name, is no step of
+        // the name's chain, which stays as the base has it, so the merge leaves the entry as it
+        // was (see `FlowInfo::is_unchanged_from`).
+        let merged_chain = |idx: FlowIdx, reassigned: bool| {
+            if !reassigned
+                && base_entry_idx == Some(idx)
+                && let Some(base) = base_chain
+            {
+                return base;
+            }
+            chain.depth = chain.depth.max(1);
+            chain
         };
 
         // Helper to compute the final FlowStyle based on definition status.
@@ -8288,7 +8517,7 @@ impl<'a> BindingsBuilder<'a> {
                 FlowInfo {
                     value: None,
                     narrow: Some(FlowNarrow { idx: merged_idx }),
-                    narrow_depth: 1,
+                    chain: merged_chain(merged_idx, false),
                     loop_prior: merged_loop_prior(merged_idx),
                     facet_writes: self
                         .scopes
@@ -8324,7 +8553,7 @@ impl<'a> BindingsBuilder<'a> {
                         style: compute_final_style(styles),
                     }),
                     narrow: Some(FlowNarrow { idx: merged_idx }),
-                    narrow_depth: 1,
+                    chain: merged_chain(merged_idx, false),
                     loop_prior: merged_loop_prior(merged_idx),
                     facet_writes: self
                         .scopes
@@ -8353,7 +8582,7 @@ impl<'a> BindingsBuilder<'a> {
                         style: compute_final_style(styles),
                     }),
                     narrow: None,
-                    narrow_depth: 0,
+                    chain: merged_chain(merged_idx, true),
                     loop_prior: merged_loop_prior(merged_idx),
                     facet_writes: None,
                 }
@@ -8775,7 +9004,7 @@ impl<'a> BindingsBuilder<'a> {
                             style: FlowStyle::Uninitialized,
                         }),
                         narrow: None,
-                        narrow_depth: 0,
+                        chain: NarrowChain::default(),
                         loop_prior: FlowIdx::Key(unset),
                         facet_writes: None,
                     });
@@ -8986,7 +9215,8 @@ impl<'a> BindingsBuilder<'a> {
                 None => merged,
             };
             if !v.as_ref().is_some_and(|v| merged.is_unchanged_from(v)) {
-                self.scopes.current_mut().flow.write(id, Some(merged));
+                // A merge is a step of the name's chain too (see `MAX_FLOW_NARROW_DEPTH`).
+                self.write_chain_entry(Hashed::new(&name), merged);
             }
         }
     }
@@ -9558,11 +9788,11 @@ impl<'a> BindingsBuilder<'a> {
         for (id, exit) in test_exit {
             match exit {
                 TestExit::Assigned(info) => scope.replay_write(id, info),
-                TestExit::Narrowed(narrow, narrow_depth) => {
+                TestExit::Narrowed(narrow, chain) => {
                     if let Some(info) = scope.flow_info_of(id) {
                         let info = FlowInfo {
                             narrow,
-                            narrow_depth,
+                            chain,
                             ..info.into_owned()
                         };
                         scope.flow.write(id, Some(info));
@@ -10061,8 +10291,7 @@ impl<'a> BindingsBuilder<'a> {
         scope.flow.facts = delta.facts;
         let cleared = self.take_finally_changes(changed, writes, range, path);
         for (name, idx) in cleared {
-            self.scopes
-                .write_facet_in_current_flow(Hashed::new(&name), idx);
+            self.write_facet_in_current_flow(Hashed::new(&name), idx);
         }
         record(&mut self.scopes);
         self.scopes.restore(checkpoint);
@@ -10217,8 +10446,7 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     let cleared = self.take_finally_changes(&changed, writes, range, path);
                     for (name, idx) in cleared {
-                        self.scopes
-                            .write_facet_in_current_flow(Hashed::new(&name), idx);
+                        self.write_facet_in_current_flow(Hashed::new(&name), idx);
                     }
                     self.scopes.raise_point(Op::Reraise);
                 }
@@ -10251,8 +10479,7 @@ impl<'a> BindingsBuilder<'a> {
         };
         flow.release(mark);
         for (name, idx) in cleared {
-            self.scopes
-                .write_facet_in_current_flow(Hashed::new(&name), idx);
+            self.write_facet_in_current_flow(Hashed::new(&name), idx);
         }
     }
 
@@ -10761,7 +10988,7 @@ mod tests {
             FlowIdx::Key(entry),
             "loop body must retain its entry prior"
         );
-        assert_eq!(inside.narrow_depth, 3);
+        assert_eq!(inside.chain.depth, 3);
         let outside = original.updated_narrow(merged, false);
         assert_eq!(
             outside.value().expect("initialized value").idx,
@@ -10772,6 +10999,27 @@ mod tests {
             FlowIdx::Key(merged),
             "a following loop must use the merged view"
         );
-        assert_eq!(outside.narrow_depth, 2);
+        assert_eq!(outside.chain.depth, 2);
+    }
+
+    #[test]
+    fn a_merge_counts_one_more_than_its_deepest_branch() {
+        let shallow = NarrowChain {
+            depth: 3,
+            checkpoints: ThinVec::from([Idx::new(0)]),
+        };
+        let deep = NarrowChain {
+            depth: 98,
+            checkpoints: ThinVec::from([Idx::new(1), Idx::new(0)]),
+        };
+        let mut joined = NarrowChain::default();
+        joined.include_branch(&shallow);
+        joined.include_branch(&deep);
+        assert_eq!(joined.depth, 99);
+        assert_eq!(
+            joined.checkpoints,
+            ThinVec::from([Idx::new(0), Idx::new(1)]),
+            "the merge joins the branches' checkpoints, each once"
+        );
     }
 }
