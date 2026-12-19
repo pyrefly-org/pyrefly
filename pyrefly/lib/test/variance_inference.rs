@@ -62,6 +62,38 @@ def view(holder: Holder[object]) -> Holder[int]:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6047
+testcase!(
+    test_variance_inferred_marker_base,
+    r#"
+class Marker[T]: ...
+
+class Producer[T](Marker[T]):
+    def __init__(self, value: T) -> None:
+        self._value = value
+
+    def get(self) -> T:
+        return self._value
+
+class Control[T]:
+    def __init__(self, value: T) -> None:
+        self._value = value
+
+    def get(self) -> T:
+        return self._value
+
+def widen(p: Producer[str], c: Control[str], m: Marker[str]) -> None:
+    p_wide: Producer[object] = p
+    c_wide: Control[object] = c
+    m_wide: Marker[object] = m
+    as_base: Marker[object] = p
+
+def narrow(p: Producer[object], m: Marker[object]) -> None:
+    p_narrow: Producer[str] = p  # E: not assignable
+    m_narrow: Marker[str] = m  # E: not assignable
+"#,
+);
+
 testcase!(
     test_union_absorption_plain_nominal_controls,
     r#"
@@ -267,7 +299,7 @@ class HiddenPeer(Generic[Co]):
         member = cast(object, 0)
 
 class HiddenAuto(Generic[Co, U]):
-    def wrap(self) -> "HiddenAuto[Co, Co]": ...  # E: is used in invariant position
+    def wrap(self) -> "HiddenAuto[Co, Co]": ...
     if flag():
         def member(self) -> U: ...
     else:
@@ -634,8 +666,8 @@ class CovariantWrapper(Generic[T_co]): ...
 class RecursiveCarrier[T]:
     def recurse(self) -> "RecursiveCarrier[CovariantWrapper[T]]": ...
 
-# Both classes expose a nominal RecursiveCarrier specialization. Its unused slot
-# compares invariantly, whether the return type or the parameter is visited first.
+# Both classes use T in a covariant return and a contravariant parameter,
+# regardless of declaration order.
 class GroundedFirst[T]:
     def consume(self, value: T) -> None: ...
     def produce(self) -> RecursiveCarrier[CovariantWrapper[T]]: ...
@@ -652,10 +684,10 @@ provisional_must_error: ProvisionalFirst[object] = ProvisionalFirst[int]()  # E:
 
 class Phantom[T]: ...
 
-# The nominal Phantom slot constrains the callable argument in both directions.
+# The covariant Phantom slot preserves the callable's contravariance in T.
 class CallbackBase[T](Phantom[Callable[[T], None]]): ...
 
-callback_bad: CallbackBase[int] = CallbackBase[object]()  # E:
+callback_allowed: CallbackBase[int] = CallbackBase[object]()
 callback_must_error: CallbackBase[object] = CallbackBase[int]()  # E:
 "#,
 );
@@ -1558,7 +1590,7 @@ class Recursive[T]:
 class Declared(Generic[Co]):
     def put(self, value: Recursive[Co]) -> None: ...  # E: is used in invariant position
 
-class NominalPhantomProtocol(Protocol[Inv]):
+class NominalPhantomProtocol(Protocol[Inv]):  # E: could be covariant
     def get(self) -> Phantom[Inv]: ...
 
 def compare(p: Phantom[int], q: Phantom[str], w: Wrap[int], r: Recursive[int]) -> None:

@@ -2974,6 +2974,29 @@ Completion Results:
 }
 
 #[test]
+fn kwargs_completion_generic_function() {
+    let code = r#"
+def generic[T](x: T | None = None, *, nullable: bool = True) -> T: ...
+generic(
+#       ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+3 | generic(
+            ^
+Completion Results:
+- (Variable) nullable=: bool
+- (Variable) x=: T | None
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
 fn kwargs_completion_mixed_params() {
     let code = r#"
 def foo(a: int, b: str = "default", *, c: bool, d: float = 1.0): ...

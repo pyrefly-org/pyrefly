@@ -69,6 +69,7 @@ use starlark_map::small_set::SmallSet;
 use tracing::error;
 
 use crate::binding::binding::KeyClass;
+use crate::binding::use_def::UseDefWalk;
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::HoverResult;
 use crate::lsp::wasm::hover::get_hover_with_verbosity;
@@ -380,6 +381,11 @@ impl Indexer<'_> {
             .ok()?;
         let ast = self.transaction.get_ast(handle)?;
         let definitions = self.definitions(&module, handle.sys_info().dupe())?;
+        let answers = self.transaction.get_answers(handle);
+        // The lookups of the module's name uses share one walk over its bindings.
+        let mut walk = answers
+            .as_deref()
+            .map(|answers| answers.bindings().use_def());
         let mut classes = Vec::new();
         ast.body
             .iter()
@@ -437,7 +443,7 @@ impl Indexer<'_> {
         uses.retain(|x| !definitions.contains_key(&x.range));
         uses.sort_by_key(|x| x.range.start());
         for x in uses {
-            let references = self.references(handle, &module, &x);
+            let references = self.references(&mut walk, handle, &module, &x);
             let symbols = match (references.is_empty(), &x.kind) {
                 (true, UseKind::Name | UseKind::Import) => {
                     let id = first_unresolved + unresolved.len();
@@ -520,7 +526,7 @@ impl Indexer<'_> {
             }
         }
         for class in classes {
-            for (range, implemented) in self.implementations(handle, &module, class) {
+            for (range, implemented) in self.implementations(&mut walk, handle, &module, class) {
                 let Some(symbol) = definitions.get(&range) else {
                     continue;
                 };
@@ -589,6 +595,7 @@ impl Indexer<'_> {
     /// implements nothing.
     fn implementations(
         &self,
+        walk: &mut Option<UseDefWalk<'_>>,
         handle: &Handle,
         module: &Module,
         class: &StmtClassDef,
@@ -616,7 +623,7 @@ impl Indexer<'_> {
         let class_bases: Vec<_> = bases
             .iter()
             .flat_map(|base| {
-                self.references(handle, module, base)
+                self.references(walk, handle, module, base)
                     .into_iter()
                     .map(|(symbol, _)| symbol)
             })
@@ -648,15 +655,27 @@ impl Indexer<'_> {
     /// Get the list of symbols for the definitions referenced by a usage.
     /// A usage can reference multiple definitions, for example if the variable is a union type.
     /// Empty vec if there is no definition found.
-    fn references(&self, handle: &Handle, module: &Module, x: &Use) -> Vec<(String, Origin)> {
+    fn references(
+        &self,
+        walk: &mut Option<UseDefWalk<'_>>,
+        handle: &Handle,
+        module: &Module,
+        x: &Use,
+    ) -> Vec<(String, Origin)> {
         let preference = preference();
         let definition = match &x.kind {
             UseKind::Name => {
-                let definition = self
-                    .transaction
-                    .find_definition_for_name_use(handle, &x.identifier, preference)
-                    .ok()
-                    .flatten();
+                let definition = walk.as_mut().and_then(|walk| {
+                    self.transaction
+                        .find_definition_for_name_use_with_walk(
+                            walk,
+                            handle,
+                            &x.identifier,
+                            preference,
+                        )
+                        .ok()
+                        .flatten()
+                });
                 // Implicit module globals like `__name__` have no definition
                 if definition.is_none()
                     && ImplicitGlobal::implicit_globals(false).any(|g| *g.name() == x.identifier.id)
@@ -721,15 +740,13 @@ impl Indexer<'_> {
         module: &Module,
         definitions: impl IntoIterator<Item = FindDefinitionItemWithDocstring>,
     ) -> Vec<(String, Origin)> {
-        let mut symbols: Vec<(String, Origin)> = Vec::new();
+        let mut symbols: SmallMap<String, Origin> = SmallMap::new();
         for definition in definitions {
-            if let Some(symbol) = self.symbol(handle, module, definition)
-                && !symbols.iter().any(|(seen, _)| *seen == symbol.0)
-            {
-                symbols.push(symbol);
+            if let Some((symbol, origin)) = self.symbol(handle, module, definition) {
+                symbols.entry(symbol).or_insert(origin);
             }
         }
-        symbols
+        symbols.into_iter().collect()
     }
 
     /// Get the symbol of a definition, and whether it is defined outside the project, or `None` if

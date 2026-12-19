@@ -98,6 +98,7 @@ use crate::binding::binding::BranchInfo;
 use crate::binding::binding::DjangoRelationClass;
 use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::FirstUse;
+use crate::binding::binding::FlowCheckpoint;
 use crate::binding::binding::FunctionParameter;
 use crate::binding::binding::GateCondition;
 use crate::binding::binding::ImportBinding;
@@ -128,6 +129,7 @@ use crate::binding::binding::LastStmt;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::ReadEntry;
+use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::ReadKind;
 use crate::binding::binding::SuiteGate;
 use crate::binding::binding::TParamRestrictionSyntax;
@@ -650,6 +652,8 @@ struct DeferredBoundName {
     /// Information about the usage context where the lookup occurred
     usage: Usage,
     promote: bool,
+    /// Whether the read's name is set there, for a read that checks it.
+    initialization: ReadInitialization,
 }
 
 pub(crate) struct BindingsBuilder<'a> {
@@ -702,6 +706,8 @@ pub(crate) struct BindingsBuilder<'a> {
     environment_names: SmallSet<Name>,
     /// Reads keyed by source occurrence and finalized in insertion order.
     deferred_bound_names: SmallMap<ShortIdentifier, DeferredBoundName>,
+    /// Direct field loads that need only a single earlier store on a loop's back edge.
+    pub(super) loop_field_reads: SmallMap<ShortIdentifier, (Idx<Key>, Idx<Key>)>,
     /// The captures of function bodies that see the values their function can see, bound once the
     /// module is (see `BindingsBuilder::bind_deferred_captures`).
     deferred_captures: Vec<DeferredCapture>,
@@ -1431,6 +1437,7 @@ impl Bindings {
             environment_definitions: SmallMap::new(),
             environment_names: SmallSet::new(),
             deferred_bound_names: SmallMap::new(),
+            loop_field_reads: SmallMap::new(),
             deferred_captures: Vec::new(),
             checked_reads: Vec::new(),
             bool_op_initializations: None,
@@ -3009,7 +3016,7 @@ impl<'a> BindingsBuilder<'a> {
                     && let narrow_idx = self.flow_idx_key(&name, narrow_idx)
                     && self.narrows_by_type_guards(narrow_idx)
                 {
-                    self.scopes.narrow_in_current_flow(hashed_name, narrow_idx);
+                    self.narrow_in_current_flow(hashed_name, narrow_idx);
                 }
             }
         }
@@ -3163,6 +3170,7 @@ impl<'a> BindingsBuilder<'a> {
         value_idx: Option<Idx<Key>>,
         usage: &Usage,
         promote: bool,
+        initialization: ReadInitialization,
     ) {
         assert!(
             self.deferred_bound_names
@@ -3173,6 +3181,7 @@ impl<'a> BindingsBuilder<'a> {
                         value_idx,
                         usage: usage.clone(),
                         promote,
+                        initialization,
                     },
                 )
                 .is_none(),
@@ -3226,10 +3235,21 @@ impl<'a> BindingsBuilder<'a> {
     /// since promotion depends only on that key's answer. Any other binding is computed for the
     /// read alone, by the read's own `Key::ComputedRead`.
     pub(crate) fn insert_read(&mut self, read: ShortIdentifier, binding: Binding) {
+        self.insert_checked_read(read, binding, ReadInitialization::NotChecked);
+    }
+
+    /// `insert_read` for a read whose name the binder decided is set (or not) there.
+    fn insert_checked_read(
+        &mut self,
+        read: ShortIdentifier,
+        binding: Binding,
+        initialization: ReadInitialization,
+    ) {
         let entry = match binding {
             Binding::Forward(target) => ReadEntry {
                 target,
                 kind: ReadKind::Plain,
+                initialization,
             },
             Binding::PromoteForward(target) => {
                 let promoted = match self.promoted_reads.get(&target) {
@@ -3246,6 +3266,7 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: promoted,
                     kind: ReadKind::Promoted,
+                    initialization,
                 }
             }
             binding => {
@@ -3257,6 +3278,7 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: self.insert_binding(Key::ComputedRead(read), binding),
                     kind,
+                    initialization,
                 }
             }
         };
@@ -3274,6 +3296,7 @@ impl<'a> BindingsBuilder<'a> {
             ReadEntry {
                 target,
                 kind: ReadKind::Computed,
+                initialization: ReadInitialization::NotChecked,
             },
         );
     }
@@ -3295,19 +3318,20 @@ impl<'a> BindingsBuilder<'a> {
         ) && let Some((name, key_type_alias, tparams)) =
             self.follow_to_type_alias(deferred.lookup_result_idx)
         {
-            self.insert_read(
+            self.insert_checked_read(
                 read,
                 Binding::TypeAliasRef(Box::new(TypeAliasRefBinding {
                     name,
                     key_type_alias,
                     tparams,
                 })),
+                deferred.initialization,
             );
             return;
         }
 
-        // Follow Forward chains to find any partial type
-        let (default_idx, partial_type_info) =
+        // Follow Forward chains to find any partial type.
+        let (chain_end_idx, partial_type_info) =
             self.follow_to_partial_type(deferred.lookup_result_idx);
 
         let (target_idx, forward_to_first_use) =
@@ -3320,25 +3344,49 @@ impl<'a> BindingsBuilder<'a> {
                     if matches!(first_use, FirstUse::Undetermined)
                         && let Some(current_idx) = deferred.usage.current_idx()
                     {
-                        self.mark_first_use(def_idx, current_idx);
+                        // Partial answers are visible in the frame that checks the RHS. The
+                        // receiver itself is still read in the original assignment's frame.
+                        let owner = match self.idx_to_binding(current_idx) {
+                            Some(Binding::AssignToAttribute(store))
+                                if let Some(effect) = store.effect
+                                    && !store.attr.value.range().contains_range(read_range) =>
+                            {
+                                effect
+                            }
+                            _ => current_idx,
+                        };
+                        self.mark_first_use(def_idx, owner);
                     }
                 }
                 // Non-pinning reads leave first_use as Undetermined so that the next
                 // semantic read can still become the first use for pinning.
                 // A partial type read forwards to the NameAssign, or to the join it reads the
                 // NameAssign through, whose definition the solver looks up.
-                if default_idx != def_idx {
-                    self.first_use_joins.insert(default_idx, def_idx);
+                if chain_end_idx != def_idx {
+                    self.first_use_joins.insert(chain_end_idx, def_idx);
                 }
-                (default_idx, true)
+                (chain_end_idx, true)
             } else {
-                (default_idx, false)
+                // A read's target is the end of its lookup's forward chain, but not past a
+                // definition: one whose binding takes its value from another key, such as a
+                // comprehension's target, is still where the name is set.
+                let mut target = deferred.lookup_result_idx;
+                while target != chain_end_idx
+                    && !matches!(self.idx_to_key(target), Key::Definition(_))
+                    && let Some(next) = self
+                        .idx_to_binding(target)
+                        .and_then(Binding::forward_target)
+                {
+                    target = next;
+                }
+                (target, false)
             };
 
         let binding = if forward_to_first_use {
             Binding::ForwardToFirstUse(target_idx)
         } else if deferred.usage.is_static()
-            && let Some(Binding::ClassDef(class_idx, decorators)) = self.idx_to_binding(target_idx)
+            && let Some(Binding::ClassDef(class_idx, decorators)) =
+                self.idx_to_binding(chain_end_idx)
             && decorators.iter().any(|decorator| {
                 self.idx_to_key(*decorator)
                     .range()
@@ -3349,7 +3397,7 @@ impl<'a> BindingsBuilder<'a> {
             Binding::ClassDef(*class_idx, Box::new([]))
         } else if deferred.promote
             && !matches!(
-                self.idx_to_binding(target_idx),
+                self.idx_to_binding(chain_end_idx),
                 Some(
                     Binding::LambdaParameter(..)
                         | Binding::StaticLambdaParameter(_)
@@ -3360,10 +3408,15 @@ impl<'a> BindingsBuilder<'a> {
             // A lambda parameter is never promoted: `Key::check_shortcut` gives a read of its
             // definition the parameter's type.
             Binding::PromoteForward(target_idx)
+        } else if !self.loop_field_reads.is_empty()
+            && let Some(&(receiver, source)) = self.loop_field_reads.get(&read)
+            && receiver == target_idx
+        {
+            Binding::FieldRead { source, receiver }
         } else {
             Binding::Forward(target_idx)
         };
-        self.insert_read(read, binding);
+        self.insert_checked_read(read, binding, deferred.initialization);
 
         if matches!(
             deferred.usage,
@@ -3419,6 +3472,10 @@ impl<'a> BindingsBuilder<'a> {
     ) -> (Idx<Key>, Option<(Idx<Key>, FirstUse)>) {
         let mut current = start_idx;
         let mut seen = SmallSet::new();
+        // The default target is the first checkpoint on the way, if any, rather than a binding past
+        // it: solving a checkpoint solves its chain's previous checkpoint first, which bounds the
+        // recursion through the chain (see `MAX_FLOW_NARROW_DEPTH`).
+        let mut checkpoint = None;
 
         loop {
             if seen.contains(&current) {
@@ -3436,10 +3493,13 @@ impl<'a> BindingsBuilder<'a> {
                 Some(Binding::LoopPhi(phi)) if phi.written_facets.is_some() => {
                     return match self.follow_to_partial_type(phi.entering) {
                         (def_idx, Some(partial)) => (def_idx, Some(partial)),
-                        (_, None) => (current, None),
+                        (_, None) => (checkpoint.unwrap_or(current), None),
                     };
                 }
                 Some(binding) if let Some(target) = binding.forward_target() => {
+                    if matches!(binding, Binding::FlowCheckpoint(..)) {
+                        checkpoint.get_or_insert(current);
+                    }
                     current = target;
                 }
                 // An `except` clause or a `finally` body sees a value that its `try` statement
@@ -3449,13 +3509,13 @@ impl<'a> BindingsBuilder<'a> {
                     if let Some(&start) = self.raise_join_starts.get(&current)
                         && branches.iter().any(|branch| branch.value_key == start) =>
                 {
-                    return match self.follow_to_partial_type(start) {
-                        (_, Some(partial)) => (current, Some(partial)),
-                        (_, None) => (current, None),
-                    };
+                    return (
+                        checkpoint.unwrap_or(current),
+                        self.follow_to_partial_type(start).1,
+                    );
                 }
                 _ => {
-                    return (current, None);
+                    return (checkpoint.unwrap_or(current), None);
                 }
             }
         }
@@ -4031,9 +4091,46 @@ impl<'a> BindingsBuilder<'a> {
                     Key::Narrow(Box::new((name.into_key().clone(), *op_range, use_location))),
                     Binding::Narrow(initial_idx, Box::new(op.clone()), use_location),
                 );
-                self.scopes.narrow_in_current_flow(name, narrowed_idx);
+                self.narrow_in_current_flow(name, narrowed_idx);
             }
         }
+    }
+
+    /// Paths that merge into the same entry share its checkpoint and the links to the
+    /// preceding checkpoints (see `MAX_FLOW_NARROW_DEPTH`).
+    pub(crate) fn insert_checkpoint(
+        &mut self,
+        end: Idx<Key>,
+        previous: ThinVec<Idx<Key>>,
+    ) -> Idx<Key> {
+        let key = Key::FlowCheckpoint(Box::new((end, self.idx_to_key(end).range())));
+        if let Some(idx) = self.table.get::<Key>().0.key_to_idx(&key) {
+            return idx;
+        }
+        // The walk to where a read starts before narrowing goes as far as the bindings made so far
+        // let it: it stops at a key whose binding comes later, such as the phi at the head of a
+        // loop the chain is in, where the solver continues. The checkpoints on the way record
+        // their own walks, so this walks at most one stretch of a long chain.
+        let mut before_narrowing = end;
+        while let Some(next) = self
+            .idx_to_binding(before_narrowing)
+            .and_then(Binding::before_narrowing_step)
+        {
+            before_narrowing = next;
+        }
+        self.insert_binding(
+            key,
+            Binding::FlowCheckpoint(Box::new(FlowCheckpoint {
+                target: end,
+                previous: previous.into_iter().collect(),
+                before_narrowing,
+            })),
+        )
+    }
+
+    /// A contextual lambda must be solved and published by its original owner.
+    pub(super) fn owns_lambda_parameters(&self, owner: Idx<Key>) -> bool {
+        self.owned_lambda_params.contains_key(&owner)
     }
 
     pub(crate) fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {

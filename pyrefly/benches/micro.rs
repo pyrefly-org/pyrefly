@@ -41,12 +41,14 @@ use std::sync::LazyLock;
 
 use criterion::Bencher;
 use criterion::Criterion;
+use criterion::Throughput;
 use criterion::criterion_group;
 use criterion::criterion_main;
 use dupe::Dupe;
 use pyrefly::library::library::library::library::FileContents;
 use pyrefly::library::library::library::library::Require;
 use pyrefly::library::library::library::library::State;
+use pyrefly::library::library::library::library::UseDefBench;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error_kind::ErrorKind;
@@ -249,6 +251,64 @@ fn isinstance_chain(count: usize) -> String {
     format!(
         "{classes}\n\
          def name_of(value: {members}) -> str:\n{branches}\n    return \"unknown\""
+    )
+}
+
+/// `count` repeated `assert x.a is not None` at module scope: a long chain of narrows of one
+/// attribute of one name, each read of which looks for where the name's value starts. No errors.
+fn repeated_narrows(count: usize) -> String {
+    let asserts = joined(count, "\n", |_| "assert x.a is not None".to_owned());
+    format!("class Foo:\n    a: int | None = None\nx = Foo()\n{asserts}")
+}
+
+/// A function that stores `count` distinct keys of a dict in turn, a long chain of writes whose
+/// facets grow with every store, and returns the first and the last key, demanded by an earlier
+/// function before the body is checked. No errors.
+fn distinct_stores(count: usize) -> String {
+    let stores = joined(count, "\n", |i| format!("    x[\"k{i}\"] = 1"));
+    format!(
+        "def g(x: dict[str, int | None]):\n    return f(x)\n\
+         def f(x: dict[str, int | None]):\n{stores}\n    return x[\"k0\"], x[\"k{}\"]",
+        count - 1
+    )
+}
+
+/// A function whose loop body makes `count` identical writes to one attribute, then writes
+/// another, demanded by an earlier function before its body: the entries of the loop body form one
+/// strongly connected component. No errors.
+fn loop_of_identical_stores(count: usize) -> String {
+    let stores = joined(count, "\n", |_| "        x.b = 1".to_owned());
+    format!(
+        "class Foo:\n    a: int = 0\n    b: int = 0\n\
+         def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+         def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n{stores}\n        x.a = 2\n    return x.a"
+    )
+}
+
+/// A function whose loop body narrows one attribute `count` times, then writes it, demanded by an
+/// earlier function before its body: each read in the loop looks for where the name's value starts,
+/// at the loop's head. No errors.
+fn loop_of_repeated_narrows(count: usize) -> String {
+    let asserts = joined(count, "\n", |_| "        assert x.a is not None".to_owned());
+    format!(
+        "class Foo:\n    a: int | None = None\n\
+         def g(x: Foo, items: list[int]):\n    return f(x, items)\n\
+         def f(x: Foo, items: list[int]):\n    for _ in items:\n{asserts}\n        x.a = None\n    return x.a"
+    )
+}
+
+/// A function made of `count` consecutive copies of `statement`, each of which writes one attribute
+/// with the value in place of `{value}`, demanded by an earlier function before its body: each copy
+/// joins its paths into the name's chain. With `erroring`, each write assigns a value of the wrong
+/// type and is reported.
+fn joined_writes(count: usize, statement: &str, erroring: bool) -> String {
+    let value = if erroring { "\"\"" } else { "1" };
+    let statements = joined(count, "\n", |_| statement.replace("{value}", value));
+    format!(
+        "from contextlib import nullcontext, suppress\n\
+         class Foo:\n    a: int = 0\n\
+         def g(x: Foo, c: bool):\n    return f(x, c)\n\
+         def f(x: Foo, c: bool):\n{statements}\n    return x.a"
     )
 }
 
@@ -980,6 +1040,123 @@ fn repeated_overwrites(c: &mut Criterion) {
     group.finish();
 }
 
+/// `functions` functions that each write `writes` distinct attributes of one object, or one of
+/// two attributes in each branch of a test with `branches`, then read the first and last. With
+/// `bad`, each function writes a `str` to that attribute instead.
+fn attribute_writes(functions: usize, writes: usize, branches: bool, bad: Option<usize>) -> String {
+    let attributes = joined(writes, "\n", |i| format!("    a{i}: int"));
+    let body = joined(writes, "\n", |i| {
+        let value = if bad == Some(i) {
+            "'x'".to_owned()
+        } else {
+            i.to_string()
+        };
+        if branches {
+            let other = (i + 1) % writes;
+            format!("    if flag:\n        o.a{i} = {value}\n    else:\n        o.a{other} = {i}")
+        } else {
+            format!("    o.a{i} = {value}")
+        }
+    });
+    let last = writes - 1;
+    let functions = joined(functions, "\n", |j| {
+        format!("def f{j}(o: C, flag: bool) -> None:\n{body}\n    print(o.a0, o.a{last})\n")
+    });
+    format!("class C:\n{attributes}\n\n{functions}")
+}
+
+/// `functions` functions that each write `writes` distinct attributes of one object, with a test
+/// after every fourth write whose branches write that attribute again and the next one, then read
+/// the first and last. With `bad`, each function writes a `str` to that attribute instead.
+fn attribute_writes_with_joins(functions: usize, writes: usize, bad: Option<usize>) -> String {
+    let attributes = joined(writes + 1, "\n", |i| format!("    a{i}: int"));
+    let body = joined(writes, "\n", |i| {
+        let value = if bad == Some(i) {
+            "'x'".to_owned()
+        } else {
+            i.to_string()
+        };
+        let join = if i % 4 == 3 {
+            format!(
+                "\n    if flag:\n        o.a{i} = 0\n    else:\n        o.a{} = 0",
+                i + 1
+            )
+        } else {
+            String::new()
+        };
+        format!("    o.a{i} = {value}{join}")
+    });
+    let last = writes - 1;
+    let functions = joined(functions, "\n", |j| {
+        format!("def f{j}(o: C, flag: bool) -> None:\n{body}\n    print(o.a0, o.a{last})\n")
+    });
+    format!("class C:\n{attributes}\n\n{functions}")
+}
+
+/// One function that narrows `count` attributes of one object, then deletes each attribute and
+/// narrows it again, then reads the first and last. With `bad`, it also writes a `str` to that
+/// attribute after narrowing it again.
+fn delete_and_narrow_again(count: usize, bad: Option<usize>) -> String {
+    let attributes = joined(count, "\n", |i| format!("    a{i}: int | None"));
+    let narrows = joined(count, "\n", |i| format!("    assert o.a{i} is not None"));
+    let again = joined(count, "\n", |i| {
+        let write = if bad == Some(i) {
+            format!("\n    o.a{i} = 'x'")
+        } else {
+            String::new()
+        };
+        format!("    del o.a{i}\n    assert o.a{i} is not None{write}")
+    });
+    let last = count - 1;
+    let function =
+        format!("def f(o: C) -> None:\n{narrows}\n{again}\n    print(o.a0, o.a{last})\n");
+    format!("class C:\n{attributes}\n\n{function}")
+}
+
+/// Each write of an attribute adds a layer of facets on top of the facets that the previous
+/// answer holds, so these measure keeping a long chain of layers short.
+fn facet_layers(c: &mut Criterion) {
+    let (functions, writes) = (64, 96);
+    for (name, branches, bad) in [
+        ("distinct", false, None),
+        ("distinct_error_first", false, Some(0)),
+        ("distinct_error_middle", false, Some(writes / 2)),
+        ("distinct_error_last", false, Some(writes - 1)),
+        ("branches", true, None),
+        ("branches_error_middle", true, Some(writes / 2)),
+    ] {
+        let expected = if bad.is_some() { functions } else { 0 };
+        measure(
+            c,
+            &format!("facet_layers/{name}_{writes}"),
+            attribute_writes(functions, writes, branches, bad),
+            expected,
+        );
+    }
+    for (name, bad) in [("", None), ("_error_middle", Some(20))] {
+        measure(
+            c,
+            &format!("facet_layers/joins_every_4_of_40{name}"),
+            attribute_writes_with_joins(500, 40, bad),
+            if bad.is_some() { 500 } else { 0 },
+        );
+    }
+    let count = 4000;
+    for (name, bad) in [
+        ("", None),
+        ("_error_first", Some(0)),
+        ("_error_middle", Some(count / 2)),
+        ("_error_last", Some(count - 1)),
+    ] {
+        measure(
+            c,
+            &format!("facet_layers/delete_and_narrow_again_{count}{name}"),
+            delete_and_narrow_again(count, bad),
+            usize::from(bad.is_some()),
+        );
+    }
+}
+
 fn enum_members(c: &mut Criterion) {
     measure(c, "enum_member_reads_512", enum_member_reads(512), 0);
 }
@@ -1063,6 +1240,55 @@ fn union_narrowing(c: &mut Criterion) {
 
 fn isinstance_narrowing(c: &mut Criterion) {
     measure(c, "isinstance_chain_64", isinstance_chain(64), 0);
+}
+
+fn narrow_chains(c: &mut Criterion) {
+    measure(c, "repeated_narrows_4000", repeated_narrows(4000), 0);
+    measure(c, "distinct_stores_5000", distinct_stores(5000), 0);
+    for (label, statement, writes) in [
+        (
+            "with_nullcontext",
+            "    with nullcontext():\n        x.a = {value}",
+            1,
+        ),
+        (
+            "with_suppress",
+            "    with suppress(Exception):\n        x.a = {value}",
+            1,
+        ),
+        (
+            "if_else",
+            "    if c:\n        x.a = {value}\n    else:\n        x.a = {value}",
+            2,
+        ),
+    ] {
+        measure(
+            c,
+            &format!("{label}_writes_2000"),
+            joined_writes(2000, statement, false),
+            0,
+        );
+        measure(
+            c,
+            &format!("{label}_writes_2000_erroring"),
+            joined_writes(2000, statement, true),
+            2000 * writes,
+        );
+    }
+    for count in [5000, 10000, 40000] {
+        measure(
+            c,
+            &format!("loop_of_identical_stores_{count}"),
+            loop_of_identical_stores(count),
+            0,
+        );
+        measure(
+            c,
+            &format!("loop_of_repeated_narrows_{count}"),
+            loop_of_repeated_narrows(count),
+            0,
+        );
+    }
 }
 
 fn vararg_call(c: &mut Criterion) {
@@ -1290,6 +1516,92 @@ fn constructor_dispatch(c: &mut Criterion) {
         ),
         0,
     );
+}
+
+/// Returning a field assigned from another field should not put every intervening write
+/// in the cycle, whether the copy goes through a local or not.
+fn loop_field_reads(c: &mut Criterion) {
+    let count = 5_000;
+    let fields = joined(100, "\n", |i| format!("    b{i}: int = 0"));
+    for errors in [false, true] {
+        let stores = joined(count, "\n", |i| {
+            let value = if errors && (i == 0 || i == count / 2 || i == count - 1) {
+                "'s'"
+            } else {
+                "1"
+            };
+            format!("        x.b{} = {value}", i % 100)
+        });
+        for (label, copy) in [
+            ("direct", "x.a = x.b1"),
+            ("local", "y = x.b1\n        x.a = y"),
+        ] {
+            let suffix = if errors { "_erroring" } else { "" };
+            measure(
+                c,
+                &format!("loop_field_reads/{label}_{count}{suffix}"),
+                format!(
+                    "class Foo:\n    a: int = 0\n{fields}\n\
+                 def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+                 def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n{stores}\n        {copy}\n    return x.a"
+                ),
+                if errors { 3 } else { 0 },
+            );
+        }
+    }
+}
+
+/// The fields depend on one another, so splitting the stores would only add work.
+fn loop_carried(c: &mut Criterion) {
+    for errors in [false, true] {
+        let operand = if errors { "'s'" } else { "n" };
+        let functions = joined(500, "\n", |i| {
+            format!(
+                "def f{i}(x: Foo, values: list[int]) -> int:\n    x.a = 0\n    x.b = 0\n    for n in values:\n        x.b = x.a\n        x.a = x.b + {operand}\n    return x.a\n"
+            )
+        });
+        measure(
+            c,
+            if errors {
+                "loop_carried_erroring"
+            } else {
+                "loop_carried"
+            },
+            format!("class Foo:\n    a: int = 0\n    b: int = 0\n{functions}"),
+            if errors { 500 } else { 0 },
+        );
+    }
+}
+
+/// Write `fields` attributes in turn. An augmented assignment keeps the stores in the
+/// cycle so the benchmark exercises forcing even when plain writes can be projected.
+/// With `errors`, every tenth store assigns a value of the wrong type.
+fn loop_of_field_stores(count: usize, fields: usize, errors: bool) -> String {
+    let declarations = joined(fields, "\n", |i| format!("    b{i}: int = 0"));
+    let stores = joined(count, "\n", |i| {
+        let value = if errors && i % 10 == 9 { "'s'" } else { "1" };
+        format!("        x.b{} = {value}", i % fields)
+    });
+    format!(
+        "class Foo:\n    a: int = 0\n{declarations}\n\
+         def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+         def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n        x.b0 += 0\n{stores}\n        x.a = 2\n    return x.a"
+    )
+}
+
+fn loop_field_stores(c: &mut Criterion) {
+    let count = 5000;
+    for fields in [2, 100, 1000] {
+        for errors in [false, true] {
+            let suffix = if errors { "_erroring" } else { "" };
+            measure(
+                c,
+                &format!("loop_field_stores/{fields}_fields_{count}{suffix}"),
+                loop_of_field_stores(count, fields, errors),
+                if errors { count / 10 } else { 0 },
+            );
+        }
+    }
 }
 
 /// At the loop head, `x.a` settles before the stores that carry it through the body.
@@ -1967,6 +2279,167 @@ fn flow_merges(c: &mut Criterion) {
     group.finish();
 }
 
+/// A module whose function `f` has `body`, with the names that the use-def shapes read.
+fn use_def_module(body: &str) -> String {
+    format!(
+        "from contextlib import nullcontext\n\
+         class C:\n    a: int = 0\n\
+         def g() -> int | None: ...\n\
+         def f(c: int, xs: list[int]) -> None:\n{body}"
+    )
+}
+
+/// The shapes that `use_def_walk` measures, each with its number of repetitions.
+fn use_def_shapes() -> Vec<(String, String)> {
+    let shape = |name: &str, n: usize, head: &str, each: &dyn Fn(usize) -> String| {
+        let mut body = head.to_owned();
+        for i in 0..n {
+            body.push_str(&each(i));
+        }
+        (format!("{name}_{n}"), use_def_module(&body))
+    };
+    let mut shapes = vec![
+        // A chain of assignments, each read seeing one definition.
+        shape("straight_line", 5000, "    x0 = c\n", &|i| {
+            format!("    x{} = x{i}\n", i + 1)
+        }),
+        // Joins of two definitions, under `if` statements that each narrow `c`.
+        shape("branches", 5000, "", &|i| {
+            format!("    if c:\n        x{i} = 1\n    else:\n        x{i} = 2\n    print(x{i})\n")
+        }),
+        // Names that a loop sets, read in the loop where the path entering it leaves them unset.
+        shape("loops", 5000, "", &|i| {
+            format!("    for v in xs:\n        if v:\n            y{i} = v\n        print(y{i})\n")
+        }),
+        // The joins after `with` statements whose bodies write an attribute of the name.
+        shape("with_writes", 2000, "    x = C()\n", &|_| {
+            "    with nullcontext():\n        x.a = 1\n    print(x)\n".to_owned()
+        }),
+        // Erroring code: names found nowhere, reads after a `del`, reads after a `del` of an
+        // attribute, and reads in unreachable code.
+        shape("unbound", 5000, "", &|i| format!("    print(missing{i})\n")),
+        shape("deletes", 5000, "", &|i| {
+            format!("    x{i} = 1\n    del x{i}\n    print(x{i})\n")
+        }),
+        shape("attribute_deletes", 5000, "    x = C()\n", &|_| {
+            "    del x.a\n    print(x)\n".to_owned()
+        }),
+        shape("unreachable", 5000, "    x = c\n    return\n", &|_| {
+            "    print(x)\n".to_owned()
+        }),
+    ];
+    // Chains that each read may walk back through, at three sizes, to show whether the cost of a
+    // read grows with the chain.
+    for n in [1000, 5000, 10000] {
+        shapes.push(shape("narrows", n, "    x = g()\n", &|_| {
+            "    if x is not None:\n        pass\n    print(x)\n".to_owned()
+        }));
+        shapes.push(shape("attribute_writes", n, "    x = C()\n", &|i| {
+            format!("    x.a = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape("item_writes", n, "    x = {}\n", &|i| {
+            format!("    x[{i}] = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape(
+            "elif_chain",
+            n,
+            "    if c == -1:\n        x = -1\n",
+            &|i| format!("    elif c == {i}:\n        x = {i}\n"),
+        ));
+    }
+    // A chain of narrows above a join of 16 definitions, with a read after each narrow.
+    let wide_join: String = iter::once("    if c == 0:\n        x = 0\n".to_owned())
+        .chain((1..15).map(|i| format!("    elif c == {i}:\n        x = {i}\n")))
+        .chain(iter::once("    else:\n        x = 15\n".to_owned()))
+        .collect();
+    shapes.push(shape(
+        "narrows_above_a_wide_join",
+        10000,
+        &wide_join,
+        &|_| "    if x is not None:\n        pass\n    print(x)\n".to_owned(),
+    ));
+    // The assignment in each `if` reaches every later read, so the cost of a read grows with the
+    // number of `if` statements before it, here with and without 8 narrows after each `if`.
+    for n in [250, 500, 1000] {
+        shapes.push(shape("sequential_ifs", n, "    x = 0\n", &|i| {
+            format!("    if c:\n        x = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape("ifs_between_narrows", n, "    x = g()\n", &|i| {
+            format!(
+                "    if c:\n        x = {i}\n{}    print(x)\n",
+                "    if x is not None:\n        pass\n".repeat(8)
+            )
+        }));
+    }
+    shapes
+}
+
+/// Finding the definition that go-to-definition takes for every name read of a module, as
+/// references and the reports do, with one walk for all of the module's reads or a new walk for
+/// each, on chains that each read may walk back through, at three sizes. The module is bound once,
+/// before the measurement, without solving it, and the throughput is in reads.
+fn definition_lookup(c: &mut Criterion) {
+    let mut group = c.benchmark_group("definition_lookup");
+    group.sample_size(10);
+    let narrows = "    if x is not None:\n        pass\n    print(x)\n";
+    for n in [1000, 5000, 10000] {
+        let shapes = [
+            ("narrows", format!("    x = g()\n{}", narrows.repeat(n))),
+            (
+                "attribute_writes",
+                format!(
+                    "    x = C()\n{}",
+                    (0..n)
+                        .map(|i| format!("    x.a = {i}\n    print(x)\n"))
+                        .collect::<String>()
+                ),
+            ),
+            // Erroring code on the same chains: a name found nowhere, a name read after its
+            // `del`, and deletions of an attribute between the narrows.
+            ("unbound_narrows", narrows.repeat(n)),
+            (
+                "deleted_narrows",
+                format!("    x = g()\n    del x\n{}", narrows.repeat(n)),
+            ),
+            (
+                "attribute_deletes_between_narrows",
+                format!(
+                    "    x = C()\n{}",
+                    "    if x is not None:\n        pass\n    del x.a\n    print(x)\n".repeat(n)
+                ),
+            ),
+        ];
+        for (name, body) in shapes {
+            let walk = UseDefBench::new(&use_def_module(&body));
+            group.throughput(Throughput::Elements(walk.reads() as u64));
+            group.bench_function(format!("{name}_{n}_one_walk"), |b| {
+                b.iter(|| black_box(walk.find_every_definition(true)))
+            });
+            // A walk for each read takes time quadratic in the length of a chain, seconds for
+            // each iteration at 10,000 reads.
+            if n < 10000 {
+                group.bench_function(format!("{name}_{n}_a_walk_each"), |b| {
+                    b.iter(|| black_box(walk.find_every_definition(false)))
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
+/// Walking every name read of a module to the definitions that reach it, over generated modules
+/// that each stress one shape of the bindings. The module is bound once, before the measurement,
+/// without solving it, and the throughput is in reads.
+fn use_def_walk(c: &mut Criterion) {
+    let mut group = c.benchmark_group("use_def_walk");
+    for (name, source) in use_def_shapes() {
+        let walk = UseDefBench::new(&source);
+        group.throughput(Throughput::Elements(walk.reads() as u64));
+        group.bench_function(name, |b| b.iter(|| black_box(walk.walk_every_read())));
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     attribute_initialization,
@@ -1976,6 +2449,7 @@ criterion_group!(
     nested_loops,
     try_join,
     repeated_overwrites,
+    facet_layers,
     enum_members,
     enum_value_access,
     enum_exhaustiveness,
@@ -1984,6 +2458,7 @@ criterion_group!(
     type_parameter_defaults,
     union_narrowing,
     isinstance_narrowing,
+    narrow_chains,
     vararg_call,
     typevar_mapping,
     dict_from_pairs,
@@ -1998,7 +2473,10 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    loop_field_reads,
+    loop_carried,
     loop_convergence,
+    loop_field_stores,
     return_inference,
     numeric_library,
     comment_heavy_module,
@@ -2008,5 +2486,7 @@ criterion_group!(
     suggestion_nested,
     suggestion_discarded_errors,
     flow_merges,
+    use_def_walk,
+    definition_lookup,
 );
 criterion_main!(benches);
