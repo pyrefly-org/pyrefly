@@ -147,6 +147,8 @@ use crate::binding::scope::builtin_module_for_name;
 use crate::binding::table::TableKeyed;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
+use crate::export::exports::DJANGO_INSTALLED_APPS;
+use crate::export::exports::DjangoInstalledAppsItem;
 use crate::export::exports::Export;
 use crate::export::exports::ExportLocation;
 use crate::export::exports::ExportOrigin;
@@ -605,6 +607,10 @@ pub(crate) enum ModuleDep {
     /// Depend on one synthesized field of a class, which attribute lookup reads by name, rather
     /// than on all the synthesized fields of the class.
     SynthesizedField(ClassDefId, Name),
+    /// `LookupExport::django_installed_apps` — depends on `INSTALLED_APPS` metadata.
+    DjangoInstalledApps,
+    /// `LookupExport::django_package_submodules` — depends on submodules imported by `__init__.py`.
+    DjangoSubmodules,
 }
 
 impl ModuleChanges {
@@ -778,6 +784,15 @@ impl ModuleDeps {
                 let read = ClassRead::of_dep(&dep).expect("a dependency on a class");
                 self.classes.insert(read);
             }
+            ModuleDep::DjangoInstalledApps => {
+                self.names
+                    .entry(DJANGO_INSTALLED_APPS)
+                    .or_default()
+                    .metadata = true;
+            }
+            ModuleDep::DjangoSubmodules => {
+                self.django_relations = true;
+            }
         }
     }
 
@@ -886,6 +901,8 @@ impl ModuleDep {
             ModuleDep::EveryExport => "get_every_export",
             ModuleDep::DefinedNames => "defined_names",
             ModuleDep::SynthesizedField(..) => "synthesized_field",
+            ModuleDep::DjangoInstalledApps => "django_installed_apps",
+            ModuleDep::DjangoSubmodules => "django_package_submodules",
         }
     }
 }
@@ -4456,6 +4473,99 @@ impl<'a> LookupExport for TransactionHandle<'a> {
             defined_under_environment: under_environment,
         }
     }
+
+    fn django_installed_apps(&self, module: ModuleName) -> Vec<Box<str>> {
+        enum InstalledAppsStep {
+            Items(Vec<DjangoInstalledAppsItem>),
+            Redirect(ModuleName),
+            None,
+        }
+        fn eval_items(
+            handle: &TransactionHandle<'_>,
+            items: &[DjangoInstalledAppsItem],
+            active: &mut SmallSet<ModuleName>,
+        ) -> Option<Vec<Box<str>>> {
+            let mut defined = !(!items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| matches!(item, DjangoInstalledAppsItem::StarImportOverride(_))));
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    DjangoInstalledAppsItem::Literal(app) => {
+                        out.push(app.clone());
+                    }
+                    DjangoInstalledAppsItem::Import(other) => {
+                        if let Some(imported) = collect_opt(handle, *other, active) {
+                            out.extend(imported);
+                        }
+                    }
+                    DjangoInstalledAppsItem::StarImportOverride(other) => {
+                        if let Some(imported) = collect_opt(handle, *other, active) {
+                            out = imported;
+                            defined = true;
+                        }
+                    }
+                    DjangoInstalledAppsItem::Remove(app) => {
+                        if let Some(pos) = out.iter().position(|existing| existing == app) {
+                            out.remove(pos);
+                        }
+                    }
+                    DjangoInstalledAppsItem::Scope(sub_items) => {
+                        if let Some(sub_out) = eval_items(handle, sub_items, active) {
+                            out.extend(sub_out);
+                        }
+                    }
+                }
+            }
+            defined.then_some(out)
+        }
+        fn collect_opt(
+            handle: &TransactionHandle<'_>,
+            module: ModuleName,
+            active: &mut SmallSet<ModuleName>,
+        ) -> Option<Vec<Box<str>>> {
+            if !active.insert(module) {
+                return None;
+            }
+            let step = handle
+                .with_exports(
+                    module,
+                    |exports, lookup| {
+                        if let Some(items) = exports.django_installed_apps() {
+                            InstalledAppsStep::Items(items.to_vec())
+                        } else if let Some(ExportLocation::OtherModule(other, orig)) =
+                            exports.exports(lookup).get(&DJANGO_INSTALLED_APPS)
+                            && orig.as_ref().is_none_or(|o| *o == DJANGO_INSTALLED_APPS)
+                        {
+                            InstalledAppsStep::Redirect(*other)
+                        } else {
+                            InstalledAppsStep::None
+                        }
+                    },
+                    ModuleDep::DjangoInstalledApps,
+                )
+                .unwrap_or(InstalledAppsStep::None);
+            let result = match step {
+                InstalledAppsStep::Items(items) => eval_items(handle, &items, active),
+                InstalledAppsStep::Redirect(other) => collect_opt(handle, other, active),
+                InstalledAppsStep::None => None,
+            };
+            active.shift_remove(&module);
+            result
+        }
+        let mut active = SmallSet::new();
+        collect_opt(self, module, &mut active).unwrap_or_default()
+    }
+
+    fn django_package_submodules(&self, module: ModuleName) -> Vec<ModuleName> {
+        self.with_exports(
+            module,
+            |exports, _| exports.django_imported_submodules(),
+            ModuleDep::DjangoSubmodules,
+        )
+        .unwrap_or_default()
+    }
 }
 
 impl<'a> LookupAnswer for TransactionHandle<'a> {
@@ -4496,6 +4606,12 @@ impl<'a> LookupAnswer for TransactionHandle<'a> {
         let module = self.module_data.config.read().django_settings_module;
         *self.module_data.django_settings_module.write() = Some(module);
         module
+    }
+
+    fn resolve_module_key(&self, module: ModuleName) -> Option<ModuleKey> {
+        self.import_module(module, || ModuleDep::Exists)
+            .finding()
+            .map(|module_data| module_data.handle.key())
     }
 
     fn error_display_config(&self) -> Arc<ErrorDisplayConfig> {
