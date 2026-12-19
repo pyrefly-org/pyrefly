@@ -442,48 +442,60 @@ impl Indexer<'_> {
         uses.retain(|x| !definitions.contains_key(&x.range));
         uses.sort_by_key(|x| x.range.start());
         for x in uses {
-            let symbol = match (self.reference(handle, &module, &x), &x.kind) {
-                (Some((symbol, external)), _) => {
-                    if let Some(definition) = external {
-                        let position = use_position(&x);
-                        let is_first = |external_symbols: &HashMap<String, ExternalUse>| {
-                            external_symbols.get(&symbol).is_none_or(|first_use| {
-                                (relative_path, position)
-                                    < (first_use.relative_path.as_path(), first_use.position)
-                            })
-                        };
-                        // Documented here, while this file's answers are still in memory.
-                        if is_first(&self.external_symbols.lock()) {
-                            let documentation = documentation(self.transaction, handle, position);
-                            let mut external_symbols = self.external_symbols.lock();
-                            if is_first(&external_symbols) {
-                                external_symbols.insert(
-                                    symbol.clone(),
-                                    ExternalUse {
-                                        relative_path: relative_path.to_owned(),
-                                        position,
-                                        documentation,
-                                        definition,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    symbol
-                }
-                (None, UseKind::Name | UseKind::Import) => {
+            let references = self.references(handle, &module, &x);
+            let symbols = match (references.is_empty(), &x.kind) {
+                (true, UseKind::Name | UseKind::Import) => {
                     let id = first_unresolved + unresolved.len();
-                    format!("local {}", unresolved.entry(x.identifier.id).or_insert(id))
+                    vec![format!(
+                        "local {}",
+                        unresolved.entry(x.identifier.id.clone()).or_insert(id)
+                    )]
                 }
                 // An unresolved attribute or keyword isn't a variable, so it gets no local.
-                (None, UseKind::Attribute | UseKind::Keyword(_)) => continue,
+                (true, UseKind::Attribute | UseKind::Keyword(_)) => continue,
+                (false, _) => references
+                    .into_iter()
+                    .map(|(symbol, external)| {
+                        if let Some(definition) = external {
+                            let position = use_position(&x);
+                            let is_first = |external_symbols: &HashMap<String, ExternalUse>| {
+                                external_symbols.get(&symbol).is_none_or(|first_use| {
+                                    (relative_path, position)
+                                        < (first_use.relative_path.as_path(), first_use.position)
+                                })
+                            };
+                            // Documented here, while this file's answers are still in memory.
+                            if is_first(&self.external_symbols.lock()) {
+                                let documentation =
+                                    documentation(self.transaction, handle, position);
+                                let mut external_symbols = self.external_symbols.lock();
+                                if is_first(&external_symbols) {
+                                    external_symbols.insert(
+                                        symbol.clone(),
+                                        ExternalUse {
+                                            relative_path: relative_path.to_owned(),
+                                            position,
+                                            documentation,
+                                            definition,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        symbol
+                    })
+                    .collect(),
             };
-            occurrences.push(Occurrence {
-                range: scip_range(&module, x.range),
-                symbol,
-                symbol_roles: test_code.role(Some(x.range)),
-                ..Default::default()
-            });
+            // A use with several possible definitions, like a method on a union, gets an
+            // occurrence for each of them.
+            for symbol in symbols {
+                occurrences.push(Occurrence {
+                    range: scip_range(&module, x.range),
+                    symbol,
+                    symbol_roles: test_code.role(Some(x.range)),
+                    ..Default::default()
+                });
+            }
         }
         // A symbol defined more than once is documented at its first definition.
         let mut symbols: SmallMap<String, SymbolInformation> = SmallMap::new();
@@ -611,8 +623,9 @@ impl Indexer<'_> {
             .collect();
         let class_bases: Vec<_> = bases
             .iter()
-            .filter_map(|base| {
-                self.reference(handle, module, base)
+            .flat_map(|base| {
+                self.references(handle, module, base)
+                    .into_iter()
                     .map(|(symbol, _)| symbol)
             })
             .collect();
@@ -640,9 +653,9 @@ impl Indexer<'_> {
         implementations
     }
 
-    /// The symbol a use refers to, and where it is defined if that is outside the project, or
-    /// `None` if it has no definition we can name.
-    fn reference(&self, handle: &Handle, module: &Module, x: &Use) -> Option<(String, External)> {
+    /// The symbols a use refers to, each with where it is defined if that is outside the
+    /// project. Empty if it has no definition we can name.
+    fn references(&self, handle: &Handle, module: &Module, x: &Use) -> Vec<(String, External)> {
         let preference = preference();
         let definition = match &x.kind {
             UseKind::Name => {
@@ -660,10 +673,10 @@ impl Indexer<'_> {
                         descriptor("builtins", Suffix::Namespace),
                         descriptor(&x.identifier.id, Suffix::Type),
                     ];
-                    return Some((
+                    return vec![(
                         global_symbol(&stdlib_package(handle), descriptors),
                         Some(None),
-                    ));
+                    )];
                 }
                 definition
             }
@@ -687,8 +700,8 @@ impl Indexer<'_> {
                         },
                     )
                     .into_iter()
-                    .next()?;
-                Some(FindDefinitionItemWithDocstring {
+                    .next();
+                definition.map(|definition| FindDefinitionItemWithDocstring {
                     metadata: definition.metadata,
                     definition_range: definition.definition_range,
                     module: definition.module,
@@ -700,11 +713,31 @@ impl Indexer<'_> {
                 let definitions = self
                     .transaction
                     .find_definition(handle, use_position(x), preference)
-                    .ok()?;
-                definitions.into_iter().next()
+                    .ok()
+                    .into_iter()
+                    .flatten();
+                return self.symbols(handle, module, definitions);
             }
-        }?;
-        self.symbol(handle, module, definition)
+        };
+        self.symbols(handle, module, definition)
+    }
+
+    /// The distinct symbols of some definitions, in order, skipping those we can't name.
+    fn symbols(
+        &self,
+        handle: &Handle,
+        module: &Module,
+        definitions: impl IntoIterator<Item = FindDefinitionItemWithDocstring>,
+    ) -> Vec<(String, External)> {
+        let mut symbols: Vec<(String, External)> = Vec::new();
+        for definition in definitions {
+            if let Some(symbol) = self.symbol(handle, module, definition)
+                && !symbols.iter().any(|(seen, _)| *seen == symbol.0)
+            {
+                symbols.push(symbol);
+            }
+        }
+        symbols
     }
 
     /// The symbol of a definition, and whether it is defined outside the project, or `None` if
