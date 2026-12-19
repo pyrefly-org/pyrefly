@@ -22,7 +22,8 @@ tar = "0.4.47"
 zstd = { version = "0.14.5", features = ["experimental", "zstdmt"] }
 
 [features]
-default = ["third-party-stubs"]
+default = ["sandbox-stubs", "third-party-stubs"]
+sandbox-stubs = []
 third-party-stubs = []
 
 [lints]
