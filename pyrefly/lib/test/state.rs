@@ -964,6 +964,48 @@ fn test_ad_hoc_solve_does_not_persist_diagnostics() {
     }
 }
 
+#[test]
+fn test_export_origin_type_check_only_reexport() {
+    let mut env = TestEnv::new();
+    env.add(
+        "stubmod",
+        "from typing import type_check_only\n@type_check_only\nclass Hidden:\n    pass\n",
+    );
+    env.add("facade", "from stubmod import Hidden as Hidden\n");
+    env.add("main", "from facade import Hidden as Hidden\n");
+    let sys_info = env.sys_info();
+    let handle = |name: &str| {
+        Handle::new(
+            ModuleName::from_str(name),
+            ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+            sys_info.dupe(),
+        )
+    };
+    let main = handle("main");
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_committable_transaction(Require::Everything, None);
+    transaction.as_mut().set_memory(env.get_memory());
+    transaction
+        .as_mut()
+        .run(&[main.dupe()], Require::Everything, None);
+    state.commit_transaction(transaction, None);
+
+    let transaction = state.transaction();
+    let is_type_check_only = transaction
+        .ad_hoc_solve(
+            &main,
+            "test_export_origin_type_check_only_reexport",
+            |solver| {
+                solver
+                    .exports
+                    .export_origin(ModuleName::from_str("facade"), &Name::new("Hidden"))
+                    .type_check_only
+            },
+        )
+        .expect("module should support an ad hoc solve");
+    assert!(is_type_check_only);
+}
+
 /// Whether an assignment is an implicit type alias is only known when it is solved, and nothing
 /// about the type parameters of such an alias is bound ahead of that: an assignment whose value is
 /// a subscript or a union has no more bindings than one whose value is a name.

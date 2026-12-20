@@ -101,14 +101,16 @@ pub(crate) trait LookupExport {
     }
 }
 
-/// Result of checking whether an export is `Final`, including the defining module and name
-/// found by following re-export chains.
+/// Result of resolving an export's defining module and name by following re-export chains,
+/// including metadata read from the definition.
 pub(crate) struct ExportOrigin {
     /// The module and name where the export is ultimately defined.
     pub(crate) origin: (ModuleName, Name),
     pub(crate) is_final: bool,
     /// Whether the export is `Final` with a declared type rather than an inferred one.
     pub(crate) final_has_declared_type: bool,
+    /// Whether the export is marked with `@type_check_only`.
+    pub(crate) type_check_only: bool,
     /// Whether some module on the way to the export defines or imports the name inside an `if`
     /// whose tests depend on the environment, so another configuration may export another value.
     pub(crate) defined_under_environment: bool,
@@ -406,6 +408,8 @@ impl Exports {
                         // for import variants — others carry positional data
                         || (self_def.style.is_import() && self_def.style != other_def.style)
                         || self_defs.final_names.get(name) != other_defs.final_names.get(name)
+                        || self_defs.type_check_only.contains(name)
+                            != other_defs.type_check_only.contains(name)
                         || self_defs.implicitly_imported_submodules.contains(name)
                             != other_defs.implicitly_imported_submodules.contains(name)
                         || self_defs.deprecated.get(name) != other_defs.deprecated.get(name)
@@ -562,6 +566,11 @@ impl Exports {
             .final_names
             .get(name)
             .is_some_and(|final_name| final_name.has_declared_type)
+    }
+
+    /// Whether `name` is defined in this module with a `@type_check_only` decorator.
+    pub(crate) fn is_type_check_only(&self, name: &Name) -> bool {
+        self.definitions.type_check_only.contains(name)
     }
 
     /// The module that `import x`, `import x.y` or `import x as name` binds to `name`.
@@ -961,6 +970,7 @@ mod tests {
                 origin: (module, name.clone()),
                 is_final: false,
                 final_has_declared_type: false,
+                type_check_only: false,
                 defined_under_environment: false,
                 ends_at_definition: false,
             }
@@ -1170,6 +1180,60 @@ _x = 2
                 .is_some_and(|dep| dep.metadata),
             "changing Final status should be detected as a metadata change"
         );
+    }
+
+    #[test]
+    fn exports_type_check_only() {
+        let exports = mk_exports(
+            "from typing import type_check_only\n@type_check_only\nclass Hidden:\n    pass\n@type_check_only\ndef hidden_fn():\n    pass\nclass Visible:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        assert!(exports.is_type_check_only(&Name::new("Hidden")));
+        assert!(exports.is_type_check_only(&Name::new("hidden_fn")));
+        assert!(!exports.is_type_check_only(&Name::new("Visible")));
+
+        let local = mk_exports(
+            "def type_check_only(cls):\n    return cls\n@type_check_only\nclass NotHidden:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        assert!(!local.is_type_check_only(&Name::new("NotHidden")));
+
+        let imported = mk_exports(
+            "from other import type_check_only\n@type_check_only\nclass NotHidden:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        assert!(!imported.is_type_check_only(&Name::new("NotHidden")));
+
+        let star_imported = mk_exports(
+            "from other import *\n@type_check_only\nclass NotHidden:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        assert!(!star_imported.is_type_check_only(&Name::new("NotHidden")));
+    }
+
+    #[test]
+    fn changed_exports_detects_type_check_only_change() {
+        let marked = mk_exports(
+            "from typing import type_check_only\n@type_check_only\nclass Hidden:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        let unmarked = mk_exports(
+            "from typing import type_check_only\nclass Hidden:\n    pass\n",
+            ModuleStyle::Executable,
+        );
+        let lookup = SmallMap::new();
+        for (old, new) in [(&marked, &unmarked), (&unmarked, &marked)] {
+            let mut changed = ModuleChanges::default();
+            old.changed_exports(new, &lookup, &mut changed);
+            assert!(
+                changed
+                    .0
+                    .names
+                    .get(&Name::new("Hidden"))
+                    .is_some_and(|dep| dep.metadata),
+                "changing @type_check_only status should be detected as a metadata change"
+            );
+        }
     }
 
     #[test]

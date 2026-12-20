@@ -57,6 +57,7 @@ pub(crate) enum SpecialExport {
     BuiltinsObject,
     TypingType,
     NoTypeCheck,
+    TypeCheckOnly,
     NotImplemented,
     NotImplementedError,
     Overload,
@@ -153,6 +154,7 @@ impl SpecialExport {
             "type" => Some(Self::BuiltinsType),
             "Type" => Some(Self::TypingType),
             "no_type_check" => Some(Self::NoTypeCheck),
+            "type_check_only" => Some(Self::TypeCheckOnly),
             "NotImplemented" => Some(Self::NotImplemented),
             "NotImplementedError" => Some(Self::NotImplementedError),
             "overload" => Some(Self::Overload),
@@ -245,6 +247,7 @@ impl SpecialExport {
             | Self::RevealType
             | Self::TypeAliasType
             | Self::NoTypeCheck
+            | Self::TypeCheckOnly
             | Self::Overload
             | Self::Override
             | Self::Cast

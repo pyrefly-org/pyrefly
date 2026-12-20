@@ -453,7 +453,18 @@ impl InferArgs {
                             .finding()
                             .is_some()
                         {
-                            AnnotationImport::Insert
+                            let type_check_only = transaction.ad_hoc_solve(
+                                &handle,
+                                "infer_type_check_only",
+                                |solver| {
+                                    solver.exports.export_origin(module, &name).type_check_only
+                                },
+                            ) == Some(true);
+                            if type_check_only {
+                                AnnotationImport::Unavailable
+                            } else {
+                                AnnotationImport::Insert
+                            }
                         } else {
                             AnnotationImport::Unavailable
                         }
@@ -1264,6 +1275,103 @@ def make() -> Foo:
     return Foo()
 "#;
         assert_imports_and_annotations(input, dependency, input);
+    }
+
+    #[test]
+    fn test_imports_skip_type_check_only() -> anyhow::Result<()> {
+        let main_input = "from dep import make\n\ndef foo():\n    return make()\n";
+        let hidden_dep = "from typing import type_check_only\n\n@type_check_only\nclass Hidden:\n    pass\n\ndef make() -> Hidden:\n    raise NotImplementedError\n";
+        let cases: &[(&str, &[(&str, &str)], &str, &str)] = &[
+            ("direct", &[("dep", hidden_dep)], main_input, main_input),
+            (
+                "qualified",
+                &[(
+                    "dep",
+                    "import typing\n\n@typing.type_check_only\nclass Hidden:\n    pass\n\ndef make() -> Hidden:\n    raise NotImplementedError\n",
+                )],
+                main_input,
+                main_input,
+            ),
+            (
+                "aliased",
+                &[(
+                    "dep",
+                    "from typing import type_check_only as tco\n\n@tco\nclass Hidden:\n    pass\n\ndef make() -> Hidden:\n    raise NotImplementedError\n",
+                )],
+                main_input,
+                main_input,
+            ),
+            (
+                "typing_extensions",
+                &[(
+                    "dep",
+                    "from typing_extensions import type_check_only\n\n@type_check_only\nclass Hidden:\n    pass\n\ndef make() -> Hidden:\n    raise NotImplementedError\n",
+                )],
+                main_input,
+                main_input,
+            ),
+            (
+                "hidden_with_visible",
+                &[(
+                    "dep",
+                    "from typing import type_check_only\n\n@type_check_only\nclass Hidden:\n    pass\n\nclass Visible:\n    pass\n\ndef make_hidden() -> Hidden:\n    raise NotImplementedError\n\ndef make_visible() -> Visible:\n    raise NotImplementedError\n",
+                )],
+                "from dep import make_hidden, make_visible\n\ndef hidden():\n    return make_hidden()\n\ndef visible():\n    return make_visible()\n",
+                "from dep import make_hidden, make_visible, Visible\n\ndef hidden():\n    return make_hidden()\n\ndef visible() -> Visible:\n    return make_visible()\n",
+            ),
+            (
+                "negative_local",
+                &[(
+                    "dep",
+                    "def type_check_only(cls):\n    return cls\n\n@type_check_only\nclass NotHidden:\n    pass\n\ndef make() -> NotHidden:\n    raise NotImplementedError\n",
+                )],
+                main_input,
+                "from dep import make, NotHidden\n\ndef foo() -> NotHidden:\n    return make()\n",
+            ),
+            (
+                "negative_imported",
+                &[
+                    ("other", "def type_check_only(cls):\n    return cls\n"),
+                    (
+                        "dep",
+                        "from other import type_check_only\n\n@type_check_only\nclass NotHidden:\n    pass\n\ndef make() -> NotHidden:\n    raise NotImplementedError\n",
+                    ),
+                ],
+                main_input,
+                "from dep import make, NotHidden\n\ndef foo() -> NotHidden:\n    return make()\n",
+            ),
+            (
+                "negative_star_imported",
+                &[
+                    ("other", "def type_check_only(cls):\n    return cls\n"),
+                    (
+                        "dep",
+                        "from other import *\n\n@type_check_only\nclass NotHidden:\n    pass\n\ndef make() -> NotHidden:\n    raise NotImplementedError\n",
+                    ),
+                ],
+                main_input,
+                "from dep import make, NotHidden\n\ndef foo() -> NotHidden:\n    return make()\n",
+            ),
+        ];
+        for (name, deps, input, expected) in cases {
+            let tdir = tempfile::TempDir::with_prefix(format!("pyrefly_infer_{name}"))?;
+            let path = tdir.path().join("main.py");
+            let config_path = tdir.path().join("pyrefly.toml");
+            let config_arg = config_path.display().to_string();
+            fs_anyhow::write(&path, input)?;
+            fs_anyhow::write(
+                &config_path,
+                "project_includes = [\"main.py\"]\nproject_excludes = []\n",
+            )?;
+            for (module, contents) in *deps {
+                fs_anyhow::write(&tdir.path().join(format!("{module}.py")), contents)?;
+            }
+            let args = InferArgs::parse_from(["infer", "--config", config_arg.as_str()]);
+            let status = args.run(None, TEST_THREAD_COUNT)?;
+            assert_eq!(status, CommandExitStatus::Success, "case {name}");
+            assert_str_eq!(*expected, fs_anyhow::read_to_string(&path)?, "case {name}");
+        }
+        Ok(())
     }
 
     #[test]
