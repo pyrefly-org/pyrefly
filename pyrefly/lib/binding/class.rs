@@ -46,6 +46,7 @@ use crate::binding::base_class::BaseClassGeneric;
 use crate::binding::base_class::BaseClassGenericKind;
 use crate::binding::base_class::BaseClassSite;
 use crate::binding::binding::AnnotationTarget;
+use crate::binding::binding::BaseClassCheck;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAbstractClassCheck;
 use crate::binding::binding::BindingAnnotation;
@@ -376,16 +377,39 @@ impl<'a> BindingsBuilder<'a> {
                 .map(|comment| comment.range);
             may_have_legacy_tparams |=
                 base_comment_range.is_some() || matches!(base, Expr::Subscript(_));
-            // A subscripted base may index a value, as in `kwargs["key"]`, which is only known
-            // once it is solved.
-            self.strings_may_be_values = true;
+            let runtime_base = matches!(base, Expr::Subscript(_)).then(|| base.clone());
+            let forward_refs_before = self.forward_ref_ranges.len();
+            self.undefined_forward_ref_names = Some(Vec::new());
             self.with_evaluated_types(|this| {
                 this.ensure_type_with_usage(
                     &mut base,
                     &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
                 )
             });
-            self.strings_may_be_values = false;
+            let undefined_forward_ref_names = self
+                .undefined_forward_ref_names
+                .take()
+                .expect("set before binding the base");
+            // A subscript in the base may index a value rather than specialize a type, and then
+            // its strings are strings. Keep the slices as Python evaluates them for the solver.
+            let runtime_base =
+                runtime_base.filter(|_| self.forward_ref_ranges.len() > forward_refs_before);
+            if let Some(runtime_base) = &runtime_base {
+                let mut pair = (&base, runtime_base);
+                loop {
+                    match pair {
+                        (Expr::Subscript(bound), Expr::Subscript(runtime)) => {
+                            self.base_class_runtime_slices
+                                .insert(bound.range, (*runtime.slice).clone());
+                            pair = (&bound.value, &runtime.value);
+                        }
+                        (Expr::Attribute(bound), Expr::Attribute(runtime)) => {
+                            pair = (&bound.value, &runtime.value);
+                        }
+                        _ => break,
+                    }
+                }
+            }
 
             if let Some(comment_range) = base_comment_range {
                 self.shape_declarations
@@ -413,8 +437,20 @@ impl<'a> BindingsBuilder<'a> {
             ) {
                 self.insert_binding(
                     KeyExpect::TypeCheckBaseClassExpr(base.range()),
-                    BindingExpect::TypeCheckBaseClassExpr(base),
+                    BindingExpect::TypeCheckBaseClassExpr(Box::new(BaseClassCheck {
+                        base,
+                        runtime_base,
+                        undefined_forward_ref_names: undefined_forward_ref_names.into_boxed_slice(),
+                    })),
                 );
+            } else {
+                for name in undefined_forward_ref_names {
+                    self.error(
+                        name.range,
+                        ErrorKind::UnknownName,
+                        format!("Could not find name `{name}`"),
+                    );
+                }
             }
             base_class
         });

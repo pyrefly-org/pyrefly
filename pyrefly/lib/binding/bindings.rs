@@ -590,6 +590,8 @@ pub(crate) struct Bindings {
     /// Call expressions in the base class lists of `class` statements, paired with the classes
     /// they belong to. Call bases never nest, so at most one entry contains a given range.
     call_base_classes: Vec<(TextRange, ClassDefId)>,
+    /// See `Bindings::base_class_runtime_slice`.
+    base_class_runtime_slices: SmallMap<TextRange, Expr>,
     /// Class-body definitions and their owning fields. Other scopes have no entries.
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
     /// See `Bindings::is_parameter_definition`.
@@ -683,10 +685,10 @@ pub(crate) struct BindingsBuilder<'a> {
     /// Whether the type expressions being bound are evaluated where they appear (see
     /// `BindingsBuilder::with_evaluated_types`).
     pub(crate) evaluated_types: bool,
-    /// Whether a string in the type expressions being bound may be a runtime value rather than a
-    /// forward reference, as in a class's base `kwargs["key"]`. Such a string is a value when
-    /// a name in it is not defined.
-    pub(crate) strings_may_be_values: bool,
+    /// While a class base is bound, the names in its forward references that are not defined.
+    /// They are reported only if the forward references turn out to be types (see
+    /// `BaseClassCheck`).
+    pub(crate) undefined_forward_ref_names: Option<Vec<Identifier>>,
     table: BindingTable,
     reads: ReadTable,
     pub(crate) check_unannotated_defs: bool,
@@ -757,6 +759,8 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) signature_scopes: Vec<SignatureScope>,
     /// Call bases of `class` statements, paired with their classes' definition indices.
     pub(crate) call_base_classes: Vec<(TextRange, ClassDefId)>,
+    /// See `Bindings::base_class_runtime_slice`.
+    pub(crate) base_class_runtime_slices: SmallMap<TextRange, Expr>,
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
     parameter_definitions: SmallSet<Idx<Key>>,
     pub(crate) attribute_declarations: SmallSet<TextRange>,
@@ -1069,6 +1073,13 @@ impl Bindings {
             }
             idx = next;
         }
+    }
+
+    /// The slice of the subscript at `range` in a class base as Python evaluates it, if the binder
+    /// parsed forward references in it. A string in it is a string, which is what it is when the
+    /// subscript indexes a value, as in `kwargs["key"]`, rather than specializing a type.
+    pub(crate) fn base_class_runtime_slice(&self, range: TextRange) -> Option<&Expr> {
+        self.base_class_runtime_slices.get(&range)
     }
 
     /// Whether this module contains any ordinary call-expression bases.
@@ -1426,7 +1437,7 @@ impl Bindings {
             scopes: Scopes::module(x.range, enable_trace, module_info.path().is_interface()),
             track_classmethod_uses: false,
             evaluated_types: false,
-            strings_may_be_values: false,
+            undefined_forward_ref_names: None,
             table: Default::default(),
             reads: Default::default(),
             check_unannotated_defs,
@@ -1461,6 +1472,7 @@ impl Bindings {
             body_scopes: Vec::new(),
             signature_scopes: Vec::new(),
             call_base_classes: Vec::new(),
+            base_class_runtime_slices: SmallMap::new(),
             class_field_definitions: SmallMap::new(),
             parameter_definitions: SmallSet::new(),
             attribute_declarations: SmallSet::new(),
@@ -1647,6 +1659,7 @@ impl Bindings {
                 signature_scopes
             },
             call_base_classes: builder.call_base_classes,
+            base_class_runtime_slices: builder.base_class_runtime_slices,
             class_field_definitions: builder.class_field_definitions,
             parameter_definitions: builder.parameter_definitions,
             attribute_declarations: builder.attribute_declarations,

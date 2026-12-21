@@ -799,10 +799,11 @@ assert_type(B().x, str)
 );
 
 // https://github.com/pyrefly-org/pyrefly/issues/5422
+// https://github.com/pyrefly-org/pyrefly/issues/5397
 testcase!(
     test_value_subscripts_in_bases,
     r#"
-from typing import Any, TypedDict, Unpack
+from typing import Any, Protocol, TypedDict, Unpack
 
 class Base[T]:
     x: T
@@ -811,30 +812,51 @@ class Person(TypedDict):
     base: Any
 
 def f(d: dict[str, Any], t: tuple[Any, ...], *args: Any, **kwargs: Unpack[Person]) -> None:
+    x = 1
     class A(kwargs['base']): pass
     class B(d['missing']): pass
-    class C(t[0]): pass
-    class D(args[0]): pass
+    class C(d['x']): pass
+    class D(t[0]): pass
+    class E(args[0]): pass
+    class F(kwargs['bad']): pass  # E: TypedDict `Person` does not have key `bad`
 
-class E(Base["F"]):
+class G(Base["H"]):
     pass
 
-class F: pass
+class H: pass
 
-class G(Base["Missing"]):  # E: Expected a type form, got instance of `Literal['Missing']`
+class I(Base["Missing"]):  # E: Could not find name `Missing`
+    pass
+
+class J(Protocol["Missing"]):  # E: Could not find name `Missing`
     pass
     "#,
 );
 
 testcase!(
-    bug = "A string that names a defined variable is read as a forward reference",
-    test_value_subscript_in_base_naming_variable,
+    test_type_var_in_value_subscript_base,
+    r#"
+from typing import TypeVar
+
+T = TypeVar("T")
+d: dict[object, type[int]] = {}
+
+class A(d[T]):  # E: Type variable `T` is used as an index in a base class
+    pass
+
+class B(d["T"]):  # E: Type variable `T` is used as an index in a base class
+    pass
+    "#,
+);
+
+testcase!(
+    test_value_subscript_in_base_names_class,
     r#"
 from typing import Any
 
 def f(d: dict[str, Any]) -> None:
-    x = 1
-    class A(d['x']): pass  # E: Cannot index into `dict[str, Any]`
+    class A(d["A"]): pass
+    class B(d[B]): pass  # E: `B` is uninitialized  # E: Cannot index into `dict[str, Any]`
     "#,
 );
 

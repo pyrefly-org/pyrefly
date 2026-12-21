@@ -1677,7 +1677,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     return self.base_class_expr_infer_for_metadata(&base, errors);
                 }
                 let ty = self.base_class_expr_infer_for_metadata(value, errors);
-
+                // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
+                // Python evaluates the index as a value, so its names are read by flow and cannot
+                // depend on the class being defined.
+                if self.untype_opt(ty.clone(), *range, errors).is_none() {
+                    let slice = self
+                        .bindings()
+                        .base_class_runtime_slice(*range)
+                        .unwrap_or(slice);
+                    return self.subscript_infer_for_type(&ty, slice, *range, errors);
+                }
                 // One niche special-case: the base expr has type `Forall T. type[T]`. This usually happens for snippets like this:
                 // ```
                 // T = TypeVar("T")
@@ -1720,10 +1729,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 BaseClassExpr::from_expr(argument) =>
                     {
                         self.base_class_expr_infer_for_metadata(&subscript_base_expr, errors)
-                    }
-                    // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
-                    _ if self.untype_opt(ty.clone(), *range, errors).is_none() => {
-                        self.subscript_infer_for_type(&ty, slice, *range, errors)
                     }
                     _ => ty,
                 }

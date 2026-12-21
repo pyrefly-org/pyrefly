@@ -213,7 +213,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Type::Any(style) => style.propagate(),
             // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
-            t => self.subscript_infer_for_type(&t, slice, range, errors),
+            t => self.subscript_infer_for_type(
+                &t,
+                self.bindings()
+                    .base_class_runtime_slice(range)
+                    .unwrap_or(slice),
+                range,
+                errors,
+            ),
         };
         (result, has_strict)
     }

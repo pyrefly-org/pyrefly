@@ -1509,12 +1509,25 @@ pub(crate) struct FlowCheckpoint {
     pub(crate) before_narrowing: Idx<Key>,
 }
 
+/// A class base whose type errors need checking. A subscript in it may index a value, as in
+/// `kwargs["key"]`, or specialize a type, as in `Base["A"]`, which is known once it is solved.
+#[derive(Clone, Debug)]
+pub(crate) struct BaseClassCheck {
+    /// The base, with its strings parsed as forward references.
+    pub(crate) base: Expr,
+    /// The base as Python evaluates it, if the binder parsed forward references in it.
+    pub(crate) runtime_base: Option<Expr>,
+    /// The names in the forward references that are not defined, to report if the forward
+    /// references are types.
+    pub(crate) undefined_forward_ref_names: Box<[Identifier]>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum BindingExpect {
     /// An expression where we need to check for type errors, but don't need the result type.
     TypeCheckExpr(Expr),
     /// Same as `TypeCheckExpr` but more checks are needed for expressions that appear in base class list.
-    TypeCheckBaseClassExpr(Expr),
+    TypeCheckBaseClassExpr(Box<BaseClassCheck>),
     /// The expected number of values in an unpacked iterable expression.
     UnpackedLength(Idx<Key>, TextRange, SizeExpectation),
     /// An exception and its cause from a raise statement.
@@ -1668,7 +1681,7 @@ impl DisplayWith<Bindings> for BindingExpect {
                 write!(f, "TypeCheckExpr({})", m.display(x))
             }
             Self::TypeCheckBaseClassExpr(x) => {
-                write!(f, "TypeCheckBaseClassExpr({})", m.display(x))
+                write!(f, "TypeCheckBaseClassExpr({})", m.display(&x.base))
             }
             Self::Assert(x) => {
                 write!(f, "Assert({})", m.display(x))

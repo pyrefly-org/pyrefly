@@ -506,6 +506,14 @@ impl<'a> BindingsBuilder<'a> {
                 if self.scopes.is_definitely_unreachable() {
                     return self.insert_read(short_name, Binding::Any(AnyStyle::Implicit));
                 }
+                // In a class base, a forward reference is only one if the subscript it is in
+                // specializes a type, which is known once the base is solved.
+                if usage.is_postponed()
+                    && let Some(names) = &mut self.undefined_forward_ref_names
+                {
+                    names.push(name.clone());
+                    return self.insert_read(short_name, Binding::Any(AnyStyle::Error));
+                }
                 if is_special_name(name.id.as_str()) {
                     self.error(
                         name.range,
@@ -1452,9 +1460,6 @@ impl<'a> BindingsBuilder<'a> {
                     );
                 }
                 match Ast::parse_type_literal(expr_literal, self.module_info.contents()) {
-                    Ok(expr)
-                        if self.strings_may_be_values
-                            && !self.names_defined(&expr, &usage.as_postponed()) => {}
                     Ok(expr) => {
                         self.check_decoded_annotation(&expr);
                         self.forward_ref_ranges.insert(expr_range);
@@ -1566,21 +1571,6 @@ impl<'a> BindingsBuilder<'a> {
         }
         if !is_name {
             self.scopes.raise_point(Op::Expression(raise));
-        }
-    }
-
-    /// Whether every name read by the type expression `x` is defined.
-    fn names_defined(&self, x: &Expr, usage: &Usage) -> bool {
-        match x {
-            Expr::Name(name) => !matches!(
-                self.look_up_name_for_read(Hashed::new(&name.id), usage),
-                NameReadInfo::NotFound
-            ),
-            _ => {
-                let mut defined = true;
-                x.recurse(&mut |x| defined &= self.names_defined(x, usage));
-                defined
-            }
         }
     }
 

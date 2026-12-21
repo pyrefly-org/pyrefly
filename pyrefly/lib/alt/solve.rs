@@ -142,6 +142,7 @@ use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::AnnotationWithTarget;
 use crate::binding::binding::AssignToAttribute;
 use crate::binding::binding::AttrsSpecifier;
+use crate::binding::binding::BaseClassCheck;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::BindingClass;
@@ -3976,7 +3977,61 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             BindingExpect::TypeCheckExpr(x) => {
                 self.expr_infer(x, errors);
             }
-            BindingExpect::TypeCheckBaseClassExpr(x) => {
+            BindingExpect::TypeCheckBaseClassExpr(check) => {
+                let BaseClassCheck {
+                    base: x,
+                    runtime_base,
+                    undefined_forward_ref_names,
+                } = &**check;
+                // Check the base as Python evaluates it if its outermost subscript indexes a
+                // value. Otherwise its forward references are types.
+                let runtime = runtime_base.as_ref().unwrap_or(x);
+                let indexes_value = matches!(
+                    runtime,
+                    Expr::Subscript(subscript)
+                        if self
+                            .untype_opt(
+                                self.expr_infer(&subscript.value, &self.error_swallower()),
+                                subscript.range,
+                                &self.error_swallower(),
+                            )
+                            .is_none()
+                );
+                if indexes_value {
+                    // Legacy type parameters are read from the names in a subscripted base
+                    // without solving it, so a type variable in an index made the class generic.
+                    let Expr::Subscript(subscript) = x else {
+                        unreachable!("the runtime base is a subscript only if the base is")
+                    };
+                    let mut names = Vec::new();
+                    self.collect_type_expr_names(&subscript.slice, &mut names);
+                    for name in names {
+                        if self
+                            .possible_legacy_type_var(name)
+                            .is_some_and(|ty| ty.as_type_var_like().is_some())
+                        {
+                            self.error(
+                                errors,
+                                name.range(),
+                                ErrorKind::InvalidTypeVar,
+                                format!(
+                                    "Type variable `{}` is used as an index in a base class",
+                                    self.module().code_at(name.range())
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    for name in undefined_forward_ref_names {
+                        self.error(
+                            errors,
+                            name.range,
+                            ErrorKind::UnknownName,
+                            format!("Could not find name `{name}`"),
+                        );
+                    }
+                }
+                let x = if indexes_value { runtime } else { x };
                 let ty = self.expr_untype(x, TypeFormContext::BaseClassList, errors);
                 if self
                     .bindings()
