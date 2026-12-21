@@ -3065,3 +3065,62 @@ fn test_config_diagnostics_ignores_valid_and_site_packages_pyproject() {
         .unwrap();
     interaction.client.send_exit();
 }
+
+#[test]
+fn test_bundled_third_party_stub_resolves_site_packages_imports() {
+    let root = TempDir::new().unwrap();
+    let root_path = root.path();
+    let pkg_dir = root_path.join("pkg");
+    let site_packages = root_path.join("sp");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::create_dir_all(site_packages.join("sklearn")).unwrap();
+    fs::create_dir_all(site_packages.join("numpy")).unwrap();
+
+    fs::write(
+        root_path.join("pyproject.toml"),
+        "[tool.pyrefly]\n\
+         python-version = \"3.12\"\n\
+         project-includes = [\"pkg\"]\n\
+         site-packages-path = [\"sp\"]\n\
+         skip-interpreter-query = true\n\
+         [tool.pyrefly.errors]\n\
+         untyped-import = false\n",
+    )
+    .unwrap();
+    fs::write(site_packages.join("sklearn/__init__.py"), "").unwrap();
+    fs::write(site_packages.join("sklearn/dummy.py"), "").unwrap();
+    fs::write(site_packages.join("numpy/py.typed"), "").unwrap();
+    fs::write(
+        site_packages.join("numpy/__init__.pyi"),
+        "class ndarray: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        site_packages.join("numpy/random.pyi"),
+        "class RandomState: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("repro.py"),
+        "from typing import assert_type\n\
+         from numpy import ndarray\n\
+         from sklearn.dummy import DummyClassifier\n\
+         \n\
+         assert_type(DummyClassifier().predict(None), ndarray)\n",
+    )
+    .unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root_path.to_path_buf());
+    interaction
+        .initialize(InitializeSettings::default())
+        .unwrap();
+
+    interaction.client.did_open("pkg/repro.py");
+    interaction
+        .client
+        .expect_publish_diagnostics_eventual_error_count(pkg_dir.join("repro.py"), 0)
+        .unwrap();
+
+    interaction.shutdown().unwrap();
+}
