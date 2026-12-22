@@ -4554,36 +4554,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         value_type: &Type,
         owners: &[Class],
     ) -> bool {
-        value_type.clone().into_unions().into_iter().any(|ty| {
-            let ty = match ty {
-                Type::TypeAlias(alias) => self.get_type_alias(&alias).as_value(self.stdlib),
-                ty => ty,
-            };
-            let accessed_class = match ty {
-                Type::ClassDef(cls) => Some(cls),
-                Type::ClassType(cls) | Type::SelfType(cls) | Type::SpecializedClassDef(cls) => {
-                    Some(cls.into_class_object())
-                }
-                Type::Type(inner) => match *inner {
-                    Type::ClassType(cls) | Type::SelfType(cls) => Some(cls.into_class_object()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(accessed_class) = accessed_class else {
-                return false;
-            };
+        let inaccessible = |accessed_class: &Class| {
             if matches!(
                 attr.as_str(),
                 "_asdict" | "_field_defaults" | "_fields" | "_make" | "_replace"
             ) && self
-                .get_metadata_for_class(&accessed_class)
+                .get_metadata_for_class(accessed_class)
                 .named_tuple_metadata()
                 .is_some()
             {
                 return false;
             }
-            let Some(member) = self.get_class_member_with_defining_class(&accessed_class, attr)
+            let Some(member) = self.get_class_member_with_defining_class(accessed_class, attr)
             else {
                 return false;
             };
@@ -4596,6 +4578,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .iter()
                             .any(|ancestor| ancestor.class_object() == &member.defining_class)
                 })
+        };
+        value_type.as_unions().iter().any(|ty| {
+            let resolved;
+            let ty = if let Type::TypeAlias(alias) = ty {
+                resolved = self.get_type_alias(alias).as_value(self.stdlib);
+                &resolved
+            } else {
+                ty
+            };
+            match ty {
+                Type::ClassDef(cls) => inaccessible(cls),
+                Type::ClassType(cls) | Type::SelfType(cls) | Type::SpecializedClassDef(cls) => {
+                    inaccessible(cls.class_object())
+                }
+                Type::Type(inner) => inner.as_unions().iter().any(|member| match member {
+                    Type::ClassType(cls) | Type::SelfType(cls) => inaccessible(cls.class_object()),
+                    _ => false,
+                }),
+                _ => false,
+            }
         })
     }
 

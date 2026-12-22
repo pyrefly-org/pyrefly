@@ -5812,6 +5812,33 @@ value = A()._protected
 );
 
 testcase!(
+    test_protected_attribute_on_union_of_classes,
+    TestEnv::new().enable_protected_access_error(),
+    r#"
+class Base:
+    @classmethod
+    def _create(cls) -> None: ...
+
+class Foo(Base):
+    @staticmethod
+    def _fn() -> None: ...
+
+class Bar(Base):
+    @staticmethod
+    def _fn() -> None: ...
+
+class Child(Foo):
+    def inside(self, cls: type[Foo | Bar]) -> None:
+        cls._create()
+        cls._fn()  # E: Protected attribute `_fn` cannot be accessed outside of its defining class or a subclass
+
+def outside(cls: type[Foo | Bar]) -> None:
+    cls._fn()  # E: Protected attribute `_fn` cannot be accessed outside of its defining class or a subclass
+    cls._create()  # E: Protected attribute `_create` cannot be accessed outside of its defining class or a subclass
+"#,
+);
+
+testcase!(
     test_protected_attribute_dynamic_values,
     TestEnv::new().enable_protected_access_error(),
     r#"
