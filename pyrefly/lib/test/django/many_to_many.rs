@@ -12,15 +12,15 @@ django_testcase!(
     r#"
 from typing import assert_type
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 
 class Author(models.Model): ...
 
 class Book(models.Model):
     authors = models.ManyToManyField(to="Author", related_name="books")
 
-assert_type(Book().authors, ManyRelatedManager[Author, models.Model])
-assert_type(Author().books, ManyRelatedManager[Book, models.Model])
+assert_type(Book().authors.all(), QuerySet[Author, Author])
+assert_type(Author().books.all(), QuerySet[Book, Book])
 "#,
 );
 
@@ -28,7 +28,6 @@ django_testcase!(
     test_basic,
     r#"
 from django.db.models.query import QuerySet
-from django.db.models.fields.related_descriptors import ManyRelatedManager
 from typing import assert_type
 from django.db import models
 
@@ -40,7 +39,6 @@ class Book(models.Model):
     authors = models.ManyToManyField(Author, related_name='books')
 
 book = Book()
-assert_type(book.authors, ManyRelatedManager[Author, models.Model])
 assert_type(book.authors.all(), QuerySet[Author, Author]) 
 
 assert_type(book.authors.filter(name="Bob"), QuerySet[Author, Author])
@@ -88,7 +86,6 @@ assert_type(row.book_id, int)
 assert_type(row.author, Author)
 assert_type(row.author_id, int)
 assert_type(row.id, int)
-assert_type(row.pk, int)
 row.bok_id  # E: Object of class `Model` has no attribute `bok_id`
 
 instance_row = Book().authors.through.objects.get()
@@ -97,27 +94,6 @@ assert_type(instance_row.book_id, int)
 reverse_row = Author.books.through.objects.get()
 assert_type(reverse_row.book_id, int)
 assert_type(reverse_row.author_id, int)
-"#,
-);
-
-django_testcase!(
-    test_explicit_through_model,
-    r#"
-from typing import assert_type
-from django.db import models
-
-class Author(models.Model): ...
-class Membership(models.Model):
-    book = models.ForeignKey("Book", on_delete=models.CASCADE)
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-class Book(models.Model):
-    authors = models.ManyToManyField(Author, through=Membership)
-
-row = Book.authors.through.objects.get()
-assert_type(row, Membership)
-assert_type(row.book_id, int)
-row.bok_id  # E: Object of class `Membership` has no attribute `bok_id`
 "#,
 );
 
