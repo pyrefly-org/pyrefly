@@ -41,6 +41,7 @@ use dupe::Dupe;
 use enum_iterator::Sequence;
 use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::lined_buffer::LinedBuffer;
+use ruff_python_ast::Stmt;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::token::Tokens;
 use ruff_python_parser::Mode;
@@ -53,6 +54,8 @@ use serde::Serialize;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use starlark_map::smallset;
+
+use crate::docstring::Docstring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Comment {
@@ -138,6 +141,11 @@ impl<'a> PhysicalLines<'a> {
     pub fn text(&self, idx: usize) -> &'a str {
         let line = self.ranges[idx];
         &self.code[line.start..line.content_end]
+    }
+
+    /// Whether the zero-indexed line `idx` starts at `offset`.
+    fn line_starts_at(&self, idx: usize, offset: TextSize) -> bool {
+        self.ranges[idx].start == offset.to_usize()
     }
 }
 
@@ -850,110 +858,82 @@ impl Ignore {
     }
 }
 
-/// Returns true if `line` falls inside one of the sorted multiline string ranges.
-fn is_in_multiline_string(
-    multiline_string_ranges: &[(LineNumber, LineNumber)],
-    line: LineNumber,
-) -> bool {
-    let idx = multiline_string_ranges.partition_point(|(start, _)| *start <= line);
-    idx > 0 && {
-        let (start, end) = multiline_string_ranges[idx - 1];
-        line >= start && line <= end
-    }
+/// The start of the first statement of a module with statements `body` other than its docstring,
+/// which ends the module's preamble: a directive for the whole file must come before it. `None`
+/// if the module has no such statement, so that the whole file is its preamble.
+pub fn preamble_end(body: &[Stmt]) -> Option<TextSize> {
+    let docstring_len = usize::from(Docstring::range_from_stmts(body).is_some());
+    body.get(docstring_len).map(|stmt| stmt.start())
+}
+
+/// The comments in `ignore` that are alone on their lines, with each one's line and the text of
+/// that line.
+fn own_line_comments<'a>(
+    lines: &'a PhysicalLines,
+    ignore: &'a Ignore,
+) -> impl Iterator<Item = (LineNumber, Comment, &'a str)> + 'a {
+    ignore.comments.iter().filter_map(|(line, comment)| {
+        let text = lines.text(line.to_zero_indexed() as usize);
+        text[..comment.offset]
+            .trim()
+            .is_empty()
+            .then_some((*line, *comment, text))
+    })
 }
 
 /// Parse top-level `ignore-errors` / `ignore-all-errors` / `type: ignore` directives.
 ///
-/// Scans the beginning of the file for comment-only lines (including blank lines
-/// and lines inside multiline strings like docstrings). Returns the file-level
-/// suppressions found; Pyrefly entries may carry specific error codes
-/// (`# pyrefly: ignore-errors[code]`), while other tools are blanket-only.
+/// Scans the comment-only lines of the preamble (see `preamble_end`) of the module with
+/// statements `body` and comments `ignore`. Returns the file-level suppressions found; Pyrefly
+/// entries may carry specific error codes (`# pyrefly: ignore-errors[code]`), while other tools
+/// are blanket-only.
 ///
-/// After a docstring, only `ignore-errors` directives are recognized — bare
-/// `# type: ignore` is not, since it could plausibly be meant as a per-line
-/// suppression for code that follows.
-pub fn parse_ignore_all(
-    lines: &PhysicalLines,
-    multiline_string_ranges: &[(LineNumber, LineNumber)],
-) -> Vec<Suppression> {
+/// A bare `# type: ignore` is recognized only before the module's first statement, as the typing
+/// spec requires, and only when another line follows it that doesn't start the first statement
+/// after the docstring, since otherwise it could plausibly be meant as a per-line suppression.
+pub fn parse_ignore_all(lines: &PhysicalLines, ignore: &Ignore, body: &[Stmt]) -> Vec<Suppression> {
+    let preamble_end = preamble_end(body);
+    let first_statement = body.first().map(|stmt| stmt.start());
     let mut res = Vec::new();
-    let mut prev_ignore = None;
-    let mut seen_docstring = false;
-
-    for idx in 0..lines.len() {
-        let line = LineNumber::from_zero_indexed(idx as u32);
-        let raw_line = lines.text(idx);
-        let trimmed = raw_line.trim();
-
-        // Lines inside a multiline string (e.g. a module docstring) are not
-        // code — skip them but record that we've passed through a docstring.
-        if is_in_multiline_string(multiline_string_ranges, line) {
-            seen_docstring = true;
-            continue;
-        }
-
-        // Lines that open/close a triple-quoted string are also part of the
-        // preamble — skip them.
-        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
-            seen_docstring = true;
-            continue;
-        }
-
-        // Stop at the first non-empty, non-comment line (i.e. actual code).
-        // A pending `# type: ignore` followed directly by code is a per-line
-        // suppression, not an ignore-all directive, so we discard it.
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+    for (line, comment, text) in own_line_comments(lines, ignore) {
+        if preamble_end.is_some_and(|end| comment.range.start() >= end) {
             break;
         }
-
-        if let Some((tool, prev_line, prev_offset, prev_end_offset)) = prev_ignore {
-            // The previous `# type: ignore` was followed by another comment or
-            // blank line, so it is a whole-file suppression.
-            res.push(Suppression::blanket(
-                tool,
-                prev_line,
-                prev_offset,
-                prev_end_offset,
-            ));
-            prev_ignore = None;
-        }
-
-        let mut lex = Lexer(trimmed);
+        let mut lex = Lexer(&text[comment.offset..]);
         if !lex.starts_with("#") {
             continue;
         }
-        // `trimmed` starts with `#`, so its offset is the line's leading whitespace.
-        let comment_offset = raw_line.len() - raw_line.trim_start().len();
         lex.trim_start();
         if lex.starts_with("pyre-ignore-all-errors") {
             res.push(Suppression::blanket(
                 Tool::Pyre,
                 line,
-                comment_offset,
-                raw_line.len(),
+                comment.offset,
+                text.len(),
             ));
         } else if let Some(tool) = lex.starts_with_tool() {
             lex.trim_start();
             if lex.0.starts_with("ignore-errors") {
-                // A file-level directive must have nothing after it (unlike the
-                // misplaced-directive scan, which tolerates a trailing comment).
                 // Only Pyrefly honors specific codes; other tools are blanket-only.
-                if let Some((kind, tail)) = parse_ignore_errors_body(&mut lex)
-                    && Lexer(tail).blank()
+                if let Some(kind) = parse_ignore_errors_body(&mut lex)
                     && (tool == Tool::Pyrefly || kind.is_empty())
                 {
                     res.push(Suppression {
                         tool,
                         kind,
                         comment_line: line,
-                        comment_offset,
-                        comment_end_offset: raw_line.len(),
+                        comment_offset: comment.offset,
+                        comment_end_offset: text.len(),
                     });
                 }
-            } else if !seen_docstring && lex.starts_with("ignore") && lex.blank() {
-                // After a docstring, bare `# type: ignore` is not recognized
-                // as an ignore-all directive.
-                prev_ignore = Some((tool, line, comment_offset, raw_line.len()));
+            } else if first_statement.is_none_or(|start| comment.range.start() < start)
+                && let next = line.to_zero_indexed() as usize + 1
+                && next < lines.len()
+                && preamble_end.is_none_or(|end| !lines.line_starts_at(next, end))
+                && lex.starts_with("ignore")
+                && lex.blank()
+            {
+                res.push(Suppression::blanket(tool, line, comment.offset, text.len()));
             }
         }
     }
@@ -967,28 +947,34 @@ fn parse_error_codes(inside: &str) -> Vec<String> {
 
 /// Recognize an `ignore-errors` / `ignore-errors[code]` directive body, with the
 /// leading `#` and `<tool>:` already consumed. Returns the error codes it names
-/// (empty = blanket) together with the unparsed remainder after the directive,
-/// or `None` if this is not an `ignore-errors` directive or its `[` bracket is
-/// unclosed. The caller decides whether the remainder is acceptable — the
-/// file-level parser requires it blank, while the misplaced-directive scan
-/// tolerates a trailing comment.
-fn parse_ignore_errors_body<'a>(lex: &mut Lexer<'a>) -> Option<(Vec<String>, &'a str)> {
+/// (empty = blanket), or `None` if this is not an `ignore-errors` directive, its
+/// `[` bracket is unclosed, or anything other than an explanatory `# …` comment
+/// follows it.
+fn parse_ignore_errors_body(lex: &mut Lexer) -> Option<Vec<String>> {
     if !lex.starts_with("ignore-errors") {
         return None;
     }
     lex.trim_start();
-    if lex.starts_with("[") {
+    let codes = if lex.starts_with("[") {
         // Drop empty entries so `[]`/trailing commas act as a blanket ignore
         // rather than a directive that matches nothing.
         let (inside, after) = lex.0.split_once(']')?;
-        let codes = parse_error_codes(inside)
+        lex.0 = after;
+        parse_error_codes(inside)
             .into_iter()
             .filter(|code| !code.is_empty())
-            .collect();
-        Some((codes, after))
+            .collect()
     } else {
-        Some((Vec::new(), lex.0))
-    }
+        Vec::new()
+    };
+    is_directive_end(lex.0).then_some(codes)
+}
+
+/// Whether `rest`, the text after a directive in its comment, ends the directive: it is blank, or
+/// an explanatory `# …` comment.
+fn is_directive_end(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    rest.is_empty() || rest.starts_with('#')
 }
 
 /// Returns `true` if `comment` (a single `#…` comment, starting at its leading
@@ -996,78 +982,79 @@ fn parse_ignore_errors_body<'a>(lex: &mut Lexer<'a>) -> Option<(Vec<String>, &'a
 ///
 /// Shares directive recognition with `parse_ignore_all` via
 /// `parse_ignore_errors_body`; the parsed codes are discarded since callers only
-/// care whether the directive is present. A trailing explanatory `# …` comment
-/// is tolerated (so tests can append `# E:` markers); any other trailing content
-/// (e.g. prose) is not a directive. Other tools and the line-level
+/// care whether the directive is present. Other tools and the line-level
 /// `# pyrefly: ignore` form are intentionally excluded.
 fn is_pyrefly_ignore_errors(comment: &str) -> bool {
+    let Some(mut lex) = pyrefly_directive(comment) else {
+        return false;
+    };
+    parse_ignore_errors_body(&mut lex).is_some()
+}
+
+/// Returns `true` if `comment` (a single `#…` comment, starting at its leading `#`)
+/// is the `# pyrefly: partial` directive, which makes a shape-stub file patch the
+/// module beneath it instead of replacing it.
+pub fn is_partial_directive(comment: &str) -> bool {
+    pyrefly_directive(comment)
+        .is_some_and(|mut lex| lex.starts_with("partial") && is_directive_end(lex.0))
+}
+
+/// If `comment` (a single `#…` comment, starting at its leading `#`) is a pyrefly directive, the
+/// rest of it after `# pyrefly:` and any following whitespace.
+fn pyrefly_directive(comment: &str) -> Option<Lexer<'_>> {
     let mut lex = Lexer(comment);
     if !lex.starts_with("#") {
-        return false;
+        return None;
     }
     lex.trim_start();
     if lex.starts_with_tool() != Some(Tool::Pyrefly) {
-        return false;
+        return None;
     }
     lex.trim_start();
-    let Some((_, tail)) = parse_ignore_errors_body(&mut lex) else {
-        return false;
-    };
-    let tail = tail.trim_start();
-    tail.is_empty() || tail.starts_with('#')
+    Some(lex)
 }
 
-/// Find the lines of pyrefly `ignore-errors` directives that appear *after* the
-/// preamble, where a file-level suppression is silently inert.
-///
-/// The preamble is the leading run of blank lines, comments, and docstrings.
-/// A directive there is honored by `parse_ignore_all`, so it is not reported.
-/// Once the first real code line is seen, every subsequent comment-only line is
-/// checked for a pyrefly `ignore-errors` directive (blanket or typed). Line
-/// classification mirrors `parse_ignore_all` so the two functions partition
-/// directives into "honored" (preamble) and "misplaced" (after code).
+/// Find the lines of pyrefly `ignore-errors` directives on comment-only lines after the preamble
+/// (see `preamble_end`) of the module with statements `body` and comments `ignore`, where a
+/// file-level suppression is silently inert. `parse_ignore_all` honors the directives in the
+/// preamble, so the two functions partition directives into "honored" and "misplaced".
 pub fn misplaced_ignore_errors(
     lines: &PhysicalLines,
-    multiline_string_ranges: &[(LineNumber, LineNumber)],
+    ignore: &Ignore,
+    body: &[Stmt],
 ) -> Vec<LineNumber> {
-    let mut res = Vec::new();
-    let mut seen_code = false;
-
-    for idx in 0..lines.len() {
-        let line = LineNumber::from_zero_indexed(idx as u32);
-        let raw_line = lines.text(idx);
-        let trimmed = raw_line.trim();
-
-        // Lines inside a multiline string (docstring, multi-line assignment) and
-        // triple-quote boundary lines are neither code nor comment — skip them,
-        // matching `parse_ignore_all`.
-        if is_in_multiline_string(multiline_string_ranges, line)
-            || trimmed.starts_with("\"\"\"")
-            || trimmed.starts_with("'''")
-            || trimmed.is_empty()
-        {
-            continue;
-        }
-
-        if !trimmed.starts_with('#') {
-            // A non-empty, non-comment line is real code: it ends the preamble.
-            seen_code = true;
-            continue;
-        }
-
-        if seen_code && is_pyrefly_ignore_errors(trimmed) {
-            res.push(line);
-        }
-    }
-    res
+    let Some(preamble_end) = preamble_end(body) else {
+        return Vec::new();
+    };
+    own_line_comments(lines, ignore)
+        .filter(|(_, comment, text)| {
+            comment.range.start() >= preamble_end
+                && is_pyrefly_ignore_errors(&text[comment.offset..])
+        })
+        .map(|(line, _, _)| line)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use enum_iterator::all;
     use pyrefly_util::prelude::SliceExt;
+    use ruff_python_ast::PySourceType;
 
     use super::*;
+    use crate::ast::Ast;
+
+    /// The file-level suppressions in `code`.
+    fn ignore_all(code: &str) -> Vec<Suppression> {
+        let (module, _, _) = Ast::parse(code, PySourceType::Python);
+        parse_ignore_all(&PhysicalLines::new(code), &Ignore::new(code), &module.body)
+    }
+
+    /// The lines of the misplaced `ignore-errors` directives in `code`.
+    fn misplaced(code: &str) -> Vec<LineNumber> {
+        let (module, _, _) = Ast::parse(code, PySourceType::Python);
+        misplaced_ignore_errors(&PhysicalLines::new(code), &Ignore::new(code), &module.body)
+    }
 
     #[test]
     fn test_tool_name_round_trip() {
@@ -1514,10 +1501,34 @@ x = """
     }
 
     #[test]
+    fn test_preamble_end() {
+        fn f(code: &str, expect: Option<u32>) {
+            let (module, _, _) = Ast::parse(code, PySourceType::Python);
+            assert_eq!(
+                preamble_end(&module.body),
+                expect.map(TextSize::new),
+                "{code:?}"
+            );
+        }
+
+        f("x = 5\n", Some(0));
+        f("# comment\nx = 5\n", Some(10));
+        // The docstring, in any quotes, belongs to the preamble.
+        f("\"\"\"Doc.\"\"\"\nx = 5\n", Some(11));
+        f("'Doc.'\nx = 5\n", Some(7));
+        f("r\"\"\"Doc.\"\"\"\nx = 5\n", Some(12));
+        // Only the first statement can be the docstring.
+        f("\"Doc.\"\n\"More.\"\n", Some(7));
+        // A module with only a docstring and comments is all preamble.
+        f("\"Doc.\"\n# comment\n", None);
+        f("", None);
+    }
+
+    #[test]
     fn test_parse_ignore_all() {
         fn f(x: &str, ignores: &[(Tool, u32, &[&str])]) {
             assert_eq!(
-                parse_ignore_all(&PhysicalLines::new(x), &[])
+                ignore_all(x)
                     .into_iter()
                     .map(|x| (x.tool, x.comment_line.get(), x.kind))
                     .collect::<Vec<_>>(),
@@ -1579,6 +1590,9 @@ x = """
             &[(Tool::Type, 2, &[])],
         );
         f("# type: ignore\nx = 5", &[]);
+        // With no line after it, `# type: ignore` is a per-line suppression.
+        f("# type: ignore", &[]);
+        f("# type: ignore\n", &[]);
         f("# pyre-ignore-all-errors\nx = 5", &[(Tool::Pyre, 1, &[])]);
         f(
             "# mypy: ignore-errors\n#pyrefly:ignore-errors",
@@ -1590,12 +1604,15 @@ x = """
             &[(Tool::Pyrefly, 2, &[])],
         );
 
-        // Anything else on the line (other than space) makes it invalid
+        // Anything else on the line, other than space or an explanatory comment, makes it invalid.
         f("# pyrefly: ignore-errors because I want to\nx = 5", &[]);
-        f("# pyrefly: ignore-errors # because I want to\nx = 5", &[]);
+        f(
+            "# pyrefly: ignore-errors # because I want to\nx = 5",
+            &[(Tool::Pyrefly, 1, &[])],
+        );
         f(
             "# pyrefly: ignore-errors[bad-assignment] # because I want to\nx = 5",
-            &[],
+            &[(Tool::Pyrefly, 1, &["bad-assignment"])],
         );
         f(
             "# pyrefly: ignore-errors \nx = 5",
@@ -1605,9 +1622,9 @@ x = """
 
     #[test]
     fn test_parse_ignore_all_with_docstring() {
-        fn f(x: &str, ranges: &[(LineNumber, LineNumber)], ignores: &[(Tool, u32, &[&str])]) {
+        fn f(x: &str, ignores: &[(Tool, u32, &[&str])]) {
             assert_eq!(
-                parse_ignore_all(&PhysicalLines::new(x), ranges)
+                ignore_all(x)
                     .into_iter()
                     .map(|x| (x.tool, x.comment_line.get(), x.kind))
                     .collect::<Vec<_>>(),
@@ -1622,41 +1639,59 @@ x = """
         // ignore-errors after a docstring should work
         f(
             "\"\"\"\nmodule docstring\n\"\"\"\n# pyrefly: ignore-errors\nx = 5",
-            &[(
-                LineNumber::from_zero_indexed(0),
-                LineNumber::from_zero_indexed(2),
-            )],
             &[(Tool::Pyrefly, 4, &[])],
         );
 
         // typed ignore-errors[code] after a docstring should also work
         f(
             "\"\"\"\nmodule docstring\n\"\"\"\n# pyrefly: ignore-errors[bad-assignment]\nx = 5",
-            &[(
-                LineNumber::from_zero_indexed(0),
-                LineNumber::from_zero_indexed(2),
-            )],
             &[(Tool::Pyrefly, 4, &["bad-assignment"])],
         );
 
         // bare `# type: ignore` after docstring should NOT be recognized
         f(
             "\"\"\"\nmodule docstring\n\"\"\"\n# type: ignore\n\nx = 5",
-            &[(
-                LineNumber::from_zero_indexed(0),
-                LineNumber::from_zero_indexed(2),
-            )],
             &[],
         );
 
         // ignore-errors before a docstring should still work
         f(
             "# pyrefly: ignore-errors\n\"\"\"\nmodule docstring\n\"\"\"\nx = 5",
-            &[(
-                LineNumber::from_zero_indexed(1),
-                LineNumber::from_zero_indexed(3),
-            )],
             &[(Tool::Pyrefly, 1, &[])],
+        );
+    }
+
+    #[test]
+    fn test_parse_ignore_all_with_other_preambles() {
+        fn f(x: &str, ignores: &[(Tool, u32, &[&str])]) {
+            assert_eq!(
+                ignore_all(x)
+                    .into_iter()
+                    .map(|x| (x.tool, x.comment_line.get(), x.kind))
+                    .collect::<Vec<_>>(),
+                ignores
+                    .iter()
+                    .map(|x| (x.0, x.1, x.2.iter().map(|x| (*x).to_owned()).collect()))
+                    .collect::<Vec<_>>(),
+                "{x:?}"
+            );
+        }
+
+        // A docstring in plain quotes or with a prefix is part of the preamble too.
+        f(
+            "\"Doc.\"\n# pyrefly: ignore-errors\nx = 5",
+            &[(Tool::Pyrefly, 2, &[])],
+        );
+        f(
+            "r\"\"\"Doc.\"\"\"\n# pyrefly: ignore-errors\nx = 5",
+            &[(Tool::Pyrefly, 2, &[])],
+        );
+        // Only the first statement can be the docstring, so a second string ends the preamble.
+        f("\"Doc.\"\n\"More.\"\n# pyrefly: ignore-errors\nx = 5", &[]);
+        // A bare `# type: ignore` right before the docstring applies to the whole file.
+        f(
+            "# type: ignore\n\"\"\"Doc.\"\"\"\nx = 5",
+            &[(Tool::Type, 1, &[])],
         );
     }
 
@@ -1664,7 +1699,7 @@ x = """
     fn test_misplaced_ignore_errors() {
         fn f(x: &str, expect: &[u32]) {
             assert_eq!(
-                misplaced_ignore_errors(&PhysicalLines::new(x), &[]),
+                misplaced(x),
                 expect
                     .iter()
                     .map(|line| LineNumber::new(*line).unwrap())
@@ -1710,10 +1745,20 @@ x = """
     }
 
     #[test]
+    fn test_is_partial_directive() {
+        assert!(is_partial_directive("# pyrefly: partial"));
+        assert!(is_partial_directive("#pyrefly:partial  "));
+        assert!(!is_partial_directive("# pyrefly: partially"));
+        assert!(is_partial_directive("# pyrefly: partial  # note"));
+        assert!(!is_partial_directive("# type: partial"));
+        assert!(!is_partial_directive("# pyrefly partial"));
+    }
+
+    #[test]
     fn test_misplaced_ignore_errors_with_docstring() {
-        fn f(x: &str, ranges: &[(LineNumber, LineNumber)], expect: &[u32]) {
+        fn f(x: &str, expect: &[u32]) {
             assert_eq!(
-                misplaced_ignore_errors(&PhysicalLines::new(x), ranges),
+                misplaced(x),
                 expect
                     .iter()
                     .map(|line| LineNumber::new(*line).unwrap())
@@ -1725,20 +1770,18 @@ x = """
         // A directive after a docstring is still in the preamble: not misplaced.
         f(
             "\"\"\"\nmodule docstring\n\"\"\"\n# pyrefly: ignore-errors\nx = 5",
-            &[(
-                LineNumber::from_zero_indexed(0),
-                LineNumber::from_zero_indexed(2),
-            )],
             &[],
         );
         // A directive after code that follows a docstring is misplaced.
         f(
             "\"\"\"\nmodule docstring\n\"\"\"\nx = 5\n# pyrefly: ignore-errors",
-            &[(
-                LineNumber::from_zero_indexed(0),
-                LineNumber::from_zero_indexed(2),
-            )],
             &[5],
         );
+        // A docstring in plain quotes is part of the preamble too.
+        f("\"Doc.\"\n# pyrefly: ignore-errors\nx = 5", &[]);
+        // Only the first statement can be the docstring, so a second string ends the preamble.
+        f("\"Doc.\"\n\"More.\"\n# pyrefly: ignore-errors\nx = 5", &[3]);
+        // A line inside a string is not a comment, even if it looks like a directive.
+        f("x = \"\"\"\n# pyrefly: ignore-errors\n\"\"\"\n", &[]);
     }
 }

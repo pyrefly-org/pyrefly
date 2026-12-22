@@ -125,6 +125,37 @@ y: int = "y"
 "#,
 );
 
+// A file-level directive may carry an explanatory comment.
+testcase!(
+    test_pyrefly_ignore_errors_with_trailing_comment,
+    r#"
+# pyrefly: ignore-errors  # This module predates type annotations.
+x: int = "x"
+"#,
+);
+
+// A directive after the module docstring is still at the top of the file, whatever the
+// docstring's quotes.
+testcase!(
+    test_pyrefly_ignore_errors_after_one_line_docstring,
+    r#"
+"Docstring."
+# pyrefly: ignore-errors
+x: int = "x"
+"#,
+);
+
+// Only the first statement is the docstring, so a directive after a second string is misplaced.
+testcase!(
+    test_pyrefly_misplaced_ignore_errors_after_second_string,
+    r#"
+"Docstring."
+"Not a docstring."
+# pyrefly: ignore-errors  # E: has no effect here
+x: int = "x"  # E:
+"#,
+);
+
 testcase!(
     test_pyrefly_top_level_ignore_wrong_same_line,
     r#"
@@ -493,22 +524,91 @@ Module docstring.
 "#,
 );
 
-// The closing line of a multi-line call or expression is part of the diagnostic's own
-// range, and is where a suppression comment naturally goes. mypy, pyright and ty all
-// honor it there.
 testcase!(
+    test_inner_line_ignore_in_dead_suite,
+    TestEnv::new().enable_inactive_code_error(),
+    r#"
+from typing import TYPE_CHECKING
+
+if not TYPE_CHECKING:
+    print(1)  # E: This code is inactive
+    print(2)  # pyrefly: ignore[inactive-code]
+    print(3)
+
+def f() -> None:
+    return
+    print(1)  # E: This code is unreachable
+    print(2)  # pyrefly: ignore[unreachable]
+    print(3)
+"#,
+);
+
+// These closing-line ignores work in mypy, pyright, and ty.
+testcase!(
+    bug = "A suppression is honored only on a diagnostic's first line",
     test_pyrefly_suppression_on_last_line_of_diagnostic,
     r#"
 def f(a: str, b: str) -> None: ...
-f(
+f(  # E: Missing argument `b` in function `f`
     "x",
 )  # pyrefly: ignore
 
 class C: ...
 
-w = (
+w = (  # E: Object of class `C` has no attribute `nope`
     C()
 ).nope  # type: ignore
+"#,
+);
+
+testcase!(
+    bug = "An ignore on the member line does not cover a multiline receiver span",
+    test_multiline_missing_member_ignore,
+    TestEnv::new().enable_unused_ignore_errors(),
+    r#"
+class C:
+    def __init__(self, value: int) -> None: ...
+
+C(  # E: has no attribute `missing`
+    "wrong",  # type: ignore
+).missing
+
+C(  # E: has no attribute `missing`
+    0,  # type: ignore
+).missing
+
+C(  # E: has no attribute `missing`
+    0,
+).missing  # type: ignore
+"#,
+);
+
+testcase!(
+    bug = "An ignore on the ParamSpec annotation does not cover the function diagnostic",
+    test_multiline_paramspec_ignore,
+    r#"
+from typing import Callable, ParamSpec
+P = ParamSpec("P")
+Q = ParamSpec("Q")
+
+def only_args(  # E: `ParamSpec` *args and **kwargs must be used together
+    callback: Callable[P, int],
+    *args: P.args,
+) -> None:
+    value: int = "wrong"  # type: ignore
+
+def only_kwargs(  # E: `ParamSpec` *args and **kwargs must be used together
+    callback: Callable[P, int],
+    **kwargs: P.kwargs,  # type: ignore
+) -> None: ...
+
+def mismatched(  # E: *args and **kwargs must come from the same `ParamSpec`
+    a: Callable[P, int],
+    b: Callable[Q, int],
+    *args: P.args,
+    **kwargs: Q.kwargs,
+) -> None:
+    value: int = "wrong"  # type: ignore
 "#,
 );
 

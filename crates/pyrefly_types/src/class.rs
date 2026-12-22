@@ -405,6 +405,9 @@ pub struct ClassDef {
 }
 
 impl ClassDef {
+    /// `replaced_by_overlay` is whether the class is in the module beneath a partial shape-stub file
+    /// that defines the class's name. The two modules share a name, so only the partial file's
+    /// definition is the known class.
     pub fn new(
         qname: QName,
         path_index: u32,
@@ -412,8 +415,9 @@ impl ClassDef {
         is_protocol: bool,
         deprecation: Option<Box<Deprecation>>,
         has_decorators: bool,
+        replaced_by_overlay: bool,
     ) -> Self {
-        let known = if qname.parent().is_toplevel() {
+        let known = if qname.parent().is_toplevel() && !replaced_by_overlay {
             KnownClass::lookup(qname.module_name(), qname.id().as_str())
         } else {
             None
@@ -645,11 +649,12 @@ pub enum DjangoSpecialization<'a> {
     /// The effective base of a strict subclass of a Django manager or queryset.
     EffectiveBase(&'a ClassType),
     /// The types of a model field: what reading it from a model instance gives, what assigning
-    /// it accepts, and what an override in a subclass must accept.
+    /// it accepts, what an override in a subclass must accept, and what a query returns.
     Field {
         get_type: &'a Type,
         set_type: &'a Type,
         override_type: &'a Type,
+        query_type: &'a Type,
     },
     /// Expression sources, an explicit output type and a default. `None` marks an absent
     /// output type or default. All expressions store their sources as a tuple.
@@ -766,14 +771,24 @@ impl ClassType {
 
     /// Attach the types of a model field. The caller checks that the class inherits from
     /// Django's `Field`, which needs the class's MRO.
-    pub fn with_django_field(self, get_type: Type, set_type: Type, override_type: Type) -> Self {
-        Self(
-            self.0,
-            self.1.with_specialization(
+    pub fn with_django_field(
+        self,
+        get_type: Type,
+        set_type: Type,
+        override_type: Type,
+        query_type: Option<Type>,
+    ) -> Self {
+        let targs = match query_type {
+            Some(query_type) => self.1.with_specialization(
+                SpecializationKind::FileField,
+                [get_type, set_type, override_type, query_type],
+            ),
+            None => self.1.with_specialization(
                 SpecializationKind::Field,
                 [get_type, set_type, override_type],
             ),
-        )
+        };
+        Self(self.0, targs)
     }
 
     /// Attach additional, guaranteed read-write instance fields. This specialization does not

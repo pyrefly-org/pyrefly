@@ -1166,6 +1166,24 @@ fn insertion_test_implicit_import() {
             "def f(items: list[int]):\n    import foo\n    for _ in items:\n        print(foo.bar.x)\n        import foo\n",
             None,
         ),
+        (
+            &format!(
+                "import foo\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            ),
+            Some(&format!(
+                "import foo.bar\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            )),
+        ),
+        // The fix does not look past a join, however long the chain of narrows after it.
+        (
+            &format!(
+                "def f(flag: bool):\n    import foo\n    if flag:\n        assert foo is not None\n    else:\n        assert foo is not None\n{}    return foo.bar.x\n",
+                "    assert foo is not None\n".repeat(98)
+            ),
+            None,
+        ),
     ] {
         let env = || {
             let mut env = TestEnv::new();
@@ -1526,7 +1544,7 @@ fn quickfix_narrow_optional_attribute_receiver() {
 
 def f(x: T | None) -> None:
     x.y
-#   ^
+#     ^
 "#,
         )],
         get_test_report,
@@ -1537,6 +1555,33 @@ def f(x: T | None) -> None:
     );
     assert!(
         report.contains("    assert x is not None\n    x.y"),
+        "{report}"
+    );
+}
+
+#[test]
+fn quickfix_narrow_optional_multiline_attribute_receiver() {
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[(
+            "main",
+            r#"class T:
+    y: int
+
+def f(x: T | None) -> None:
+    (
+        x
+    ).y
+#     ^
+"#,
+        )],
+        get_test_report,
+    );
+    assert!(
+        report.contains("# Title: Add `assert x is not None`"),
+        "{report}"
+    );
+    assert!(
+        report.contains("    assert x is not None\n    (\n        x\n    ).y"),
         "{report}"
     );
 }
@@ -7473,11 +7518,11 @@ def sink(values):
 
 #[test]
 fn inline_variable_preserves_exception_rebinding() {
-    let code = "value = 1\nprint(value)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+    let code = "value = 1\nprint(value)\n#     ^\ntry:\n    int()\nexcept ValueError as value:\n    print(value)\n";
     let updated =
         apply_first_inline_variable_action(code).expect("expected inline variable action");
     let expected =
-        "print(1)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+        "print(1)\n#     ^\ntry:\n    int()\nexcept ValueError as value:\n    print(value)\n";
     assert_eq!(expected, updated);
 }
 
@@ -8272,6 +8317,152 @@ def test_one(answer: int, user: str):
 }
 
 #[test]
+fn pytest_yield_fixture_parameter_annotation_code_actions() {
+    let code = r#"
+from typing import Iterator
+from pytest import fixture as reusable
+
+@reusable
+def user_id():
+    yield 42
+
+@reusable
+async def user_name():
+    yield "alice"
+
+@reusable
+def annotated() -> Iterator[str]:
+    yield "value"
+
+@reusable
+def delegated():
+    yield from [42]
+
+@reusable
+def returned_iterator() -> Iterator[int]:
+    def inner():
+        yield 1
+    return inner()
+
+def test_lookup(user_id, user_name, annotated, delegated, returned_iterator):
+    assert user_id > 0
+    assert user_name.upper()
+    assert annotated.upper()
+    assert delegated > 0
+    assert next(returned_iterator) > 0
+"#;
+    let (handles, state) = mk_multi_file_state_assert_no_errors(
+        &[
+            ("main", code),
+            ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+        ],
+        Require::Everything,
+    );
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let module_info = transaction.get_module_info(handle).unwrap();
+    let cursor = TextSize::try_from(code.find("user_id, user_name").unwrap()).unwrap();
+    let actions = transaction
+        .pytest_fixture_type_annotation_code_actions(
+            handle,
+            TextRange::empty(cursor),
+            ImportFormat::Absolute,
+        )
+        .unwrap_or_default();
+    let single_action = actions
+        .iter()
+        .find(|action| action.title == "Add pytest fixture parameter type annotation")
+        .expect("missing fixture parameter annotation action");
+    let updated = apply_refactor_edits_for_module(&module_info, &single_action.edits);
+    assert_eq!(
+        updated,
+        code.replace("test_lookup(user_id,", "test_lookup(user_id: int,")
+    );
+
+    let all_action = actions
+        .iter()
+        .find(|action| action.title == "Add all pytest fixture parameter type annotations")
+        .expect("missing all fixture parameter annotations action");
+    let updated = apply_refactor_edits_for_module(&module_info, &all_action.edits);
+    assert_eq!(
+        updated,
+        code.replace(
+            "test_lookup(user_id, user_name, annotated, delegated, returned_iterator)",
+            "test_lookup(user_id: int, user_name: str, annotated: str, delegated: int, returned_iterator: Iterator[int])",
+        ),
+    );
+    mk_multi_file_state_assert_no_errors(
+        &[
+            ("main", &updated),
+            ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+        ],
+        Require::Everything,
+    );
+
+    for (function, annotation) in [
+        ("def user_id", "Generator[int, object]"),
+        ("def user_name", "AsyncGenerator[str, object]"),
+    ] {
+        let cursor = TextSize::try_from(code.find(function).unwrap()).unwrap();
+        let actions = transaction
+            .pytest_fixture_type_annotation_code_actions(
+                handle,
+                TextRange::empty(cursor),
+                ImportFormat::Absolute,
+            )
+            .unwrap_or_default();
+        let action = actions
+            .iter()
+            .find(|action| action.title == "Add pytest fixture type annotation")
+            .expect("missing fixture return annotation action");
+        let updated = apply_refactor_edits_for_module(&module_info, &action.edits);
+        assert!(updated.contains(&format!("{function}() -> {annotation}:")));
+        mk_multi_file_state_assert_no_errors(
+            &[
+                ("main", &updated),
+                ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+            ],
+            Require::Everything,
+        );
+    }
+}
+
+#[test]
+fn pytest_yield_fixture_parameter_annotation_from_conftest() {
+    let code = "def test_lookup(user_id):\n    assert user_id > 0\n";
+    for annotation in ["", " -> Iterator[int]"] {
+        let conftest = format!(
+            "from collections.abc import Iterator\nfrom pytest import fixture as reusable\n\n@reusable\ndef user_id(){annotation}:\n    yield 42\n"
+        );
+        let (handles, state) = mk_multi_file_state_assert_no_errors(
+            &[
+                ("main", code),
+                ("conftest", &conftest),
+                ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+            ],
+            Require::Everything,
+        );
+        let handle = handles.get("main").unwrap();
+        let transaction = state.transaction();
+        let module_info = transaction.get_module_info(handle).unwrap();
+        let cursor = TextSize::try_from(code.find("user_id").unwrap()).unwrap();
+        let actions = transaction
+            .pytest_fixture_type_annotation_code_actions(
+                handle,
+                TextRange::empty(cursor),
+                ImportFormat::Absolute,
+            )
+            .unwrap_or_default();
+        let action = actions
+            .iter()
+            .find(|action| action.title == "Add pytest fixture parameter type annotation")
+            .expect("missing conftest fixture parameter annotation action");
+        let updated = apply_refactor_edits_for_module(&module_info, &action.edits);
+        assert_eq!(updated, code.replace("user_id):", "user_id: int):"));
+    }
+}
+
+#[test]
 fn pytest_fixture_dataframe_annotation_uses_plain_class() {
     // The quick fix emits the plain class on both the fixture return and the test parameter.
     let mut env = TestEnv::new();
@@ -8979,4 +9170,54 @@ def local():
             code.replace("item = make()", "item: int = make()"),
         )]
     );
+}
+
+// The call after an `if` that defines `foo` and an `else` that defines it again may call either
+// function. Change signature rewrites only the calls that go-to-definition takes to the function,
+// so removing a parameter of the second `foo` leaves the call, which goes to the first.
+#[test]
+fn change_signature_leaves_a_call_that_another_branch_may_serve() {
+    let code = r#"
+if bool():
+    def foo(a: int, unused: int) -> None: ...
+else:
+    def foo(b: int, unused: int) -> None: ...
+#                    ^
+foo(1, 2)
+"#;
+    let updated = apply_change_signature_action(code, "Remove parameter `unused`")
+        .expect("expected remove-parameter action");
+    let expected = r#"
+if bool():
+    def foo(a: int, unused: int) -> None: ...
+else:
+    def foo(b: int) -> None: ...
+#                    ^
+foo(1, 2)
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+// A call that either of two functions may serve gives each of them the type of its argument.
+#[test]
+fn infer_parameter_annotations_from_a_call_that_either_branch_may_serve() {
+    let code = "if bool():\n    def foo(a): ...\nelse:\n    def foo(b): ...\nfoo(1)\n";
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let argument = transaction
+        .get_type_trace(handle, find_nth_range(code, "1", 1))
+        .unwrap();
+    let annotations =
+        transaction.infer_parameter_annotations(handle, &mut state.cancellable_transaction());
+    let types: Vec<_> = annotations.into_iter().map(|a| a.ty).collect();
+    assert_eq!(types, [Some(argument.clone()), Some(argument)]);
+}
+
+// A variable that another branch assigns too has no single value to inline.
+#[test]
+fn inline_variable_rejects_a_variable_assigned_on_two_branches() {
+    let code = "if bool():\n    x = 1\n#   ^\nelse:\n    x = 2\nprint(x)\n";
+    assert_eq!(apply_first_inline_variable_action(code), None);
 }

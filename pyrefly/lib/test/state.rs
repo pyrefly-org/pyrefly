@@ -68,6 +68,7 @@ use crate::module::typeshed::typeshed;
 use crate::state::load::FileContents;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
+use crate::state::module_timings::ModuleTimings;
 use crate::state::require::Require;
 use crate::state::require::RequireLevels;
 use crate::state::state::State;
@@ -809,6 +810,114 @@ fn test_one_shot_transaction_rejects_export_changes() {
         ))),
     )]);
     transaction.run(&handles, Require::Errors, None);
+}
+
+/// The `(module, step)` rows of `timings`' report for the modules in `modules`.
+fn timing_rows(timings: &ModuleTimings, modules: &[&str]) -> Vec<(String, String)> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("timings.csv");
+    timings.report(&path).unwrap();
+    let mut rows = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let [module, step, _] = line.split(',').collect::<Vec<_>>()[..] else {
+                panic!("malformed row: {line}");
+            };
+            modules
+                .contains(&module)
+                .then(|| (module.to_owned(), step.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+fn memory_handle(env: &TestEnv, name: &str) -> Handle {
+    Handle::new(
+        ModuleName::from_str(name),
+        ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+        env.sys_info(),
+    )
+}
+
+/// The `(module, step)` rows of the timing report of checking `main`, for `main` and `foo`.
+fn report_timings_rows(main: &str, foo: &str) -> Vec<(String, String)> {
+    let mut env = TestEnv::new();
+    env.add("main", main);
+    env.add("foo", foo);
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_one_shot_transaction(Require::Exports);
+    transaction.set_memory(env.get_memory());
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "main")], Require::Errors, None);
+    timing_rows(&timings, &["main", "foo"])
+}
+
+fn rows(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.map(|(module, step)| ((*module).to_owned(), (*step).to_owned()))
+}
+
+/// https://github.com/pyrefly-org/pyrefly/issues/6039
+#[test]
+fn test_report_timings_of_dependency_importing_itself() {
+    assert_eq!(
+        report_timings_rows("import foo\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Load"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A key of a dependency that is solved on demand is timed as work of the dependency's
+/// Solutions step, although the dependency never runs that step.
+#[test]
+fn test_report_timings_of_key_solved_on_demand() {
+    assert_eq!(
+        report_timings_rows("import foo\nfoo.x\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Answers"),
+            ("foo", "Ast"),
+            ("foo", "Exports"),
+            ("foo", "Load"),
+            ("foo", "Solutions"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A star import forces the wildcard calculation of the imported module, whose Exports step ran in
+/// an earlier transaction. That is timed as work of the imported module's Exports step.
+#[test]
+fn test_report_timings_of_exports_forced_later() {
+    let mut env = TestEnv::new();
+    env.add("main", "from foo import x\n");
+    env.add("star", "from foo import *\n");
+    env.add("foo", "x = 1\n");
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_committable_transaction(Require::Exports, None);
+    transaction.as_mut().set_memory(env.get_memory());
+    transaction
+        .as_mut()
+        .run(&[memory_handle(&env, "main")], Require::Errors, None);
+    state.commit_transaction(transaction, None);
+
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "star")], Require::Errors, None);
+    assert_eq!(timing_rows(&timings, &["foo"]), rows(&[("foo", "Exports")]));
 }
 
 #[test]
@@ -1972,6 +2081,15 @@ fn test_search_exports_stops_at_the_next_module_when_cancelled() {
 
 #[test]
 fn test_compute_stdlib_bootstraps_custom_typeshed_protocol() {
+    check_custom_typeshed_bootstrap(false);
+}
+
+#[test]
+fn test_struct_protocol_is_optional_in_custom_typeshed() {
+    check_custom_typeshed_bootstrap(true);
+}
+
+fn check_custom_typeshed_bootstrap(omit_supports_complex: bool) {
     let temp_dir = TempDir::new().unwrap();
     let typeshed_path = temp_dir.path().join("custom_typeshed");
     let stdlib_path = typeshed_path.join("stdlib");
@@ -2003,6 +2121,13 @@ fn test_compute_stdlib_bootstraps_custom_typeshed_protocol() {
     let typing =
         fs::read_to_string(stdlib_path.join("typing.pyi")).expect("failed to read typing.pyi");
     assert_eq!(typing.matches("Protocol: type[_Protocol]").count(), 1);
+    if omit_supports_complex {
+        let without_protocol = typing.replace("class SupportsComplex(", "class _SupportsComplex(");
+        assert_ne!(typing, without_protocol);
+        let typing_path = stdlib_path.join("typing.pyi");
+        set_readonly(&typing_path, false).unwrap();
+        fs::write(typing_path, without_protocol).unwrap();
+    }
 
     let mut config = ConfigFile::default();
     config.python_environment.set_empty_to_default();

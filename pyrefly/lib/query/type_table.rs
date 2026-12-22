@@ -503,6 +503,7 @@ pub(super) fn type_to_indexed_shape(
         Type::Materialization => indexed_named_leaf(table, "Materialization"),
         Type::Falsy => indexed_named_leaf(table, "Falsy"),
         Type::Truthy => indexed_named_leaf(table, "Truthy"),
+        Type::HasAttr(_) => indexed_named_leaf(table, "HasAttr"),
         Type::Var(_) => indexed_named_leaf(table, "typing.Any"),
         Type::IntTuple(_) => indexed_named_leaf(table, "IntTuple"),
         Type::NamedInts(_) => indexed_named_leaf(table, "NamedInts"),
@@ -510,6 +511,7 @@ pub(super) fn type_to_indexed_shape(
         Type::Series(schema) => type_to_indexed_shape(context, &schema.underlying_type(), table),
         Type::Int(_) => indexed_named_leaf(table, "Int"),
         Type::TypeLevelDslCall(_) => indexed_named_leaf(table, "type_level_dsl_call"),
+        Type::TypeLookupApplication(_) => indexed_named_leaf(table, "type_lookup"),
         Type::TypeForm(inner) => {
             let inner = type_to_indexed_shape(context, inner, table);
             insert_indexed_named(table, "typing.TypeForm", vec![inner], None, Vec::new())

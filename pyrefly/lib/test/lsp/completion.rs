@@ -606,6 +606,35 @@ Completion Results:
     );
 }
 
+// A join keeps the completion entries of the keys that no branch changed.
+#[test]
+fn dict_key_completion_from_literal_after_join() {
+    let code = r#"
+def use_dict(cond: bool):
+    data = {"foo": 1, "bar": 2}
+    data["baz"] = 3
+    if cond:
+        data["baz"] = 4
+    data[""]
+#        ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    let report = strip_ansi(&report);
+    assert!(
+        report.trim().contains(
+            r#"
+Completion Results:
+- (Field) bar: Literal[2]
+- (Field) baz: Literal[3, 4]
+- (Field) foo: Literal[1]
+"#
+            .trim()
+        ),
+        "got: {report}"
+    );
+}
+
 #[test]
 fn dict_key_completion_from_nested_literal() {
     let code = r#"
@@ -2938,6 +2967,29 @@ Completion Results:
 - (Variable) a=: int
 - (Variable) b=: str
 - (Variable) c=: bool
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn kwargs_completion_generic_function() {
+    let code = r#"
+def generic[T](x: T | None = None, *, nullable: bool = True) -> T: ...
+generic(
+#       ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+3 | generic(
+            ^
+Completion Results:
+- (Variable) nullable=: bool
+- (Variable) x=: T | None
 "#
         .trim(),
         report.trim(),
@@ -6439,5 +6491,40 @@ def users() -> None:
     assert!(
         trimmed.contains("status_code"),
         "missing status_code in completions:\n{trimmed}"
+    );
+}
+
+// The annotation scope of a function without type parameters binds nothing, so the scope table has
+// no row for it: completions in the function's signature and body see the names around it.
+#[test]
+fn completion_in_signature_of_function_without_type_params() {
+    let code = r#"
+spam = 1
+def foo(bar: int = spam, baz: int or str = 0) -> None:  # pyrefly: ignore
+    qux = bar
+    b
+#    ^
+def eggs(ham: s
+#              ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        report.trim(),
+        r#"
+# main.py
+5 |     b
+         ^
+Completion Results:
+- (Variable) bar: int
+- (Variable) baz: Unknown
+
+7 | def eggs(ham: s
+                   ^
+Completion Results:
+- (Function) eggs: (ham: Unknown) -> None
+- (Variable) spam: Literal[1]
+"#
+        .trim()
     );
 }

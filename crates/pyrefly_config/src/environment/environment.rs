@@ -10,6 +10,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::time::Instant;
 
 use itertools::Itertools;
 use pyrefly_python::sys_info::PythonPlatform;
@@ -20,14 +21,29 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use starlark_map::small_map::SmallMap;
+use tracing::debug;
 
+#[cfg(target_os = "linux")]
+use crate::environment::discovery;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::environment::interpreter_query;
 use crate::environment::interpreters::Interpreters;
 
-static INTERPRETER_ENV_REGISTRY: LazyLock<
-    Mutex<SmallMap<PathBuf, Result<PythonEnvironment, String>>>,
-> = LazyLock::new(|| Mutex::new(SmallMap::new()));
+static INTERPRETER_ENV_REGISTRY: LazyLock<Mutex<SmallMap<PathBuf, CachedEnvironment>>> =
+    LazyLock::new(|| Mutex::new(SmallMap::new()));
+
+/// How to discover the selected interpreter's environment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentDiscovery {
+    PreferDisk,
+    QueryInterpreter,
+}
+
+#[derive(Default)]
+struct CachedEnvironment {
+    from_disk: Option<PythonEnvironment>,
+    from_query: Option<Result<PythonEnvironment, String>>,
+}
 
 /// Values representing the environment of the Python interpreter.
 /// These values are `None` by default, so we can tell if a config
@@ -90,11 +106,20 @@ impl PythonEnvironment {
     /// a changing environment (e.g. a venv being rebuilt) may be why they failed.
     pub fn clear_interpreter_cache_for_site_packages(site_packages: &[&Path]) {
         INTERPRETER_ENV_REGISTRY.lock().retain(|_, env| {
-            env.as_ref().is_ok_and(|env| {
-                !env.interpreter_site_package_path
+            !env.from_query.as_ref().is_some_and(Result::is_err)
+                && env
+                    .from_disk
                     .iter()
-                    .any(|path| site_packages.contains(&path.as_path()))
-            })
+                    .chain(
+                        env.from_query
+                            .iter()
+                            .filter_map(|query| query.as_ref().ok()),
+                    )
+                    .all(|env| {
+                        !env.interpreter_site_package_path
+                            .iter()
+                            .any(|path| site_packages.contains(&path.as_path()))
+                    })
         });
     }
 
@@ -156,22 +181,59 @@ impl PythonEnvironment {
         ))
     }
 
-    /// Given a path to an interpreter, query the interpreter with
-    /// [`Self::get_env_from_interpreter()`] and cache the result. If a cached
-    /// result already exists, return that.
-    ///
-    /// In the case of failure, log an error message and return Pyrefly's
-    /// [`PythonEnvironment::default()`].
-    pub fn get_interpreter_env(interpreter: &Path) -> (PythonEnvironment, Option<anyhow::Error>) {
-        let env = INTERPRETER_ENV_REGISTRY.lock()
-        .entry(interpreter.to_path_buf()).or_insert_with(move || {
-            Self::get_env_from_interpreter(interpreter).map_err(|e| {
+    /// Resolve and cache the environment of the selected interpreter. A disk fallback and
+    /// an explicit query share the same cached subprocess result.
+    pub fn get_interpreter_env(
+        interpreter: &Path,
+        discovery_mode: EnvironmentDiscovery,
+    ) -> (PythonEnvironment, Option<anyhow::Error>) {
+        let mut registry = INTERPRETER_ENV_REGISTRY.lock();
+        let cached = registry.entry(interpreter.to_path_buf()).or_default();
+        #[cfg(target_os = "linux")]
+        let mut fallback_pth_files = Vec::new();
+        #[cfg(not(target_os = "linux"))]
+        let fallback_pth_files: Vec<PathBuf> = Vec::new();
+        if discovery_mode == EnvironmentDiscovery::PreferDisk {
+            if let Some(env) = &cached.from_disk {
+                return (env.clone(), None);
+            }
+            #[cfg(target_os = "linux")]
+            if cached.from_query.as_ref().is_none_or(Result::is_err) {
+                match discovery::discover(interpreter) {
+                    Ok(env) => {
+                        Self::cache_interpreter_stdlib_path(env.interpreter_stdlib_path.clone());
+                        cached.from_disk = Some(env.clone());
+                        return (env, None);
+                    }
+                    Err(files) => fallback_pth_files = files,
+                }
+            }
+        }
+        match cached.from_query.get_or_insert_with(|| {
+            let start = (discovery_mode == EnvironmentDiscovery::PreferDisk
+                && !cfg!(target_arch = "wasm32"))
+            .then(Instant::now);
+            let result = Self::get_env_from_interpreter(interpreter);
+            if let Some(start) = start {
+                let reason = if fallback_pth_files.is_empty() {
+                    "unsupported Python environment layout or startup settings"
+                } else {
+                    "could not apply .pth files from disk"
+                };
+                debug!(
+                    interpreter = %interpreter.display(),
+                    reason,
+                    elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+                    pth_files = ?fallback_pth_files,
+                    "Queried Python after disk discovery fallback. Omit --verbose to hide this message, or use --run-python-for-environment to request the query explicitly."
+                );
+            }
+            result.map_err(|e| {
                 format!("Failed to query interpreter at {}, falling back to default Python environment settings\n{}", interpreter.display(), e)
             })
-        }).clone();
-        match env {
-            Ok(env) => (env, None),
-            Err(message) => (Self::pyrefly_default(), Some(anyhow::anyhow!(message))),
+        }) {
+            Ok(env) => (env.clone(), None),
+            Err(message) => (Self::pyrefly_default(), Some(anyhow::anyhow!(message.clone()))),
         }
     }
 
@@ -182,9 +244,10 @@ impl PythonEnvironment {
     /// [`Self::get_default_interpreter()`] and [`Self::get_interpreter_env()`] with the resulting value,
     /// or return [`PythonEnvironment::default()`] if `None`.
     pub fn get_default_interpreter_env() -> PythonEnvironment {
-        Interpreters::get_default_interpreter().map_or_else(Self::pyrefly_default, |path| {
-            Self::get_interpreter_env(path).0
-        })
+        Interpreters::get_default_interpreter(EnvironmentDiscovery::PreferDisk)
+            .map_or_else(Self::pyrefly_default, |path| {
+                Self::get_interpreter_env(path, EnvironmentDiscovery::PreferDisk).0
+            })
     }
 }
 
@@ -225,11 +288,9 @@ mod tests {
 
     #[test]
     fn test_clear_interpreter_cache_for_site_packages() {
-        let interpreter_env = |site_packages: &str| {
-            Ok(PythonEnvironment {
-                interpreter_site_package_path: vec![PathBuf::from(site_packages)],
-                ..Default::default()
-            })
+        let interpreter_env = |site_packages: &str| PythonEnvironment {
+            interpreter_site_package_path: vec![PathBuf::from(site_packages)],
+            ..Default::default()
         };
         // The registry is process-global, so use interpreter paths no other test touches.
         let changed = PathBuf::from("/test_clear_cache/changed/bin/python");
@@ -239,13 +300,27 @@ mod tests {
             let mut registry = INTERPRETER_ENV_REGISTRY.lock();
             registry.insert(
                 changed.clone(),
-                interpreter_env("/test_clear_cache/changed/site-packages"),
+                CachedEnvironment {
+                    from_disk: Some(interpreter_env("/test_clear_cache/changed/site-packages")),
+                    from_query: None,
+                },
             );
             registry.insert(
                 unchanged.clone(),
-                interpreter_env("/test_clear_cache/unchanged/site-packages"),
+                CachedEnvironment {
+                    from_disk: None,
+                    from_query: Some(Ok(interpreter_env(
+                        "/test_clear_cache/unchanged/site-packages",
+                    ))),
+                },
             );
-            registry.insert(failed.clone(), Err("query failed".to_owned()));
+            registry.insert(
+                failed.clone(),
+                CachedEnvironment {
+                    from_disk: None,
+                    from_query: Some(Err("query failed".to_owned())),
+                },
+            );
         }
 
         PythonEnvironment::clear_interpreter_cache_for_site_packages(&[Path::new(

@@ -14,13 +14,17 @@
 use std::iter;
 
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_types::callable::Param;
+use pyrefly_types::callable::ParamList;
 use pyrefly_types::callable::Params;
+use pyrefly_types::callable::Required;
 use pyrefly_types::callable::unexpected_keyword;
 use pyrefly_types::class::Class;
 use pyrefly_types::display::TypeDisplayContext;
 use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
@@ -45,7 +49,10 @@ use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
+use crate::alt::callable::CallWithTypes;
 use crate::alt::expr::ExprOptions;
+use crate::alt::expr::MAX_TUPLE_LENGTH;
+use crate::alt::expr::TypeOrExpr;
 use crate::alt::shape_extension::is_int_tuple_bound;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::types::class_metadata::ProtocolMetadata;
@@ -57,7 +64,200 @@ use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::SubsetError;
 
+#[derive(Clone, Copy)]
+enum StructFormatType {
+    Bool,
+    Bytes,
+    ByteChar,
+    Complex,
+    Float,
+    Int,
+}
+
+/// The count on `s` and `p` gives the byte width of one field. Padding produces no fields.
+/// Unsupported formats and large tuples retain the typeshed signature.
+fn parse_struct_format(format: &[u8]) -> Option<Vec<StructFormatType>> {
+    let (native, format) = match format {
+        [b'@', rest @ ..] => (true, rest),
+        [b'=' | b'<' | b'>' | b'!', rest @ ..] => (false, rest),
+        _ => (true, format),
+    };
+    let mut fields = Vec::new();
+    let mut repeat: Option<usize> = None;
+    for &code in format {
+        let field = match code {
+            b'0'..=b'9' => {
+                repeat = Some(
+                    repeat
+                        .unwrap_or(0)
+                        .checked_mul(10)?
+                        .checked_add(usize::from(code - b'0'))?,
+                );
+                continue;
+            }
+            b'x' => {
+                repeat = None;
+                continue;
+            }
+            b'c' => StructFormatType::ByteChar,
+            b'b' | b'B' | b'h' | b'H' | b'i' | b'I' | b'l' | b'L' | b'q' | b'Q' => {
+                StructFormatType::Int
+            }
+            b'n' | b'N' | b'P' if native => StructFormatType::Int,
+            b'?' => StructFormatType::Bool,
+            b'e' | b'f' | b'd' => StructFormatType::Float,
+            b'F' | b'D' => StructFormatType::Complex,
+            b's' | b'p' => {
+                repeat = None;
+                StructFormatType::Bytes
+            }
+            _ if code.is_ascii_whitespace() && repeat.is_none() => continue,
+            _ => return None,
+        };
+        let count = repeat.take().unwrap_or(1);
+        if count > MAX_TUPLE_LENGTH - fields.len() {
+            return None;
+        }
+        fields.extend(iter::repeat_n(field, count));
+    }
+    repeat.is_none().then_some(fields)
+}
+
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    fn probe_struct_arg_type(&self, value: TypeOrExpr<'_>) -> Option<Type> {
+        match value {
+            TypeOrExpr::Type(ty, _) => Some(ty.clone()),
+            TypeOrExpr::Expr(expr) => {
+                // Don't run unhinted inference on an arbitrary expression that the binder may
+                // need to infer with a parameter type. Simple lookups and literals are enough
+                // to specialize without inferring a nested call twice.
+                let mut base = expr;
+                while let Expr::Attribute(attribute) = base {
+                    base = &attribute.value;
+                }
+                matches!(
+                    base,
+                    Expr::Name(_) | Expr::StringLiteral(_) | Expr::BytesLiteral(_)
+                )
+                .then(|| self.expr_infer(expr, &self.error_swallower()))
+            }
+        }
+    }
+
+    /// Specialize only the part of the signature determined by the format.
+    pub(crate) fn specialize_struct_signature<'a>(
+        &self,
+        func: &mut Function,
+        args: &mut [CallArg<'a>],
+        call: &'a CallWithTypes,
+        errors: &ErrorCollector,
+    ) {
+        let FunctionKind::Def(func_id) = &func.metadata.kind else {
+            return;
+        };
+        if func_id.module_name().as_str() != "_struct" {
+            return;
+        }
+        let qname = &func_id.def(self).qname;
+        if !qname.parent().is_toplevel() {
+            return;
+        }
+        let name = qname.id().as_str();
+        let packing = match name {
+            "pack" | "pack_into" => true,
+            "unpack" | "unpack_from" | "iter_unpack" => false,
+            _ => return,
+        };
+        let Some((first, rest)) = args.split_first_mut() else {
+            return;
+        };
+        let format = match first {
+            CallArg::Arg(value) => self.probe_struct_arg_type(value.as_type_or_expr()),
+            CallArg::Star(..) => call
+                .prepare_fixed_splat(first, self, errors)
+                .and_then(|items| items.into_iter().next()),
+        };
+        let Some(Type::Literal(lit)) = format else {
+            return;
+        };
+        let format = match &lit.value {
+            Lit::Str(s) => s.as_bytes(),
+            Lit::Bytes(b) => b,
+            _ => return,
+        };
+        let Some(fields) = parse_struct_format(format) else {
+            return;
+        };
+
+        if packing {
+            // An unknown-length expansion can consume slots that belong to later arguments.
+            // Keep the variadic stub unless the binder can place each splat exactly.
+            if rest.iter_mut().any(|arg| {
+                matches!(arg, CallArg::Star(..))
+                    && call.prepare_fixed_splat(arg, self, errors).is_none()
+            }) {
+                return;
+            }
+            let Params::List(params) = &mut func.signature.params else {
+                return;
+            };
+            let [fixed @ .., Param::Varargs(_, Type::Any(_))] = params.items() else {
+                return;
+            };
+            let value_params = fields.into_iter().map(|field| {
+                let ty = match field {
+                    StructFormatType::Bool => self.stdlib.object().clone().to_type(),
+                    StructFormatType::ByteChar => self.stdlib.bytes().clone().to_type(),
+                    StructFormatType::Bytes => self.union(
+                        self.stdlib.bytes().clone().to_type(),
+                        self.stdlib.bytearray().clone().to_type(),
+                    ),
+                    StructFormatType::Int => self.stdlib.supports_index()?.clone().to_type(),
+                    StructFormatType::Float => self.union(
+                        self.stdlib.supports_float()?.clone().to_type(),
+                        self.stdlib.supports_index()?.clone().to_type(),
+                    ),
+                    StructFormatType::Complex => self.unions(vec![
+                        self.stdlib.supports_complex()?.clone().to_type(),
+                        self.stdlib.supports_float()?.clone().to_type(),
+                        self.stdlib.supports_index()?.clone().to_type(),
+                    ]),
+                };
+                Some(Param::PosOnly(None, ty, Required::Required))
+            });
+            if let Some(specialized) = fixed
+                .iter()
+                .cloned()
+                .map(Some)
+                .chain(value_params)
+                .collect()
+            {
+                *params = ParamList::new(specialized);
+            }
+        } else {
+            let values = fields
+                .into_iter()
+                .map(|field| {
+                    match field {
+                        StructFormatType::Bool => self.stdlib.bool(),
+                        StructFormatType::Bytes | StructFormatType::ByteChar => self.stdlib.bytes(),
+                        StructFormatType::Complex => self.stdlib.complex(),
+                        StructFormatType::Float => self.stdlib.float(),
+                        StructFormatType::Int => self.stdlib.int(),
+                    }
+                    .clone()
+                    .to_type()
+                })
+                .collect();
+            let tuple = self.heap.mk_concrete_tuple(values);
+            func.signature.ret = if name == "iter_unpack" {
+                self.stdlib.iterator(tuple).to_type()
+            } else {
+                tuple
+            };
+        }
+    }
+
     /// Interpret an arbitrary expression as a shape without trusting unvalidated type variables.
     /// A valid type variable contributes the shape constraints from its normalized upper bound.
     fn assert_shape_input_to_int_tuple(&self, ty: &Type) -> Option<IntTuple> {
@@ -209,8 +409,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn call_getattr(
         &self,
         obj_arg: CallValue,
-        attr_name: &Name,
-        attr_range: TextRange,
+        name_arg: CallValue,
         default_arg: Option<CallValue>,
         callee_ty: Type,
         func_range: TextRange,
@@ -219,17 +418,41 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> Type {
         // Infer each argument once and reuse its type for validation and lookup.
-        // The receiver parameter is `object`, while the default contributes to
-        // the result and needs the call's contextual hint.
         let obj_ty = obj_arg.infer(self, errors);
-        let default = default_arg.map(|arg| (arg.infer_with_hint(self, hint, errors), arg.range()));
-        let name_ty = Lit::Str(attr_name.as_str().into()).to_implicit_type();
+        let name_ty = name_arg.infer(self, errors);
+        let attr_range = name_arg.range();
+        // The attribute is known when the name's type is a string literal, whether the name is
+        // written as one or comes from a `Final` constant or a `Literal` annotation.
+        let attr_ty = match &name_ty {
+            Type::Literal(lit)
+                if let Lit::Str(name) = &lit.value
+                    && matches!(obj_ty, Type::ClassType(_))
+                    && let attr_name = Name::new(name.as_str())
+                    && !Ast::is_mangled_attr(&attr_name) =>
+            {
+                // Hook or descriptor errors make refinement unavailable, but do not invalidate
+                // the call.
+                let lookup_errors = self.error_collector();
+                let attr_ty =
+                    self.attr_infer_for_type(&obj_ty, &attr_name, attr_range, &lookup_errors, None);
+                (lookup_errors.is_empty() && !attr_ty.is_error()).then_some(attr_ty)
+            }
+            _ => None,
+        };
         let mut args = vec![
             CallArg::ty(&obj_ty, obj_arg.range()),
             CallArg::ty(&name_ty, attr_range),
         ];
-        if let Some((ty, range)) = &default {
-            args.push(CallArg::ty(ty, *range));
+        // A default that contributes to the refined result needs the call's contextual hint.
+        // Otherwise it is an ordinary argument, inferred against the overloads' parameters.
+        let default_ty = default_arg
+            .filter(|_| attr_ty.is_some())
+            .map(|arg| arg.infer_with_hint(self, hint, errors));
+        if let Some(arg) = default_arg {
+            args.push(match &default_ty {
+                Some(ty) => CallArg::ty(ty, arg.range()),
+                None => CallArg::Arg(arg),
+            });
         }
         let fallback = self
             .freeform_call_infer(
@@ -242,20 +465,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
             )
             .ty;
-        if !matches!(obj_ty, Type::ClassType(_)) {
-            return fallback;
-        }
-        // Hook or descriptor errors make refinement unavailable, but do not invalidate the call.
-        let lookup_errors = self.error_collector();
-        let attr_ty =
-            self.attr_infer_for_type(&obj_ty, attr_name, attr_range, &lookup_errors, None);
-        if !lookup_errors.is_empty() || attr_ty.is_error() {
-            return fallback;
-        }
-        if let Some((default_ty, _)) = default {
-            self.unions(vec![attr_ty, default_ty])
-        } else {
-            attr_ty
+        match (attr_ty, default_ty) {
+            (Some(attr_ty), Some(default_ty)) => self.unions(vec![attr_ty, default_ty]),
+            (Some(attr_ty), None) => attr_ty,
+            (None, _) => fallback,
         }
     }
 
@@ -856,14 +1069,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                             ));
                                         }
                                         Err(subset_err) => {
-                                            let error_msg = subset_err
-                                                .to_error_msg(self)
+                                            let mut details =
+                                                subset_err.to_error_details(self).into_iter();
+                                            let error_msg = details
+                                                .next()
                                                 .map(|msg| format!(": {msg}"))
                                                 .unwrap_or_default();
                                             unsafe_overlap_errors.push(format!(
                                                 "Attribute `{}` has incompatible types{}",
                                                 field_name, error_msg,
                                             ));
+                                            unsafe_overlap_errors.extend(details);
                                         }
                                     }
                                 }

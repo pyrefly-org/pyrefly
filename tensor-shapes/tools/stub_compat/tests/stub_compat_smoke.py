@@ -112,12 +112,16 @@ class CompatibilityIntegrationTest(unittest.TestCase):
             [(g["name"], g["kind"], g["verdict"]) for g in audits["sample"]["gaps"]],
             [
                 ("former_public", "no-longer-public", "bad"),
-                ("lost", "missing-reexport", "bad"),
-                ("vanished", "missing-name", "bad"),
+                ("lost", "missing-reexport", "missing"),
+                ("vanished", "missing-name", "missing"),
                 ("kept", "missing-wildcard-export", "bad"),
             ],
         )
         self.assertTrue(audits["sample.detail"]["uses_upstream_fallback"])
+        self.assertEqual(
+            audits["sample.detail"]["upstream_fallback_names"],
+            ["former_public", "lost"],
+        )
         self.assertEqual(audits["sample.detail"]["gaps"], [])
 
     def test_module_discovers_callable_and_inherited_members_by_default(self) -> None:
@@ -184,4 +188,57 @@ class CompatibilityIntegrationTest(unittest.TestCase):
                 self.assertEqual(results[f"sample.{name}"]["verdict"], "bad")
         self.assertIn(
             "_api.Child.version", str(results["sample.Child.version"]["witnesses"])
+        )
+
+    def test_partial_shape_module_fallback_is_not_a_missing_export(self) -> None:
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            base, overlay = root / "base", root / "overlay"
+            original, shaped = base / "sample", overlay / "sample-shape-stubs"
+            for package in (original, shaped):
+                package.mkdir(parents=True)
+            (original / "py.typed").touch()
+            (shaped / "py.typed").write_text("partial\n", encoding="utf-8")
+            (original / "__init__.py").write_text(
+                "def forwarded(x: int) -> int: return x\n"
+                "class Wrapper:\n"
+                "    def lost(self) -> int: return 0\n",
+                encoding="utf-8",
+            )
+            (shaped / "__init__.pyi").write_text(
+                "# pyrefly: partial\nclass Wrapper: ...\n", encoding="utf-8"
+            )
+            (original / "legacy.py").write_text(
+                "from typing import Optional\nvanished = 1\n", encoding="utf-8"
+            )
+            (shaped / "legacy.pyi").touch()
+            report = compare(
+                os.environ["STUB_COMPAT_PYREFLY"],
+                (
+                    Environment("3.12", (base,), base),
+                    Environment("3.12", (overlay, base), overlay),
+                ),
+                [],
+                [],
+                root,
+                modules=["sample", "sample.legacy"],
+            )
+        modules = cast(dict[str, ModuleAudit], report["modules"])
+        self.assertEqual(modules["sample"]["gaps"], [])
+        self.assertEqual(
+            modules["sample"]["shared_public_names"], ["Wrapper", "forwarded"]
+        )
+        self.assertEqual(modules["sample"]["upstream_fallback_names"], ["forwarded"])
+        symbols = cast(dict[str, dict[str, object]], report["symbols"])
+        self.assertEqual(symbols["sample.Wrapper.lost"]["verdict"], "bad")
+        self.assertEqual(
+            [
+                (g["name"], g["kind"], g["verdict"])
+                for g in modules["sample.legacy"]["gaps"]
+            ],
+            [
+                ("vanished", "missing-name", "missing"),
+                ("Optional", "missing-wildcard-export", "wildcard-only"),
+                ("vanished", "missing-wildcard-export", "missing"),
+            ],
         )

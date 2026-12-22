@@ -8,6 +8,7 @@
 use std::fmt;
 use std::mem;
 use std::mem::Discriminant;
+use std::sync::Arc;
 
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
@@ -15,6 +16,7 @@ use pyrefly_python::module::Module;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::facet::UnresolvedFacetChain;
 use pyrefly_types::facet::UnresolvedFacetKind;
+use pyrefly_types::type_info::JoinStyle;
 use pyrefly_types::types::Type;
 use pyrefly_util::assert_words;
 use pyrefly_util::display::DisplayWith;
@@ -48,6 +50,7 @@ use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::binding::binding::Binding;
+use crate::binding::binding::BranchInfo;
 use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::polars::PolarsMutationKind;
@@ -94,6 +97,8 @@ pub(crate) enum AtomicNarrowOp {
     NotHasAttr(Name),
     GetAttr(Name, Option<Box<Expr>>),
     NotGetAttr(Name, Option<Box<Expr>>),
+    // In these four ops, the `Type` is the `T` in the call's `TypeGuard[T]` or `TypeIs[T]` return
+    // type. Only the solver creates them, when it resolves a `Call` op.
     TypeGuard(Type, Arguments),
     NotTypeGuard(Type, Arguments),
     TypeIs(Type, Arguments),
@@ -131,6 +136,11 @@ pub(crate) enum AtomicNarrowOp {
     /// operation widens the name again. In a position where the whole test is known to have
     /// passed, such as the body of `if u and (u := str(u)):`, this restores the assigned type.
     WalrusValue(Idx<Key>),
+    /// Intersect with a branch value only when the original guard has a stable value test.
+    GuardedValue {
+        guard: Idx<Key>,
+        value: Idx<Key>,
+    },
     /// Narrowing for sequence pattern matching - confirms the subject is a sequence type
     IsSequence,
     /// Negation of IsSequence - confirms the subject is NOT a sequence type
@@ -139,8 +149,8 @@ pub(crate) enum AtomicNarrowOp {
     IsMapping,
     IsNotMapping,
     /// (func, args) for a function call that may narrow the type of its first argument.
-    Call(Box<Expr>, Arguments),
-    NotCall(Box<Expr>, Arguments),
+    Call(Arc<ExprCall>),
+    NotCall(Arc<ExprCall>),
     /// A narrow op applies to a name; these operations mean we are narrowing to the case
     /// when that name evaluates to a truthy or falsy value.
     IsTruthy,
@@ -166,43 +176,28 @@ pub(crate) enum NarrowOp {
     Atomic(Option<FacetSubject>, AtomicNarrowOp),
     And(Vec<NarrowOp>),
     Or(Vec<NarrowOp>),
+    /// A narrow that a condition stored in a name makes, read where the name's value is a join
+    /// that holds the condition on one of its branches (see `JoinBranchNarrow`).
+    JoinBranch(Box<JoinBranchNarrow>),
 }
 
-impl NarrowOp {
-    /// Narrows of the name itself, without facet subjects or mutation operations.
-    pub(crate) fn is_plain_root(&self) -> bool {
-        match self {
-            Self::Atomic(None, op) => matches!(
-                op,
-                AtomicNarrowOp::Is(_)
-                    | AtomicNarrowOp::IsNot(_)
-                    | AtomicNarrowOp::Eq(_)
-                    | AtomicNarrowOp::NotEq(_)
-                    | AtomicNarrowOp::Gt(_)
-                    | AtomicNarrowOp::Gte(_)
-                    | AtomicNarrowOp::Lt(_)
-                    | AtomicNarrowOp::Lte(_)
-                    | AtomicNarrowOp::NotGt(_)
-                    | AtomicNarrowOp::NotGte(_)
-                    | AtomicNarrowOp::NotLt(_)
-                    | AtomicNarrowOp::NotLte(_)
-                    | AtomicNarrowOp::IsInstance(_, _)
-                    | AtomicNarrowOp::IsNotInstance(_, _)
-                    | AtomicNarrowOp::IsSubclass(_)
-                    | AtomicNarrowOp::IsNotSubclass(_)
-                    | AtomicNarrowOp::TypeEq(_)
-                    | AtomicNarrowOp::TypeNotEq(_)
-                    | AtomicNarrowOp::Call(_, _)
-                    | AtomicNarrowOp::NotCall(_, _)
-                    | AtomicNarrowOp::IsTruthy
-                    | AtomicNarrowOp::IsFalsy
-                    | AtomicNarrowOp::MatchSubjectElement(_, _)
-                    | AtomicNarrowOp::WalrusValue(_)
-                    | AtomicNarrowOp::Placeholder
-            ),
-            Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
-            _ => false,
-        }
+/// The narrow `op` of the condition that the branches of the `Binding::Phi` at `phi` whose values
+/// are `branches` hold, which applies only where one of them is live and no other branch of the
+/// join is, and narrows nothing otherwise.
+#[derive(Clone, Debug)]
+pub(crate) struct JoinBranchNarrow {
+    pub(crate) phi: Idx<Key>,
+    pub(crate) branches: Box<[Idx<Key>]>,
+    pub(crate) op: NarrowOp,
+}
+
+impl JoinBranchNarrow {
+    fn map(&self, f: impl FnOnce(&NarrowOp) -> NarrowOp) -> NarrowOp {
+        NarrowOp::JoinBranch(Box::new(Self {
+            phi: self.phi,
+            branches: self.branches.clone(),
+            op: f(&self.op),
+        }))
     }
 }
 
@@ -293,20 +288,23 @@ impl DisplayWith<Module> for AtomicNarrowOp {
                 write!(f, "MatchSubjectElement({subject:?}, {index})")
             }
             AtomicNarrowOp::WalrusValue(value) => write!(f, "WalrusValue({value:?})"),
+            AtomicNarrowOp::GuardedValue { guard, value } => {
+                write!(f, "GuardedValue({guard:?}, {value:?})")
+            }
             AtomicNarrowOp::IsNotSequence => write!(f, "IsNotSequence"),
             AtomicNarrowOp::IsMapping => write!(f, "IsMapping"),
             AtomicNarrowOp::IsNotMapping => write!(f, "IsNotMapping"),
-            AtomicNarrowOp::Call(expr, arguments) => write!(
+            AtomicNarrowOp::Call(call) => write!(
                 f,
                 "Call({}, {})",
-                expr.display_with(ctx),
-                arguments.display_with(ctx)
+                call.func.display_with(ctx),
+                call.arguments.display_with(ctx)
             ),
-            AtomicNarrowOp::NotCall(expr, arguments) => write!(
+            AtomicNarrowOp::NotCall(call) => write!(
                 f,
                 "NotCall({}, {})",
-                expr.display_with(ctx),
-                arguments.display_with(ctx)
+                call.func.display_with(ctx),
+                call.arguments.display_with(ctx)
             ),
             AtomicNarrowOp::IsTruthy => write!(f, "IsTruthy"),
             AtomicNarrowOp::IsFalsy => write!(f, "IsFalsy"),
@@ -341,6 +339,7 @@ impl DisplayWith<Module> for NarrowOp {
                     commas_iter(|| ops.iter().map(|op| op.display_with(ctx)))
                 )
             }
+            Self::JoinBranch(narrow) => write!(f, "JoinBranch({})", narrow.op.display_with(ctx)),
         }
     }
 }
@@ -418,14 +417,14 @@ impl AtomicNarrowOp {
             Self::IsNotSequence => Some(format!("not isinstance({subject}, Sequence)")),
             Self::IsMapping => Some(format!("isinstance({subject}, Mapping)")),
             Self::IsNotMapping => Some(format!("not isinstance({subject}, Mapping)")),
-            Self::Call(expr, arguments) => {
-                let func = snippet(expr.range())?;
-                let args = snippet(arguments.range()).unwrap_or_default();
+            Self::Call(call) => {
+                let func = snippet(call.func.range())?;
+                let args = snippet(call.arguments.range()).unwrap_or_default();
                 Some(format!("{func}{args}"))
             }
-            Self::NotCall(expr, arguments) => {
-                let func = snippet(expr.range())?;
-                let args = snippet(arguments.range()).unwrap_or_default();
+            Self::NotCall(call) => {
+                let func = snippet(call.func.range())?;
+                let args = snippet(call.arguments.range()).unwrap_or_default();
                 Some(format!("not {func}{args}"))
             }
             Self::IsTruthy => Some(subject.to_owned()),
@@ -450,6 +449,7 @@ impl AtomicNarrowOp {
             Self::Placeholder => None,
             Self::MatchSubjectElement(_, _) => None,
             Self::WalrusValue(_) => None,
+            Self::GuardedValue { .. } => None,
             Self::ClassCoverageGate(_) | Self::ClassCoverageGateNeg(_) => None,
         }
     }
@@ -498,14 +498,15 @@ impl AtomicNarrowOp {
             Self::NotTypeIs(ty, args) => Self::TypeIs(ty.clone(), args.clone()),
             Self::TypeEq(v) => Self::TypeNotEq(v.clone()),
             Self::TypeNotEq(v) => Self::TypeEq(v.clone()),
-            Self::Call(f, args) => Self::NotCall(f.clone(), args.clone()),
-            Self::NotCall(f, args) => Self::Call(f.clone(), args.clone()),
+            Self::Call(call) => Self::NotCall(call.clone()),
+            Self::NotCall(call) => Self::Call(call.clone()),
             Self::IsTruthy => Self::IsFalsy,
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
+            Self::GuardedValue { .. } => Self::Placeholder,
             // Whether the test passed or failed, an evaluated walrus has assigned its value.
             Self::WalrusValue(value) => Self::WalrusValue(*value),
             Self::ClassCoverageGate(ks) => Self::ClassCoverageGateNeg(ks.clone()),
@@ -625,6 +626,7 @@ impl NarrowOp {
                     Some(parts.join(" or "))
                 }
             }
+            Self::JoinBranch(narrow) => narrow.op.as_python_snippet(base_name, snippet),
         }
     }
 
@@ -643,6 +645,7 @@ impl NarrowOp {
             }
             Self::And(ops) => Self::Or(ops.map(|op| op.negate())),
             Self::Or(ops) => Self::And(ops.map(|op| op.negate())),
+            Self::JoinBranch(narrow) => narrow.map(Self::negate),
         }
     }
 
@@ -653,6 +656,7 @@ impl NarrowOp {
         match self {
             Self::Atomic(Some(facet_subject), _) => facet_subject.allow_never_collapse = true,
             Self::Atomic(None, _) => {}
+            Self::JoinBranch(narrow) => narrow.op.set_allow_never_collapse(),
             Self::And(ops) | Self::Or(ops) => {
                 for op in ops.iter_mut() {
                     op.set_allow_never_collapse();
@@ -667,6 +671,7 @@ impl NarrowOp {
         match self {
             Self::Atomic(_, AtomicNarrowOp::Placeholder) => true,
             Self::Atomic(..) => false,
+            Self::JoinBranch(narrow) => narrow.op.is_placeholder(),
             Self::And(ops) => ops.iter().all(Self::is_placeholder),
             Self::Or(ops) => ops.iter().any(Self::is_placeholder),
         }
@@ -760,6 +765,7 @@ impl NarrowOp {
             }
             Self::And(ops) => Self::And(ops.map(|op| op.for_subject(subject))),
             Self::Or(ops) => Self::Or(ops.map(|op| op.for_subject(subject))),
+            Self::JoinBranch(narrow) => narrow.map(|op| op.for_subject(subject)),
         }
     }
 
@@ -830,6 +836,10 @@ impl NarrowOp {
                         .map(|prop| Self::Atomic(prop, op.clone())),
                 },
             },
+            Self::JoinBranch(narrow) => {
+                let op = narrow.op.rebase_onto_subject(subject)?;
+                Some(narrow.map(|_| op))
+            }
             Self::And(ops) => {
                 // Note that for `And`, we drop any operations not relevant to the subject
                 // but keep the remainder.
@@ -862,6 +872,14 @@ impl NarrowOp {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NarrowOps(pub(crate) SmallMap<Name, (NarrowOp, TextRange)>);
+
+/// The names already followed on this path. When choosing a branch of a join, we only
+/// need to know whether the test narrows anything, not what its names stand for.
+#[derive(Clone)]
+enum StoredConditions<'a> {
+    Expand(SmallSet<&'a Name>),
+    Probe(&'a SmallSet<&'a Name>),
+}
 
 impl AtomicNarrowOp {
     /// A key that two ops share exactly when they are the same truthiness test or the same
@@ -914,6 +932,8 @@ impl NarrowOp {
         match self {
             Self::Atomic(None, op) => op.is_same_value_test(test),
             Self::Atomic(Some(_), _) => false,
+            // The branch may not be the only live one, where the op narrows nothing.
+            Self::JoinBranch(_) => false,
             Self::And(ops) => ops.iter().any(|op| op.implies(test)),
             Self::Or(ops) => !ops.is_empty() && ops.iter().all(|op| op.implies(test)),
         }
@@ -1083,7 +1103,7 @@ impl NarrowOps {
             .0
     }
 
-    fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
+    pub(crate) fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
         let existing_op = self.get_or_placeholder(name, range);
         existing_op.and(op)
     }
@@ -1162,23 +1182,49 @@ impl NarrowOps {
             NarrowingSubject::Name(name) => (name, None),
             NarrowingSubject::Facets(name, facets) => (name, Some(facets)),
         };
-        if let Some((existing, _)) = self.0.get_mut(&name) {
-            existing.and(NarrowOp::Atomic(prop, op));
-        } else {
-            self.0.insert(name, (NarrowOp::Atomic(prop, op), range));
+        let op = NarrowOp::Atomic(prop, op);
+        match self.0.entry(name) {
+            Entry::Occupied(mut e) => e.get_mut().0.and(op),
+            Entry::Vacant(e) => {
+                e.insert((op, range));
+            }
+        }
+    }
+
+    pub(crate) fn and_single_narrow_op(
+        &mut self,
+        expr: &Expr,
+        op: AtomicNarrowOp,
+        range: TextRange,
+    ) {
+        self.and_lazy(expr, || op, range);
+    }
+
+    /// Only a walrus can have more than one subject. Don't copy the operands of a
+    /// comparison or call when nothing can be narrowed, or clone the op for one subject.
+    fn and_lazy(&mut self, expr: &Expr, make: impl FnOnce() -> AtomicNarrowOp, range: TextRange) {
+        if let Expr::Name(name) = expr {
+            self.and_atomic_for_subject(NarrowingSubject::Name(name.id.clone()), make(), range);
+            return;
+        }
+        let mut subjects = expr_to_subjects(expr);
+        if let Some(last) = subjects.pop() {
+            let op = make();
+            for subject in subjects {
+                self.and_atomic_for_subject(subject, op.clone(), range);
+            }
+            self.and_atomic_for_subject(last, op, range);
         }
     }
 
     pub(crate) fn from_single_narrow_op(left: &Expr, op: AtomicNarrowOp, range: TextRange) -> Self {
         let mut narrow_ops = Self::new();
-        for subject in expr_to_subjects(left) {
-            narrow_ops.and_atomic_for_subject(subject, op.clone(), range);
-        }
+        narrow_ops.and_single_narrow_op(left, op, range);
         narrow_ops
     }
 
     pub(crate) fn from_expr(builder: &BindingsBuilder, test: Option<&Expr>) -> Self {
-        Self::from_expr_helper(builder, test, SmallSet::new())
+        Self::from_expr_helper(builder, test, StoredConditions::Expand(SmallSet::new()))
     }
 
     /// The narrows of one comparison, `left cmp_op right`: of `left`, or of the argument of a
@@ -1275,7 +1321,7 @@ impl NarrowOps {
     fn from_expr_helper<'a>(
         builder: &BindingsBuilder,
         test: Option<&'a Expr>,
-        mut seen: SmallSet<&'a Name>,
+        seen: StoredConditions<'a>,
     ) -> Self {
         let Some(test) = test else {
             return Self::new();
@@ -1439,21 +1485,16 @@ impl NarrowOps {
                 // This cannot be a TypeGuard/TypeIs function call, since the first argument is a string literal
                 Self::from_single_narrow_op(e, AtomicNarrowOp::IsTruthy, e.range())
             }
-            Expr::Call(
-                test @ ExprCall {
-                    node_index: _,
-                    range_start: _,
-                    func,
-                    arguments: args @ Arguments { args: posargs, .. },
-                },
-            ) if !posargs.is_empty() => {
-                // This may be a function call that narrows the type of its first argument. Record
-                // it as a possible narrowing operation that we'll resolve in the answers phase.
-                Self::from_single_narrow_op(
-                    &posargs[0],
-                    AtomicNarrowOp::Call(Box::new((**func).clone()), args.clone()),
+            Expr::Call(test) if let Some(arg) = test.arguments.args.first() => {
+                // The solver decides whether this call narrows its first argument. Both
+                // outcomes use the same syntax, including all the remaining arguments.
+                let mut ops = Self::new();
+                ops.and_lazy(
+                    arg,
+                    || AtomicNarrowOp::Call(Arc::new(test.clone())),
                     test.range(),
-                )
+                );
+                ops
             }
             Expr::Named(named) => {
                 let mut target_narrow = Self::from_single_narrow_op(
@@ -1496,22 +1537,46 @@ impl NarrowOps {
                 target_narrow
             }
             e @ Expr::Name(name) => {
+                let mut seen = match seen {
+                    StoredConditions::Expand(seen) => seen,
+                    StoredConditions::Probe(seen) if seen.contains(name.id()) => {
+                        return Self::new();
+                    }
+                    // An unseen name always contributes its own truthiness test. Probing its
+                    // definition too would expand the chain twice at every join.
+                    StoredConditions::Probe(_) => {
+                        return Self::from_single_narrow_op(e, AtomicNarrowOp::IsTruthy, e.range());
+                    }
+                };
                 if !seen.insert(name.id()) {
                     Self::new()
                 } else {
-                    // Look up the definition of `name`.
-                    let (original_idx, original_expr) =
+                    // Look up the definition of `name`, or the branch of a join of its values that
+                    // holds a condition (see `JoinBranchNarrow`).
+                    let (original_idx, original_expr, join_branch) =
                         match Self::get_original_binding(builder, name) {
                             Some((idx, Some(Binding::NameAssign(name_assign)))) => {
-                                (Some(idx), Some(&*name_assign.expr))
+                                (Some(idx), Some(&*name_assign.expr), None)
                             }
-                            _ => (None, None),
+                            Some((phi, Some(Binding::Phi(_, branches, _)))) => {
+                                match Self::condition_branches(builder, branches, &seen) {
+                                    Some((holding, idx, expr)) => {
+                                        (Some(idx), Some(expr), Some((phi, holding)))
+                                    }
+                                    None => (None, None, None),
+                                }
+                            }
+                            _ => (None, None, None),
                         };
                     let condition_end =
                         original_expr.map_or(TextSize::default(), |e| e.range().end());
                     let written_after_read =
                         original_idx.and_then(|idx| builder.condition_writes.get(&idx));
-                    let mut ops = Self::from_expr_helper(builder, original_expr, seen);
+                    let mut ops = Self::from_expr_helper(
+                        builder,
+                        original_expr,
+                        StoredConditions::Expand(seen),
+                    );
                     ops.0 = ops
                         .0
                         .into_iter()
@@ -1524,6 +1589,16 @@ impl NarrowOps {
                                 condition_end,
                                 written_after_read.is_some_and(|names| names.contains(&name)),
                             )?;
+                            let op = match &join_branch {
+                                Some((phi, branches)) => {
+                                    NarrowOp::JoinBranch(Box::new(JoinBranchNarrow {
+                                        phi: *phi,
+                                        branches: branches.clone(),
+                                        op,
+                                    }))
+                                }
+                                None => op,
+                            };
                             Some((name, (op, op_range)))
                         })
                         .collect();
@@ -1575,12 +1650,149 @@ impl NarrowOps {
         Some((&comprehension.iter, op))
     }
 
+    /// The values of the branches of a join of a name's values that hold the only stored condition
+    /// among them that narrows, with that condition's binding and expression, if there is one. Two
+    /// assignments of the same test of the same values are one condition, the earlier one: its
+    /// tests hold wherever the later one's do, unless a value changes after it, which makes them
+    /// stale (see `without_stale_tests`).
+    fn condition_branches<'a>(
+        builder: &'a BindingsBuilder,
+        branches: &[BranchInfo],
+        seen: &SmallSet<&'a Name>,
+    ) -> Option<(Box<[Idx<Key>]>, Idx<Key>, &'a Expr)> {
+        #[cfg(test)]
+        if builder.module_info.name().as_str() == "main" {
+            tests::CONDITION_JOINS.set(tests::CONDITION_JOINS.get() + 1);
+        }
+        let mut found: Option<(Idx<Key>, &'a Expr)> = None;
+        let mut holding = Vec::new();
+        for branch in branches {
+            let Some((idx, Some(Binding::NameAssign(name_assign)))) =
+                Self::original_binding(builder, branch.value_key)
+            else {
+                continue;
+            };
+            let expr = &*name_assign.expr;
+            match found {
+                Some((condition, _)) if condition == idx => {}
+                Some((_, earlier)) if Self::same_test(builder, earlier, expr) => {
+                    if expr.range().start() < earlier.range().start() {
+                        found = Some((idx, expr));
+                    }
+                }
+                _ => {
+                    if Self::from_expr_helper(builder, Some(expr), StoredConditions::Probe(seen))
+                        .0
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((idx, expr));
+                }
+            }
+            holding.push(branch.value_key);
+        }
+        let (idx, expr) = found?;
+        Some((holding.into_boxed_slice(), idx, expr))
+    }
+
+    /// Whether two conditions are the same test of the same values: equal expressions that test
+    /// literals and names, combined by comparisons, `and`, `or`, `not` and calls of a name, where
+    /// each name's read finds the same value and narrow in both. An attribute, an item or a call's
+    /// result can change between the two, even where the name it starts from keeps its value and
+    /// narrow, so a test of one is not the same test.
+    fn same_test(builder: &BindingsBuilder, a: &Expr, b: &Expr) -> bool {
+        /// An operand of a test: a literal, a name, or a tuple of them.
+        fn operand<'a>(expr: &'a Expr, names: &mut Vec<&'a ExprName>) -> bool {
+            match expr {
+                Expr::Name(name) => {
+                    names.push(name);
+                    true
+                }
+                Expr::Tuple(x) => x.elts.iter().all(|elt| operand(elt, names)),
+                Expr::UnaryOp(x) => operand(&x.operand, names),
+                e => Ast::is_literal(e),
+            }
+        }
+        fn test<'a>(expr: &'a Expr, names: &mut Vec<&'a ExprName>) -> bool {
+            match expr {
+                Expr::BoolOp(x) => x.values.iter().all(|value| test(value, names)),
+                Expr::UnaryOp(ExprUnaryOp {
+                    op: UnaryOp::Not,
+                    operand,
+                    ..
+                }) => test(operand, names),
+                Expr::Compare(x) => x.operands.iter().all(|other| operand(other, names)),
+                Expr::Call(x) => {
+                    matches!(&*x.func, Expr::Name(_))
+                        && operand(&x.func, names)
+                        && x.arguments.args.iter().all(|arg| operand(arg, names))
+                        && x.arguments
+                            .keywords
+                            .iter()
+                            .all(|keyword| operand(&keyword.value, names))
+                }
+                e => operand(e, names),
+            }
+        }
+        if ComparableExpr::from(a) != ComparableExpr::from(b) {
+            return false;
+        }
+        let (mut in_a, mut in_b) = (Vec::new(), Vec::new());
+        if !test(a, &mut in_a) || !test(b, &mut in_b) {
+            return false;
+        }
+        // The narrows that evaluating either condition makes, for its later operands and for the
+        // code after it, which joins its short-circuit paths again, are the same in both: the
+        // name's narrow from before them is what decides its type.
+        let made_by_a_test = |idx: Idx<Key>| {
+            let range = builder.idx_to_key(idx).range();
+            a.range().contains_range(range) || b.range().contains_range(range)
+        };
+        let before_tests = |mut idx: Idx<Key>| {
+            while made_by_a_test(idx) {
+                match builder.idx_to_binding(idx) {
+                    Some(
+                        Binding::Narrow(base, ..) | Binding::Phi(JoinStyle::NarrowOf(base), ..),
+                    ) => idx = *base,
+                    _ => break,
+                }
+            }
+            idx
+        };
+        in_a.iter().zip(&in_b).all(|(a, b)| {
+            let read = |name: &ExprName| {
+                builder
+                    .keys_at_name_read(ShortIdentifier::expr_name(name))
+                    .map(|(narrowed, value)| (before_tests(narrowed), value))
+            };
+            read(a).is_some() && read(a) == read(b)
+        })
+    }
+
+    /// The binding that defines the value `idx`, through forwards and the gates of the values
+    /// that a join takes only where their paths are live (see `Binding::Gated`).
+    fn original_binding<'a>(
+        builder: &'a BindingsBuilder,
+        mut idx: Idx<Key>,
+    ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
+        loop {
+            match builder.get_original_binding(idx)? {
+                (_, Some(Binding::Gated(x))) => idx = x.1,
+                found => return Some(found),
+            }
+        }
+    }
+
     fn get_original_binding<'a>(
         builder: &'a BindingsBuilder,
         name: &ExprName,
     ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
         let name = ShortIdentifier::expr_name(name);
-        builder.get_original_binding(builder.value_idx_at_name_read(name)?)
+        Self::original_binding(builder, builder.value_idx_at_name_read(name)?)
     }
 
     /// `op`, a narrow of `name` that a stored condition made, with each test that may no longer
@@ -1623,6 +1835,15 @@ impl NarrowOps {
         match op {
             NarrowOp::And(ops) => without_stale_subtests(ops).map(NarrowOp::And),
             NarrowOp::Or(ops) => without_stale_subtests(ops).map(NarrowOp::Or),
+            NarrowOp::JoinBranch(narrow) => Self::without_stale_tests(
+                builder,
+                name,
+                narrow.op.clone(),
+                op_range,
+                condition_end,
+                written_in_condition,
+            )
+            .map(|op| narrow.map(|_| op)),
             // Writing or deleting an attribute of `name` binds `name` again, which the check sees,
             // but deleting an item does not, so a facet is checked only if it is a chain of
             // attributes.
@@ -1921,4 +2142,58 @@ pub(crate) fn expr_to_subjects(expr: &Expr) -> Vec<NarrowingSubject> {
     let mut res = Vec::new();
     f(expr, &mut res);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fmt::Write;
+
+    use pyrefly_util::thread_pool::ThreadCount;
+
+    use crate::test::util::TestEnv;
+    use crate::test::util::testcase_for_macro;
+
+    thread_local! {
+        pub(super) static CONDITION_JOINS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn test_stored_condition_chain() -> anyhow::Result<()> {
+        let mut source = String::from(
+            r#"
+from typing import assert_type
+
+class Lock:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> None: ...
+
+def g() -> None: ...
+
+def f(x: int | None) -> None:
+    b0 = x is not None
+"#,
+        );
+        let depth = 8;
+        for i in 0..depth {
+            let assign = format!("b{} = not b{i}", i + 1);
+            writeln!(
+                source,
+                "    {assign}\n    with Lock():\n        g()\n        {assign}"
+            )?;
+        }
+        writeln!(
+            source,
+            "    if b{depth}:\n        assert_type(x, int)\n    else:\n        assert_type(x, None)"
+        )?;
+        CONDITION_JOINS.set(0);
+        testcase_for_macro(
+            TestEnv::new().with_thread_count(ThreadCount::Inline),
+            &source,
+            file!(),
+            line!(),
+        )?;
+        assert_eq!(CONDITION_JOINS.get(), depth);
+        Ok(())
+    }
 }

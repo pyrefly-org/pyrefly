@@ -19,6 +19,7 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
@@ -94,6 +95,7 @@ use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::table::TableKeyed;
+use crate::binding::use_def::DefUseIndex;
 use crate::dispatch_anyidx;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
@@ -467,6 +469,8 @@ pub(crate) struct Answers {
     lambda_param_types: CachePadded<Mutex<SmallMap<LambdaParamId, Type>>>,
     /// Validated costs refer only to published raw rows in this exact module and answer epoch.
     tuple_alias_costs: Mutex<SmallMap<TypeAliasIndex, TupleAliasCost>>,
+    /// The uses of each definition of the module, built when an IDE request first asks for them.
+    def_use_index: OnceLock<DefUseIndex>,
 }
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1484,6 +1488,21 @@ pub(crate) trait LookupAnswer: Sized {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>;
 
+    /// Like `get`, and also the calculation of `k` in `module`, so that a caller that asks whether
+    /// the calculation is active looks the module and the key up once. The calculation is `None`
+    /// if the module's answers have been evicted.
+    fn get_with_calc_id<'answer, K: Solve<Self> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+        stack: &'answer ThreadState,
+        answer_scope: &'answer AnswerScope,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
+    where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
+        BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>;
+
     /// Drive a cross-module iteration member by calling `get_idx` in the
     /// target module's context.
     ///
@@ -1528,12 +1547,6 @@ pub(crate) trait LookupAnswer: Sized {
     fn answers_in_module(&self, _calc_id: &CalcId) -> Option<Arc<Answers>> {
         None
     }
-
-    /// The calculation of `k` in `module`: the module's handle and the index of `k`'s binding
-    /// there. `None` if the module's bindings are unavailable or have no binding for `k`.
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
-    where
-        BindingTable: TableKeyed<K, Value = BindingEntry<K>>;
 
     /// Look up the class fields for a class, which may be defined in another
     /// module. The fields are populated during the binding phase and can be
@@ -1623,6 +1636,7 @@ impl Answers {
             trace,
             lambda_param_types: CachePadded::new(Mutex::new(SmallMap::new())),
             tuple_alias_costs: Mutex::new(SmallMap::new()),
+            def_use_index: OnceLock::new(),
         }
     }
 
@@ -1648,6 +1662,12 @@ impl Answers {
 
     pub(crate) fn bindings(&self) -> &Bindings {
         &self.bindings
+    }
+
+    /// The uses of each definition of the module (see `DefUseIndex`), built on the first call.
+    pub(crate) fn def_use_index(&self) -> &DefUseIndex {
+        self.def_use_index
+            .get_or_init(|| self.bindings.def_use_index())
     }
 
     fn answer_slot<K: Keyed>(&self, idx: Idx<K>) -> &AnswerSlot<K::Answer>
@@ -1804,9 +1824,13 @@ impl Answers {
                 // No point doing anything here.
                 return;
             }
+            // One scope serves every key, cleared between them: a new scope per key costs an
+            // allocation and the zeroing of its inline storage.
+            let mut answer_scope = AnswerScope::new();
             for idx in answers.bindings().keys::<K>() {
-                let answer_scope = AnswerScope::new();
+                debug_assert!(answer_scope.is_empty());
                 answers.for_answer_scope(&answer_scope).get_idx(idx);
+                answer_scope.clear();
             }
         }
         let recurser = &VarRecurser::new();
@@ -1858,11 +1882,12 @@ impl Answers {
         }
         if let Some(index) = &self.index {
             let mut index = index.lock();
+            let mut walk = bindings.use_def();
             // Retain export occurrences so unopened reverse dependencies need no AST or answers.
             for entry in bindings.dunder_all_entries() {
                 if let Some(key) = bindings.dunder_all_binding(&entry.id)
                     && let Some(IntermediateDefinition::NamedImport(_, module, name, alias)) =
-                        key_to_intermediate_definition(bindings, bindings.key_to_idx(key))
+                        key_to_intermediate_definition(&mut walk, bindings.key_to_idx(key))
                     && !matches!(alias, ImportAlias::Renamed(_))
                 {
                     index
@@ -1890,7 +1915,7 @@ impl Answers {
                 );
             for (idx, reference_range) in references {
                 let (imported_module_name, imported_name) =
-                    match key_to_intermediate_definition(bindings, idx) {
+                    match key_to_intermediate_definition(&mut walk, idx) {
                         None => continue,
                         Some(IntermediateDefinition::Local(_)) => continue,
                         Some(IntermediateDefinition::Module(..)) => continue,

@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use pyrefly_config::error_kind::ErrorKind;
-use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModuleStyle;
@@ -33,6 +32,7 @@ use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::module::ModuleType;
 use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::special_form::SpecialForm;
 use pyrefly_types::type_level_dsl::BroadcastRankPromotion;
 use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
@@ -43,6 +43,7 @@ use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::CalleeKind;
 use pyrefly_types::types::Forall;
 use pyrefly_types::types::Forallable;
+use pyrefly_types::types::NeverStyle;
 use pyrefly_types::types::Overload;
 use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::TArgs;
@@ -79,6 +80,7 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
 use crate::alt::class::dataclass::ReplaceKind;
@@ -97,6 +99,7 @@ use crate::error::collector::ModuleDiagnostics;
 use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
+use crate::solver::solver::ArgumentKey;
 use crate::solver::solver::OverloadTable;
 use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::TypeVarSpecializationError;
@@ -169,6 +172,8 @@ pub(crate) enum CallTarget {
     Intersect(Vec1<IntersectionCallTarget>),
     /// Any, as a call target.
     Any(AnyStyle),
+    /// Never, as a call target. Like `Any`, it accepts every argument, but the call is `Never`.
+    Never(NeverStyle),
 }
 
 /// One callable view and the return identities justified by its constructor.
@@ -311,9 +316,9 @@ impl ConstructedInstance {
         [&self.errors, &self.arg_errors, &self.return_errors]
     }
 
-    /// A hint match requires successful specialization and argument checks.
-    fn is_match(&self) -> bool {
-        self.matched_hint
+    /// Every alternative must check successfully, and satisfy a hint if one was supplied.
+    fn is_match(&self, require_hint: bool) -> bool {
+        (!require_hint || self.matched_hint)
             && self.specialization_errors.is_none()
             && !self.errors.has_hard()
             && !self.arg_errors.has_hard()
@@ -379,17 +384,8 @@ impl CallSpeculation {
         match expr {
             Expr::Lambda(lambda) => {
                 self.contextual_ranges.push(expr.range());
-                if let Some(parameters) = &lambda.parameters {
-                    self.lambda_params.extend(
-                        parameters
-                            .iter_non_variadic_params()
-                            .map(|param| answers.bindings().get_lambda_param_id(param.name())),
-                    );
-                    for param in parameters.vararg.iter().chain(parameters.kwarg.iter()) {
-                        self.lambda_params
-                            .push(answers.bindings().get_lambda_param_id(&param.name));
-                    }
-                }
+                self.lambda_params
+                    .extend(answers.bindings().lambda_param_ids(lambda));
             }
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
                 self.contextual_ranges.push(expr.range());
@@ -452,7 +448,7 @@ fn select_constructor_hint(
     let mut fallback = None;
     for hint in hints {
         let result = attempt(args, keywords, Some(hint));
-        if result.value.is_match() {
+        if result.value.is_match(true) {
             return result;
         }
         if !result.value.errors.has_hard() && fallback.is_none() {
@@ -1036,6 +1032,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             Type::Any(style) => CallTargetLookup::Ok(Box::new(CallTarget::Any(style))),
+            Type::Never(style) => CallTargetLookup::Ok(Box::new(CallTarget::Never(style))),
             Type::TypeAlias(ta) => {
                 let body = self.get_type_alias(&ta).as_value(self.stdlib);
                 match body {
@@ -1451,12 +1448,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn add_return_type_resolution_errors(
         &self,
-        errors_to_add: impl IntoIterator<Item = ShapeDslDiagnostic>,
+        errors_to_add: impl IntoIterator<Item = ReturnTypeResolutionError>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         for diagnostic in errors_to_add.into_iter().unique() {
+            let diagnostic = match diagnostic {
+                ReturnTypeResolutionError::TypeLookup(error) => {
+                    self.report_type_lookup_error(&error, range, errors);
+                    continue;
+                }
+                ReturnTypeResolutionError::Shape(diagnostic) => diagnostic,
+            };
             match diagnostic {
                 ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { message }) => {
                     self.error_with_context(
@@ -1520,14 +1524,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Selects a complete match without publishing rejected inference effects or diagnostics.
-    /// Each argument expansion must match some hint member; otherwise retain the original fallback.
-    /// Hints wider than `MAX_HINT_WIDTH` are ignored.
+    /// Every expansion must construct successfully and, when hints are present, match a hint member.
+    /// Otherwise retain the original fallback. Hints wider than `MAX_HINT_WIDTH` are ignored.
     fn construct_with_hint(
         &self,
         targs: &TArgs,
         args: &[CallArg],
         keywords: &[CallKeyword],
         hint: Option<HintRef>,
+        distribute_without_hint: bool,
         construct: impl Fn(
             &AnswersSolver<Ans>,
             &[CallArg],
@@ -1535,10 +1540,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Option<&Type>,
         ) -> ConstructedInstance,
     ) -> ConstructedInstance {
-        let Some(hint) = hint.filter(|hint| hint.types().len() <= MAX_HINT_WIDTH) else {
+        let hints = hint
+            .filter(|hint| hint.types().len() <= MAX_HINT_WIDTH)
+            .map_or(&[][..], |hint| hint.types());
+        if hints.is_empty() && (!distribute_without_hint || self.in_constructor_probe()) {
             return construct(self, args, keywords, None);
-        };
-        if let [hint] = hint.types() {
+        }
+        if let [hint] = hints {
             let result = construct(self, args, keywords, Some(hint));
             return if !result.errors.has_hard() {
                 result
@@ -1550,7 +1558,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self,
             args,
             keywords,
-            targs.as_slice().iter().chain(hint.types()).cloned(),
+            targs.as_slice().iter().chain(hints).cloned(),
         );
         let solver = self.for_constructor_probe();
         let attempt = |args: &[CallArg], keywords: &[CallKeyword], hint: Option<&Type>| {
@@ -1560,13 +1568,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 result
             })
         };
-        let unexpanded = select_constructor_hint(args, keywords, hint.types(), &attempt);
+        let unexpanded = select_constructor_hint(args, keywords, hints, &attempt);
         // Nested probes retain ordinary hint selection without recursively distributing inputs.
-        if unexpanded.value.is_match() || self.in_constructor_probe() {
+        if unexpanded.value.is_match(!hints.is_empty()) || self.in_constructor_probe() {
             return unexpanded.commit(self);
         }
         solver
-            .distribute_constructor(&call, args, keywords, hint.types(), &construct)
+            .distribute_constructor(&call, args, keywords, hints, &construct)
             .unwrap_or_else(|| unexpanded.commit(self))
     }
 
@@ -1659,7 +1667,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .iter()
                 .map(|(args, keywords)| {
                     let probe = select_constructor_hint(args, keywords, hints, &attempt);
-                    probe.value.is_match().then_some(probe)
+                    probe.value.is_match(!hints.is_empty()).then_some(probe)
                 })
                 .collect::<Option<Vec<_>>>()
         };
@@ -1775,11 +1783,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let prepared = ConstructorArguments::new(hint);
         let (args, keywords) = prepared.prepare(args, keywords);
 
+        // An IntVar is one dimension, so distinct union arms need separate instances.
+        let distribute_without_hint = constructor_kind == ConstructorKind::BareClassName
+            && cls
+                .targs()
+                .tparams()
+                .iter()
+                .any(|q| q.kind() == QuantifiedKind::IntVar);
         self.construct_with_hint(
             cls.targs(),
             &args,
             &keywords,
             hint,
+            distribute_without_hint,
             |solver, args, keywords, hint| {
                 solver.construct_class_inner(
                     cls.clone(),
@@ -1988,7 +2004,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // An implicit `Any` that comes from a type variable declared as the return of
                 // `__new__` stands for that annotation, not for a missing one.
                 let keeps_constructed_class = match &ret {
-                    Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => true,
+                    Type::Any(style) if style.is_error() => true,
                     Type::Any(AnyStyle::Implicit) => !new_method
                         .toplevel_callable_signatures()
                         .any(|(signature, _)| matches!(signature.ret, Type::Quantified(_))),
@@ -2080,32 +2096,34 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.record_resolved_trace(arguments_range, &init_method);
             }
         }
+        // When no constructor method checked the arguments, the constructor is unknown (for
+        // example, it is inherited from an `Any` base), so the arguments are inferred as for a
+        // call to `Any`, which reports errors inside them and records their types.
+        let constructor_argmap = constructor_argmap.unwrap_or_else(|| {
+            self.call_infer_with_callee_range(
+                CallTarget::Any(AnyStyle::Implicit),
+                args,
+                keywords,
+                arguments_range,
+                None,
+                &arg_errors,
+                &errors,
+                &return_errors,
+                context,
+                None,
+                None,
+            )
+            .argmap
+        });
         if class_metadata.is_pydantic_model()
             && let Some(dataclass) = class_metadata.dataclass_metadata()
         {
-            // Without a checked constructor call, an erased initializer needs one gradual pass.
-            let argmap = constructor_argmap.get_or_insert_with(|| {
-                self.call_infer(
-                    CallTarget::Callable(TargetWithTParams(
-                        None,
-                        Callable::list(ParamList::everything(), self.heap.mk_none()),
-                    )),
-                    args,
-                    keywords,
-                    arguments_range,
-                    &self.error_swallower(),
-                    None,
-                    None,
-                    None,
-                )
-                .argmap
-            });
             self.check_pydantic_argument_constraints(
                 cls.class_object(),
                 dataclass,
                 args,
                 keywords,
-                argmap,
+                &constructor_argmap,
                 &errors,
             );
         }
@@ -2128,9 +2146,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         // Build an instance per solution to preserve correlations between its type arguments.
         let result = if let Some(ctor_table) = ctor_table {
-            self.finish_return(&ctor_table, result).0
+            let (ty, late_errors) = self.finish_return(&ctor_table, result, arguments_range);
+            // This second return pass substitutes the constructor's final class arguments.
+            // Shape diagnostics retain their existing reporting policy.
+            self.add_return_type_resolution_errors(
+                late_errors
+                    .into_iter()
+                    .filter(|error| matches!(error, ReturnTypeResolutionError::TypeLookup(_))),
+                arguments_range,
+                &return_errors,
+                context,
+            );
+            ty
         } else {
-            self.solver().expand(result, self)
+            let mut ty = self.solver().expand(result, self);
+            if ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_))) {
+                self.prepare_type_lookups(&mut ty);
+                for error in self.normalize_type_lookups(&mut ty, arguments_range) {
+                    self.report_type_lookup_error(&error, arguments_range, &return_errors);
+                }
+            }
+            ty
         };
         // Normalize builtins.tuple instances to structural Type::Tuple so downstream
         // match arms (concat, unpacking, except, etc.) handle them directly.
@@ -2182,6 +2218,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             &args,
             &keywords,
             hint,
+            false,
             |solver, args, keywords, hint| {
                 solver.construct_typed_dict_inner(
                     typed_dict.clone(),
@@ -2370,6 +2407,58 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ),
             );
         }
+    }
+
+    /// Infers the arguments of a call to a callee that accepts every argument, such as `Any` or
+    /// `Never`. Splat shapes are still validated, but no argument-quality policy applies. Each
+    /// non-splat argument is recorded against an `Any` parameter of the given style.
+    fn infer_args_without_signature(
+        &self,
+        style: AnyStyle,
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+        errors: &ErrorCollector,
+        call_errors: &ErrorCollector,
+        context: Option<&dyn Fn() -> ErrorContext>,
+    ) -> ArgMap {
+        let mut argmap = ArgMap::new();
+        for (index, arg) in args.iter().enumerate() {
+            match arg {
+                CallArg::Arg(value) => {
+                    let ty = value.infer(self, errors);
+                    argmap.insert(
+                        ArgumentKey::Positional(index),
+                        Type::Any(style),
+                        None,
+                        Some(ty),
+                    );
+                }
+                CallArg::Star(value, range) => {
+                    let ty = value.infer(self, errors);
+                    self.iterate(&ty, *range, errors, None);
+                }
+            }
+        }
+        for (index, keyword) in keywords.iter().enumerate() {
+            let ty = keyword.value.infer(self, errors);
+            if keyword.arg.is_some() {
+                argmap.insert(
+                    ArgumentKey::Keyword(index),
+                    Type::Any(style),
+                    None,
+                    Some(ty),
+                );
+            } else {
+                self.unpack_keyword_argument(
+                    &ty,
+                    keyword.value.range(),
+                    call_errors,
+                    context,
+                    None,
+                );
+            }
+        }
+        argmap
     }
 
     pub(crate) fn call_infer_with_callee_range(
@@ -2800,31 +2889,34 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ctor_targs,
             ),
             CallTarget::Any(style) => {
-                // Any callees validate splat shape without applying argument-quality policy.
-                for arg in args {
-                    match arg {
-                        CallArg::Arg(value) => {
-                            value.infer(self, errors);
-                        }
-                        CallArg::Star(value, range) => {
-                            let ty = value.infer(self, errors);
-                            self.iterate(&ty, *range, errors, None);
-                        }
-                    }
+                let argmap = self.infer_args_without_signature(
+                    style,
+                    args,
+                    keywords,
+                    errors,
+                    call_errors,
+                    context,
+                );
+                CallOutcome {
+                    ty: Type::Any(style),
+                    overload_table: OverloadTable::default(),
+                    argmap,
                 }
-                for keyword in keywords {
-                    let ty = keyword.value.infer(self, errors);
-                    if keyword.arg.is_none() {
-                        self.unpack_keyword_argument(
-                            &ty,
-                            keyword.value.range(),
-                            call_errors,
-                            context,
-                            None,
-                        );
-                    }
+            }
+            CallTarget::Never(style) => {
+                let argmap = self.infer_args_without_signature(
+                    AnyStyle::Implicit,
+                    args,
+                    keywords,
+                    errors,
+                    call_errors,
+                    context,
+                );
+                CallOutcome {
+                    ty: Type::Never(style),
+                    overload_table: OverloadTable::default(),
+                    argmap,
                 }
-                CallOutcome::of_ty(Type::Any(style))
             }
         };
         let CallOutcome {
@@ -3288,6 +3380,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     res_no_hint,
                 )
             };
+        let (mut ty, specialization_errors, return_type_errors, argmap, _, overload_table) =
+            chosen_res;
+        if let Type::ClassType(cls) = &mut ty
+            && is_nn_sequential(cls)
+            && !chosen_call_errors.has_hard()
+            && specialization_errors.is_empty()
+        {
+            self.refine_nn_sequential_concatenation(
+                callable_name,
+                &argmap,
+                cls,
+                arguments_range,
+                return_errors,
+            );
+        }
         call_errors.extend(chosen_call_errors);
         arg_errors.extend(chosen_arg_errors);
         if let Some(targs) = ctor_targs
@@ -3295,7 +3402,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             *targs = chosen_targs;
         }
-        let (ty, specialization_errors, return_type_errors, argmap, _, overload_table) = chosen_res;
         self.add_specialization_errors(
             specialization_errors,
             Some(&argmap),
@@ -3769,7 +3875,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.expand_mut(&mut callee.ty);
         let django_call = self.django_call(&callee.ty);
         let call = CallWithTypes::new();
-        let (args, kws) = if callee.ty.is_union() || django_call.is_some() {
+        let (mut args, kws) = if callee.ty.is_union() || django_call.is_some() {
             // If we have a union we will distribute over it, and end up duplicating each function call.
             (
                 callee
@@ -3814,7 +3920,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             self.check_unittest_mock_patch_target(&callee.ty, &callee.expr.arguments, errors);
 
-            let result = self.distribute_over_union(&callee.ty, |ty| {
+            let result = self.distribute_over_union_or_never(&callee.ty, |ty| {
                 // NotImplemented is a singleton constant, not a callable class.
                 if matches!(ty, Type::ClassType(cls) if cls.is(KnownClass::NotImplementedType) || cls.is(KnownClass::TypesNotImplementedType))
                 {
@@ -3993,14 +4099,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 Some(CalleeKind::Function(FunctionKind::Def(func)))
                     if func.has_toplevel_qname(self, "builtins", "getattr")
-                        && callee.expr.arguments.keywords.is_empty()
-                        && let Some(Expr::StringLiteral(attr_literal)) = callee.expr.arguments.args.get(1)
-                        && let attr_name = Name::new(attr_literal.value.to_string())
-                        && !Ast::is_mangled_attr(&attr_name) =>
+                        && callee.expr.arguments.keywords.is_empty() =>
                 {
-                    let (obj, default) = match args.as_slice() {
-                        [CallArg::Arg(obj), CallArg::Arg(_)] => (*obj, None),
-                        [CallArg::Arg(obj), CallArg::Arg(_), CallArg::Arg(default)] => (*obj, Some(*default)),
+                    let (obj, name, default) = match args.as_slice() {
+                        [CallArg::Arg(obj), CallArg::Arg(name)] => (*obj, *name, None),
+                        [CallArg::Arg(obj), CallArg::Arg(name), CallArg::Arg(default)] => (*obj, *name, Some(*default)),
                         _ => return self.freeform_call_infer(
                             ty.clone(), &args, &kws, callee.expr.func.range(),
                             callee.expr.arguments.range(), hint, errors,
@@ -4008,8 +4111,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     };
                     self.call_getattr(
                         obj,
-                        &attr_name,
-                        attr_literal.range(),
+                        name,
                         default,
                         ty.clone(),
                         callee.expr.func.range(),
@@ -4103,13 +4205,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     while let Expr::Named(named) = callee_func {
                         callee_func = &named.value;
                     }
-                    let target = self.resolve_call_target_or_error(
+                    let mut target = self.resolve_call_target_or_error(
                         ty.clone(),
                         CallStyle::FreeForm,
                         callee_func.range(),
                         errors,
                         None,
                     );
+                    if let CallTarget::Function(TargetWithTParams(_, func)) = &mut target {
+                        self.specialize_struct_signature(func, &mut args, &call, errors);
+                    }
                     // Match check_for_deprecated_call's function reference check: each
                     // branch reports it at its own range. Property and `__call__`
                     // deprecations still need call-site checks, and call inference

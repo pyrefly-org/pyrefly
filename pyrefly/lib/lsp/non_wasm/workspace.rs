@@ -162,7 +162,10 @@ impl ConfigConfigurer for WorkspaceConfigConfigurer {
                     && config.interpreters.is_empty()
                     && !config.interpreters.skip_interpreter_query
                 {
-                    let (env, query_error) = PythonEnvironment::get_interpreter_env(&interpreter);
+                    let (env, query_error) = PythonEnvironment::get_interpreter_env(
+                    &interpreter,
+                    config.interpreters.environment_discovery(),
+                );
                     if let Some(error) = query_error {
                         error!("{error}");
                     }
@@ -174,17 +177,14 @@ impl ConfigConfigurer for WorkspaceConfigConfigurer {
                     config.python_environment.override_empty(env);
                     // skip interpreter query because we already have the interpreter from the workspace
                     config.interpreters.skip_interpreter_query = true;
+                    config.interpreters.run_python_for_environment = false;
                 }
             })
         };
 
-        // we print the errors here instead of returning them since
-        // it gives the most immediate feedback for config loading errors
-        for error in errors
-            .drain(..)
-            .chain(config.configure_at(root))
-            .chain(config.bundled_typeshed_version_warning())
-        {
+        errors.extend(config.configure_at(root));
+        errors.extend(config.bundled_typeshed_version_warning());
+        for error in &errors {
             error.print();
         }
         let config = ArcId::new(config);

@@ -77,8 +77,11 @@ use crate::alt::solve::AliasExpansionBudget;
 use crate::alt::types::class_metadata::ProtocolMetadata;
 use crate::solver::shape::has_int_tuple_bound;
 use crate::solver::shape::type_as_intvar_solution;
+use crate::solver::solver::AdditionalKeywordSource;
+use crate::solver::solver::AdditionalKeywordsError;
 use crate::solver::solver::ArgumentSide;
 use crate::solver::solver::CallableSubsetError;
+use crate::solver::solver::KeywordAlreadyPositionalError;
 use crate::solver::solver::MatchedArgument;
 use crate::solver::solver::OpenTypedDictSubsetError;
 use crate::solver::solver::OverloadInputOverlap;
@@ -88,6 +91,7 @@ use crate::solver::solver::Subset;
 use crate::solver::solver::SubsetCacheEntry;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::SubsetWithSnapshotResult;
+use crate::solver::solver::TypedDictKeywordBindingError;
 use crate::solver::solver::TypedDictSubsetError;
 
 /// Extract a `TypeAliasData` reference from a `Type` that wraps one,
@@ -924,6 +928,19 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                         SubsetError::CallableMissingPositionalParameters(missing),
                     ));
                 }
+                (
+                    Some(
+                        Param::Pos(name, _, Required::Required)
+                        | Param::KwOnly(name, _, Required::Required),
+                    ),
+                    None,
+                ) => {
+                    return Err(lists.error_at(
+                        l_arg,
+                        None,
+                        SubsetError::CallableRequiredNamedParameter(name.clone()),
+                    ));
+                }
                 _ => return Err(lists.error_at(l_arg, u_arg, SubsetError::Other)),
             }
         }
@@ -1029,59 +1046,65 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 .map_err(|e| lists.error_at(l_kwargs_param, u_kwargs_param, e))?,
             // The gradual `**kwargs` of `u` stands for any remaining keyword parameters of `l`.
             (None, Some(_)) if !u_gradual => {
-                let error = match u_kwargs_param {
-                    Some(Param::Kwargs(_, Type::Unpack(u_inner, UnpackKind::Kwargs)))
-                        if l_kwargs_param.is_none()
-                            && let Type::ClassType(u_typed_dict) = &**u_inner =>
-                    {
-                        SubsetError::OpenTypedDictKwargs(
-                            u_typed_dict.name(&self.type_order).clone(),
+                let closed_typed_dict = Self::kwargs_typed_dict(l_kwargs_param)
+                    .filter(|typed_dict| {
+                        matches!(
+                            self.type_order.typed_dict_extra_items(typed_dict),
+                            ExtraItems::Closed
                         )
-                    }
-                    _ => SubsetError::Other,
-                };
+                    })
+                    .map(|typed_dict| typed_dict.name(&self.type_order).clone());
+                let error =
+                    SubsetError::CallableAdditionalKeywords(Box::new(AdditionalKeywordsError {
+                        source: self.additional_keyword_source(u_kwargs_param),
+                        closed_typed_dict,
+                    }));
                 return Err(lists.error_at(l_kwargs_param, u_kwargs_param, error));
             }
             _ => {}
         }
-        // These parameters from `u` may be passed by name or position. We matched the positional
-        // case with *args from `l` already; now we check that they can be passed by name.
+        let mut check_keyword =
+            |this: &mut Self, name: &Name, u_ty: &Type, u_required: bool, u_param: &Param| {
+                if l_positional_names.contains(name) {
+                    return Err(lists.error_at(
+                        None,
+                        Some(u_param),
+                        SubsetError::CallableKeywordAlreadyPositional(Box::new(
+                            KeywordAlreadyPositionalError {
+                                keyword: name.clone(),
+                                additional_keyword_source: None,
+                            },
+                        )),
+                    ));
+                }
+                if let Some((l_ty, l_required, l_param)) = l_keywords.remove(name) {
+                    if !u_required && l_required {
+                        return Err(lists.error_at(
+                            Some(l_param),
+                            Some(u_param),
+                            SubsetError::CallableRequiredNamedParameter(name.clone()),
+                        ));
+                    }
+                    compare(this, u_ty, &l_ty)
+                        .map_err(|e| lists.error_at(Some(l_param), Some(u_param), e))
+                } else if let Some(l_ty) = l_explicit_kwargs {
+                    compare(this, u_ty, l_ty)
+                        .map_err(|e| lists.error_at(l_kwargs_param, Some(u_param), e))
+                } else {
+                    Err(lists.error_at(
+                        None,
+                        Some(u_param),
+                        SubsetError::CallableUnexpectedKeyword(name.clone()),
+                    ))
+                }
+            };
+        // These parameters from `u` can be supplied positionally via `l`'s *args. In that case
+        // no keyword is supplied, so a corresponding keyword parameter in `l` must be optional.
         for (name, u_ty, u_param) in u_param_matched_with_l_varargs {
-            if l_positional_names.contains(name) {
-                return Err(lists.error_at(None, Some(u_param), SubsetError::Other));
-            }
-            if let Some((l_ty, l_req, l_param)) = l_keywords.remove(name) {
-                // Matched kw-only param from `l` must be optional, since the argument will not be
-                // present if passed positionally.
-                if l_req {
-                    return Err(lists.error_at(Some(l_param), Some(u_param), SubsetError::Other));
-                }
-                compare(self, u_ty, &l_ty)
-                    .map_err(|e| lists.error_at(Some(l_param), Some(u_param), e))?;
-            } else if let Some(l_ty) = l_explicit_kwargs {
-                compare(self, u_ty, l_ty)
-                    .map_err(|e| lists.error_at(l_kwargs_param, Some(u_param), e))?;
-            } else {
-                return Err(lists.error_at(None, Some(u_param), SubsetError::Other));
-            }
+            check_keyword(self, name, u_ty, false, u_param)?;
         }
-        // Handle keyword-only args
-        for (name, (u_ty, u_req, u_param)) in u_keywords.iter() {
-            if l_positional_names.contains(name) {
-                return Err(lists.error_at(None, Some(u_param), SubsetError::Other));
-            }
-            if let Some((l_ty, l_req, l_param)) = l_keywords.remove(name) {
-                if !*u_req && l_req {
-                    return Err(lists.error_at(Some(l_param), Some(u_param), SubsetError::Other));
-                }
-                compare(self, u_ty, &l_ty)
-                    .map_err(|e| lists.error_at(Some(l_param), Some(u_param), e))?;
-            } else if let Some(l_ty) = l_explicit_kwargs {
-                compare(self, u_ty, l_ty)
-                    .map_err(|e| lists.error_at(l_kwargs_param, Some(u_param), e))?;
-            } else {
-                return Err(lists.error_at(None, Some(u_param), SubsetError::Other));
-            }
+        for (name, (u_ty, u_required, u_param)) in u_keywords.iter() {
+            check_keyword(self, name, u_ty, *u_required, u_param)?;
         }
         if !u_gradual
             && let Some(u_ty) = u_kwargs
@@ -1101,33 +1124,92 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     })
                     .collect::<SmallSet<_>>();
                 // Named upper positionals are excluded from **kwargs; positional-only names are not.
-                if l_positional_names
+                if let Some(keyword) = l_positional_names
                     .iter()
-                    .any(|name| !u_positional_names.contains(name))
+                    .filter(|name| !u_positional_names.contains(*name))
+                    .min()
                 {
-                    return Err(lists.error_at(None, u_kwargs_param, SubsetError::Other));
+                    return Err(lists.error_at(
+                        None,
+                        u_kwargs_param,
+                        SubsetError::CallableKeywordAlreadyPositional(Box::new(
+                            KeywordAlreadyPositionalError {
+                                keyword: keyword.clone(),
+                                additional_keyword_source: Some(
+                                    self.additional_keyword_source(u_kwargs_param),
+                                ),
+                            },
+                        )),
+                    ));
                 }
             }
             // Named upper keywords have already matched and removed their lower entries.
-            for (_, (l_ty, _, l_param)) in l_keywords
+            for (name, (l_ty, _, l_param)) in l_keywords
                 .iter()
                 .sorted_by_key(|(name, (_, _, param))| (ptr::from_ref(*param), *name))
             {
-                compare(self, u_ty, l_ty)
-                    .map_err(|e| lists.error_at(Some(l_param), u_kwargs_param, e))?;
+                compare(self, u_ty, l_ty).map_err(|cause| {
+                    let error = if let Some(typed_dict) = Self::kwargs_typed_dict(u_kwargs_param) {
+                        SubsetError::TypedDictKeywordBinding(Box::new(
+                            TypedDictKeywordBindingError {
+                                typed_dict: typed_dict.name(&self.type_order).clone(),
+                                implicitly_open: matches!(
+                                    self.type_order.typed_dict_extra_items(typed_dict),
+                                    ExtraItems::Default
+                                ),
+                                keyword: name.clone(),
+                                value_type: u_ty.clone(),
+                                parameter_type: l_ty.clone(),
+                                cause,
+                            },
+                        ))
+                    } else {
+                        cause
+                    };
+                    lists.error_at(Some(l_param), u_kwargs_param, error)
+                })?;
             }
         }
-        // Report the first required keyword parameter of `l` that `u` does not provide.
+        // Pick the first missing required parameter in declaration order. Multiple TypedDict
+        // fields share a `**kwargs` parameter; break ties by key name.
         if !u_gradual
-            && let Some(error) = l_keywords
-                .values()
-                .filter(|(_, l_req, _)| *l_req)
-                .map(|(_, _, l_param)| lists.error_at(Some(l_param), None, SubsetError::Other))
-                .min_by_key(|error| error.got_index)
+            && let Some((name, (_, _, l_param))) = l_keywords
+                .iter()
+                .filter(|(_, (_, required, _))| *required)
+                .min_by_key(|(name, (_, _, param))| (ptr::from_ref(*param), *name))
         {
-            return Err(error);
+            return Err(lists.error_at(
+                Some(l_param),
+                None,
+                SubsetError::CallableRequiredNamedParameter(name.clone()),
+            ));
         }
         Ok(())
+    }
+
+    fn kwargs_typed_dict(param: Option<&Param>) -> Option<&ClassType> {
+        if let Some(Param::Kwargs(_, Type::Unpack(inner, UnpackKind::Kwargs))) = param
+            && let Type::ClassType(typed_dict) = &**inner
+        {
+            Some(typed_dict)
+        } else {
+            None
+        }
+    }
+
+    fn additional_keyword_source(&self, param: Option<&Param>) -> AdditionalKeywordSource {
+        let Some(typed_dict) = Self::kwargs_typed_dict(param) else {
+            return AdditionalKeywordSource::Variadic;
+        };
+        let name = typed_dict.name(&self.type_order).clone();
+        if matches!(
+            self.type_order.typed_dict_extra_items(typed_dict),
+            ExtraItems::Default
+        ) {
+            AdditionalKeywordSource::OpenTypedDict(name)
+        } else {
+            AdditionalKeywordSource::TypedDictWithExtraItems(name)
+        }
     }
 
     fn compare_unmatched_varargs_unpack(
@@ -1879,23 +1961,25 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 )));
             }
             // Non-ReadOnly fields are invariant
-            (false, false) => self.is_consistent(&got_v.ty, &want_v.ty).map_err(|_| {
+            (false, false) => self.is_consistent(&got_v.ty, &want_v.ty).map_err(|cause| {
                 SubsetError::TypedDict(Box::new(TypedDictSubsetError::InvariantFieldMismatch {
                     got: got_name.clone(),
                     got_field_ty: got_v.ty.clone(),
                     want: want_name.clone(),
                     want_field_ty: want_v.ty.clone(),
                     field: field_name.clone(),
+                    cause,
                 }))
             })?,
             // ReadOnly `want` fields are covariant
-            (_, true) => self.is_subset_eq(&got_v.ty, &want_v.ty).map_err(|_| {
+            (_, true) => self.is_subset_eq(&got_v.ty, &want_v.ty).map_err(|cause| {
                 SubsetError::TypedDict(Box::new(TypedDictSubsetError::CovariantFieldMismatch {
                     got: got_name.clone(),
                     got_field_ty: got_v.ty.clone(),
                     want: want_name.clone(),
                     want_field_ty: want_v.ty.clone(),
                     field: field_name.clone(),
+                    cause,
                 }))
             })?,
         }
@@ -2621,20 +2705,23 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         let type_order = self.type_order;
         match (got, want) {
             (Type::Any(_), _) => {
-                all(want.collect_maybe_placeholder_vars().iter(), |var| {
-                    // Variables in `want` now have `Any` as a lower bound.
-                    // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
-                    // or upper bound should depend on variance.
-                    self.solver.add_lower_bound(
-                        *var,
-                        got.clone(),
-                        &mut |got, want| self.is_subset_eq(got, want),
-                        &type_order,
-                    )
-                })
+                all(
+                    want.collect_maybe_placeholder_vars_for_any().iter(),
+                    |var| {
+                        // Variables in `want` now have `Any` as a lower bound.
+                        // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
+                        // or upper bound should depend on variance.
+                        self.solver.add_lower_bound(
+                            *var,
+                            got.clone(),
+                            &mut |got, want| self.is_subset_eq(got, want),
+                            &type_order,
+                        )
+                    },
+                )
             }
             (_, Type::Any(_)) => {
-                all(got.collect_maybe_placeholder_vars().iter(), |var| {
+                all(got.collect_maybe_placeholder_vars_for_any().iter(), |var| {
                     // Variables in `got` now have `Any` as an upper bound.
                     // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
                     // or upper bound should depend on variance.
@@ -2649,6 +2736,18 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             (Type::Never(_), _) => Ok(()),
             (_, Type::ClassType(want)) if want.is(KnownClass::Object) => {
                 Ok(()) // everything is an instance of `object`
+            }
+            (Type::TypeLookupApplication(left), Type::TypeLookupApplication(right))
+                if left.class == right.class =>
+            {
+                // Read solved operands without constraining any unresolved operand.
+                // Exact structural equality is checked before this arm.
+                ok_or(
+                    (got.may_contain_placeholder_var() || want.may_contain_placeholder_var())
+                        && self.solver.expand(got.clone(), &self.type_order)
+                            == self.solver.expand(want.clone(), &self.type_order),
+                    SubsetError::Other,
+                )
             }
             (Type::SpecializedClassDef(got), want) => {
                 self.is_subset_eq(&Type::type_of(Type::ClassType(got.clone())), want)
@@ -2770,6 +2869,13 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             (Type::Overloaded(branches), u) => self.is_subset_overloaded(branches, u),
             (Type::Intersect(l), u) => any(l.0.iter(), |l| self.is_subset_eq(l, u)),
             (Type::Union(l_union), u) => all(l_union.members.iter(), |l| self.is_subset_eq(l, u)),
+            (l, Type::HasAttr(name)) => {
+                if self.type_order.has_attr(l, name) {
+                    Ok(())
+                } else {
+                    Err(SubsetError::Other)
+                }
+            }
             // Int <: Int - expand bound Vars, canonicalize, and compare for structural equality
             (Type::Int(s1), Type::Int(s2)) => {
                 // Expand any bound Vars in both expressions

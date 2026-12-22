@@ -81,6 +81,7 @@ use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
 use crate::type_level_dsl::ShapeDslDiagnostic;
 use crate::type_level_dsl::TypeLevelDslCall;
+use crate::type_lookup::TypeLookupApplication;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::Restriction;
@@ -362,6 +363,8 @@ pub(crate) enum SpecializationKind {
     EffectiveBase,
     /// The read, assignment and override types of a field.
     Field,
+    /// A file field also retains its stored value type for queries.
+    FileField,
     /// Guaranteed additional instance fields, stored as a `Type::AnonymousTypedDict`.
     InstanceFields,
     /// The source, explicit output type and default of a Django expression.
@@ -377,6 +380,7 @@ impl SpecializationKind {
             | Self::EffectiveBase
             | Self::InstanceFields => 1,
             Self::Field | Self::DjangoExpression => 3,
+            Self::FileField => 4,
         }
     }
 }
@@ -401,6 +405,7 @@ impl Visit<Type> for TArgs {
                 SpecializationKind::PartialMethod
                 | SpecializationKind::TargetPkType
                 | SpecializationKind::Field
+                | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
                 | SpecializationKind::DjangoExpression,
             ) => specialization.iter().for_each(|ty| ty.visit(f)),
@@ -429,6 +434,7 @@ impl VisitMut<Type> for TArgs {
                 SpecializationKind::PartialMethod
                 | SpecializationKind::TargetPkType
                 | SpecializationKind::Field
+                | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
                 | SpecializationKind::DjangoExpression,
             ) => specialization.iter_mut().for_each(|ty| ty.visit_mut(f)),
@@ -531,6 +537,15 @@ impl TArgs {
                     get_type,
                     set_type,
                     override_type,
+                    query_type: get_type,
+                }
+            }
+            (SpecializationKind::FileField, [get_type, set_type, override_type, query_type]) => {
+                DjangoSpecialization::Field {
+                    get_type,
+                    set_type,
+                    override_type,
+                    query_type,
                 }
             }
             (SpecializationKind::InstanceFields, [_]) => return None,
@@ -603,7 +618,10 @@ impl TArgs {
     pub(crate) fn display_count(&self, env: &dyn TypeEnv) -> usize {
         let mut last_non_default = 0;
         for (i, (param, arg)) in self.iter_paired().enumerate() {
-            if param.default(env).is_none() || arg != &param.as_gradual_type(env) {
+            if param
+                .gradual_default(env)
+                .is_none_or(|default| arg != &default)
+            {
                 last_non_default = i + 1;
             }
         }
@@ -697,7 +715,6 @@ impl TArgs {
                 // An alias reference's only type payload is its stored arguments; replace them
                 // with this access's arguments for deferred substitution.
                 if let TypeAliasData::Ref(r) = &mut **ta {
-                    // Store targs so they can be applied when the value is looked up.
                     r.args = Some(self.clone().without_specialization());
                 } else {
                     unreachable!("guarded by matches! above");
@@ -939,22 +956,6 @@ impl BoundMethodType {
         }
     }
 
-    fn is_typeguard(&self) -> bool {
-        match self {
-            Self::Function(func) => func.signature.is_typeguard(),
-            Self::Forall(forall) => forall.body.signature.is_typeguard(),
-            Self::Overload(overload) => overload.is_typeguard(),
-        }
-    }
-
-    fn is_typeis(&self) -> bool {
-        match self {
-            Self::Function(func) => func.signature.is_typeis(),
-            Self::Forall(forall) => forall.body.signature.is_typeis(),
-            Self::Overload(overload) => overload.is_typeis(),
-        }
-    }
-
     fn transform(self, f: &mut impl FnMut(&mut Callable, &mut Option<Arc<TParams>>)) -> Self {
         match self {
             BoundMethodType::Function(function) => {
@@ -986,16 +987,6 @@ pub struct Overload {
     pub metadata: Box<FuncMetadata>,
 }
 
-impl Overload {
-    fn is_typeguard(&self) -> bool {
-        self.signatures.iter().any(|t| t.is_typeguard())
-    }
-
-    fn is_typeis(&self) -> bool {
-        self.signatures.iter().any(|t| t.is_typeis())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub enum OverloadType {
@@ -1010,20 +1001,6 @@ impl OverloadType {
             Self::Forall(forall) => {
                 Forallable::Function(forall.body.clone()).forall(forall.tparams.clone())
             }
-        }
-    }
-
-    fn is_typeguard(&self) -> bool {
-        match self {
-            Self::Function(f) => f.signature.is_typeguard(),
-            Self::Forall(forall) => forall.body.signature.is_typeguard(),
-        }
-    }
-
-    fn is_typeis(&self) -> bool {
-        match self {
-            Self::Function(f) => f.signature.is_typeis(),
-            Self::Forall(forall) => forall.body.signature.is_typeis(),
         }
     }
 
@@ -1063,8 +1040,12 @@ pub enum Forallable {
 
 impl Forallable {
     pub fn forall(mut self, tparams: Arc<TParams>) -> Type {
-        if let Self::Function(func) = &mut self {
-            func.initialize_unresolved_imports(Some(tparams.as_ref()));
+        match &mut self {
+            Self::Function(func) => func.initialize_unresolved_imports(Some(tparams.as_ref())),
+            Self::TypeAlias(TypeAliasData::Value(alias)) => {
+                alias.is_generic.0 |= !tparams.is_empty();
+            }
+            Self::Callable(_) | Self::TypeAlias(TypeAliasData::Ref(_)) => {}
         }
         if tparams.is_empty() {
             self.as_type()
@@ -1092,22 +1073,6 @@ impl Forallable {
             }
             Self::Callable(callable) => Type::Callable(Box::new(callable)),
             Self::TypeAlias(ta) => Type::TypeAlias(Box::new(ta)),
-        }
-    }
-
-    fn is_typeguard(&self) -> bool {
-        match self {
-            Self::Function(func) => func.signature.is_typeguard(),
-            Self::Callable(callable) => callable.is_typeguard(),
-            Self::TypeAlias(_) => false,
-        }
-    }
-
-    fn is_typeis(&self) -> bool {
-        match self {
-            Self::Function(func) => func.signature.is_typeis(),
-            Self::Callable(callable) => callable.is_typeis(),
-            Self::TypeAlias(_) => false,
         }
     }
 
@@ -1181,6 +1146,8 @@ pub enum Type {
     /// boundaries; experimental `MapIntTuples` parameter patterns instead expose the ordinary
     /// collection view appropriate to regular or unpacked variadic parameters.
     TypeLevelDslCall(Box<TypeLevelDslCall>),
+    /// A type lookup whose operands have not yet been specialized.
+    TypeLookupApplication(Box<TypeLookupApplication>),
     /// A function declared using the `def` keyword.
     /// Note that the FunctionKind metadata doesn't participate in subtyping, and thus two types with distinct metadata are still subtypes.
     Function(Box<Function>),
@@ -1340,6 +1307,9 @@ pub enum Type {
     /// operand `x: A` of `x or y` is returned only when it is truthy, so it contributes
     /// `A & Truthy` to the result, and a later falsy narrow removes that member.
     Truthy,
+    /// Every value that has the named attribute. `hasattr(x, "attr")` narrows `x` by intersecting
+    /// it with this type.
+    HasAttr(Name),
     None,
 }
 
@@ -1351,6 +1321,7 @@ impl Visit for Type {
             Type::Callable(x) => x.visit(f),
             Type::Overloaded(x) => x.visit(f),
             Type::TypeLevelDslCall(x) => x.visit(f),
+            Type::TypeLookupApplication(x) => x.args.visit(f),
             Type::Function(x) => x.visit(f),
             Type::BoundMethod(x) => x.visit(f),
             Type::Overload(x) => x.visit(f),
@@ -1393,7 +1364,7 @@ impl Visit for Type {
             Type::KwargsValue(x) => x.visit(f),
             Type::Type(x) | Type::LiteralAlias(x) => x.visit(f),
             Type::TypeForm(x) => x.visit(f),
-            Type::Ellipsis | Type::Falsy | Type::Truthy => {}
+            Type::Ellipsis | Type::Falsy | Type::Truthy | Type::HasAttr(_) => {}
             Type::Any(x) => x.visit(f),
             Type::Never(x) => x.visit(f),
             Type::TypeAlias(x) => x.visit(f),
@@ -1414,6 +1385,7 @@ impl VisitMut for Type {
             Type::Callable(x) => x.visit_mut(f),
             Type::Overloaded(x) => x.visit_mut(f),
             Type::TypeLevelDslCall(x) => x.visit_mut(f),
+            Type::TypeLookupApplication(x) => x.args.visit_mut(f),
             Type::Function(x) => x.visit_mut(f),
             Type::BoundMethod(x) => x.visit_mut(f),
             Type::Overload(x) => x.visit_mut(f),
@@ -1456,7 +1428,7 @@ impl VisitMut for Type {
             Type::KwargsValue(x) => x.visit_mut(f),
             Type::Type(x) | Type::LiteralAlias(x) => x.visit_mut(f),
             Type::TypeForm(x) => x.visit_mut(f),
-            Type::Ellipsis | Type::Falsy | Type::Truthy => {}
+            Type::Ellipsis | Type::Falsy | Type::Truthy | Type::HasAttr(_) => {}
             Type::Any(x) => x.visit_mut(f),
             Type::Never(x) => x.visit_mut(f),
             Type::TypeAlias(x) => x.visit_mut(f),
@@ -1788,14 +1760,35 @@ impl Type {
     }
 
     fn visit_type_variables<'a>(&'a self, f: &mut dyn FnMut(TypeVariable<'a>)) {
-        fn visit<'a>(ty: &'a Type, f: &mut dyn FnMut(TypeVariable<'a>)) {
-            if let Some(tv) = TypeVariable::new(ty) {
-                f(tv);
-                return;
-            }
-            ty.recurse_type_variable_positions(&mut |inside| visit(inside, f));
+        self.visit_type_variables_impl::<true>(f);
+    }
+
+    fn visit_type_variables_impl<'a, const VISIT_LOOKUP_OPERANDS: bool>(
+        &'a self,
+        f: &mut dyn FnMut(TypeVariable<'a>),
+    ) {
+        if !VISIT_LOOKUP_OPERANDS && matches!(self, Type::TypeLookupApplication(_)) {
+            return;
         }
-        visit(self, f)
+        if let Some(tv) = TypeVariable::new(self) {
+            f(tv);
+        } else {
+            self.recurse_type_variable_positions(&mut |inside| {
+                inside.visit_type_variables_impl::<VISIT_LOOKUP_OPERANDS>(f);
+            });
+        }
+    }
+
+    /// Variables that a gradual comparison may constrain. A lookup's result
+    /// does not provide evidence about its operands.
+    pub fn collect_maybe_placeholder_vars_for_any(&self) -> Vec<Var> {
+        let mut vars = Vec::new();
+        self.visit_type_variables_impl::<false>(&mut |t| {
+            if let TypeVariable::Var(var) = t {
+                vars.push(var);
+            }
+        });
+        vars
     }
 
     pub fn for_each_quantified<'a>(&'a self, f: &mut impl FnMut(&'a Quantified)) {
@@ -1861,8 +1854,8 @@ impl Type {
         }
     }
 
-    /// The mutable form of [`Type::recurse_with_type_parameter_scopes`].
-    pub(crate) fn recurse_with_type_parameter_scopes_mut(
+    /// Visit immediate children, threading enclosing type parameter binders into the visitor.
+    pub fn recurse_with_type_parameter_scopes_mut(
         &mut self,
         in_scope: &mut Vec<Quantified>,
         f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
@@ -2027,28 +2020,6 @@ impl Type {
             | Type::ParamSpecValue(_)
             | Type::Concatenate(_, _) => true,
             Type::Quantified(q) if q.is_param_spec() => true,
-            _ => false,
-        }
-    }
-
-    pub fn is_typeguard(&self) -> bool {
-        match self {
-            Type::Callable(c) => c.is_typeguard(),
-            Type::Function(f) => f.signature.is_typeguard(),
-            Type::Forall(forall) => forall.body.is_typeguard(),
-            Type::BoundMethod(method) => method.func.is_typeguard(),
-            Type::Overload(overload) => overload.is_typeguard(),
-            _ => false,
-        }
-    }
-
-    pub fn is_typeis(&self) -> bool {
-        match self {
-            Type::Callable(c) => c.is_typeis(),
-            Type::Function(f) => f.signature.is_typeis(),
-            Type::Forall(forall) => forall.body.is_typeis(),
-            Type::BoundMethod(method) => method.func.is_typeis(),
-            Type::Overload(overload) => overload.is_typeis(),
             _ => false,
         }
     }
@@ -2559,9 +2530,38 @@ impl Type {
         }
     }
 
-    fn promote_one(ty: &mut Type, stdlib: &Stdlib) {
+    /// Drop precision that describes only the value of one expression: an implicit literal
+    /// becomes its class, and a truthiness marker from `x and y` or `x or y` is removed. This
+    /// does not recurse.
+    fn forget_value_precision(ty: &mut Type, stdlib: &Stdlib) {
         Self::promote_implicit_literal(ty, stdlib);
         Self::remove_truthiness_markers(ty);
+    }
+
+    /// Remove each `HasAttr` whose attribute satisfies `removes` from this type and from the
+    /// fallback of an intersection. An intersection left with one member becomes that member, and
+    /// a type left with no members becomes `object`. This does not recurse further.
+    pub fn remove_has_attr(&mut self, stdlib: &Stdlib, removes: &dyn Fn(&Name) -> bool) {
+        let is_removed = |m: &Type| matches!(m, Type::HasAttr(name) if removes(name));
+        let members = match self {
+            Type::HasAttr(name) if removes(name) => Vec::new(),
+            Type::Intersect(x) if x.0.iter().any(is_removed) => {
+                x.0.iter().filter(|m| !is_removed(m)).cloned().collect()
+            }
+            _ => return,
+        };
+        *self = match members.as_slice() {
+            [] => stdlib.object().clone().to_type(),
+            [member] => member.clone(),
+            _ => {
+                let Type::Intersect(x) = self else {
+                    unreachable!("only an intersection keeps two or more members")
+                };
+                x.0 = members;
+                x.1.remove_has_attr(stdlib, removes);
+                return;
+            }
+        };
     }
 
     fn promote_implicit_literal(ty: &mut Type, stdlib: &Stdlib) {
@@ -2586,29 +2586,38 @@ impl Type {
         }
     }
 
-    /// Like `promote` but only recurses into unions.
-    pub fn promote_shallow(mut self, stdlib: &Stdlib) -> Type {
+    /// Widen the type of a captured read: a read, in a nested scope, of a variable that an
+    /// enclosing scope defines. The enclosing scope may assign the variable again before the read
+    /// runs, so precision that describes the value of one assignment does not hold. A narrow that
+    /// the nested scope applies to the read still holds, so this keeps flow narrowing. This
+    /// recurses only into unions.
+    pub fn promote_captured_read(mut self, stdlib: &Stdlib) -> Type {
         match &mut self {
             Type::Union(union) => {
                 for member in &mut union.members {
-                    Self::promote_one(member, stdlib);
+                    Self::forget_value_precision(member, stdlib);
                 }
             }
-            _ => Self::promote_one(&mut self, stdlib),
+            _ => Self::forget_value_precision(&mut self, stdlib),
         }
         self
     }
 
     /// Widen an inferred type for a slot that later assignments can write, such as an attribute,
-    /// a container element or a solved type variable. This removes precision that describes only
-    /// the value of one expression: implicit literals become their class, and truthiness markers
-    /// are removed.
+    /// a container element or a solved type variable. Neither precision that describes only the
+    /// value of one expression nor narrowing that holds only at one point in the flow holds for
+    /// later writes, so this drops both.
     pub fn promote(mut self, stdlib: &Stdlib) -> Type {
         fn g(ty: &mut Type, f: &mut dyn FnMut(&mut Type)) {
             ty.recurse_mut(&mut |ty| g(ty, f));
             f(ty);
         }
-        g(&mut self, &mut |ty| Self::promote_one(ty, stdlib));
+        g(&mut self, &mut |ty| {
+            Self::forget_value_precision(ty, stdlib);
+            // Drop narrowing that holds only at one point in the flow: every `HasAttr` that a
+            // `hasattr` check added.
+            ty.remove_has_attr(stdlib, &|_| true);
+        });
         self
     }
 
@@ -2889,6 +2898,11 @@ impl Type {
         match self {
             Type::Callable(callable) => Some(*callable),
             Type::Function(function) => Some(function.signature),
+            Type::Forall(forall) => match forall.body {
+                Forallable::Function(function) => Some(function.signature),
+                Forallable::Callable(callable) => Some(callable),
+                Forallable::TypeAlias(_) => None,
+            },
             Type::BoundMethod(bound_method) => match bound_method.func {
                 BoundMethodType::Function(function) => Some(function.signature),
                 BoundMethodType::Forall(forall) => Some(forall.body.signature),
@@ -2903,9 +2917,10 @@ impl Type {
         self.toplevel_func_metadata().map(|meta| &meta.kind)
     }
 
-    /// Returns whether some type annotation expresses a type equivalent to this one. The
-    /// annotation may refer to newly defined classes, such as a callback protocol for a callable
-    /// type that the `Callable` special form cannot express.
+    /// Returns whether an annotation usable in `assert_type` can express an equivalent type.
+    /// This does not include forms that are only allowed in a return annotation, such as
+    /// type lookup applications. The annotation may refer to newly defined classes, such as
+    /// a callback protocol for a callable type that the `Callable` special form cannot express.
     pub fn is_spellable(&self) -> bool {
         !self.any(|ty| match ty {
             Type::Overloaded(_)
@@ -2913,7 +2928,8 @@ impl Type {
             | Type::Module(_)
             | Type::SpecialForm(_)
             | Type::TypeAlias(_)
-            | Type::SuperInstance(_) => true,
+            | Type::SuperInstance(_)
+            | Type::TypeLookupApplication(_) => true,
             Type::Literal(_)
             | Type::LiteralString(_)
             | Type::Callable(_)
@@ -2964,6 +2980,7 @@ impl Type {
             | Type::Materialization
             | Type::Falsy
             | Type::Truthy
+            | Type::HasAttr(_)
             | Type::None => false,
         })
     }
@@ -2976,6 +2993,11 @@ impl Type {
 
     /// Materializes `self` in place, children first.
     fn materialize_mut(&mut self, env: &dyn TypeEnv) {
+        // A gradual input is still part of an opaque lookup's identity, not a
+        // gradual part of the result to materialize during assignability checks.
+        if matches!(self, Type::TypeLookupApplication(_)) {
+            return;
+        }
         if self.is_any() {
             *self = Type::Materialization;
             return;
@@ -3223,6 +3245,7 @@ mod tests {
             Type::None,
             t.clone(),
             Type::None,
+            None,
         );
         assert!(field.targs().is_empty());
         assert!(matches!(

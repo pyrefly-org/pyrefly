@@ -732,8 +732,14 @@ pub(crate) fn find_import_with_mode(
     let style_filter = lookup_mode.style_filter();
     let mut namespaces_found = vec![];
     let origin = options.origin;
-    // Source database mappings are explicit, so shape stub discovery does not apply to them.
-    let include_shape_stubs = config.use_shape_comments_and_stubs();
+    // The module beneath a partial shape-stub file is what its name resolves to without shape
+    // stubs.
+    let (module, is_upstream) = match module.strip_upstream() {
+        Some(module) => (module, true),
+        None => (module, false),
+    };
+    // Source databases skip shape stubs for the module beneath in `lookup_upstream`.
+    let include_shape_stubs = !is_upstream && config.use_shape_comments_and_stubs();
     let bundled_typeshed_origin =
         origin.is_some_and(|path| matches!(path.details(), ModulePathDetails::BundledTypeshed(_)));
     let origin_path = origin.map(|p| p.as_path());
@@ -769,7 +775,11 @@ pub(crate) fn find_import_with_mode(
     {
         path
     } else if let Some(sourcedb) = config.source_db.as_ref()
-        && let Some(path) = sourcedb.lookup(module, origin_path, style_filter)
+        && let Some(path) = if is_upstream {
+            sourcedb.lookup_upstream(module, origin_path, style_filter)
+        } else {
+            sourcedb.lookup(module, origin_path, style_filter)
+        }
     {
         FindingOrError::new_finding(path.clone())
     } else if let Some(path) = find_module(
@@ -927,6 +937,17 @@ pub(crate) fn find_import(
     options: FindImportOptions<'_>,
 ) -> FindingOrError<ModulePath> {
     find_import_with_mode(config, module, ImportLookupMode::TypeChecking, options)
+}
+
+/// Resolve the handle for a module installed by the test harness.
+pub fn find_import_for_test(config: &ConfigFile, module: ModuleName) -> ModulePath {
+    find_import(
+        config,
+        module,
+        FindImportOptions::new(&DirEntryCache::new()),
+    )
+    .finding()
+    .unwrap()
 }
 
 /// Find all legitimate imports that start with `module`
@@ -2410,6 +2431,19 @@ mod tests {
         );
         // Like `-stubs` directories, shape stub directories are listed under their own name.
         assert!(lists_shape_stubs(&config));
+        // An upstream name resolves as its module does without shape stubs.
+        assert_eq!(
+            find(&config, "<upstream>.foo", ImportLookupMode::TypeChecking),
+            found("foo-stubs/__init__.pyi"),
+        );
+        assert_eq!(
+            find(
+                &config,
+                "<upstream>.foo.bar",
+                ImportLookupMode::TypeChecking
+            ),
+            found("foo-stubs/bar.pyi"),
+        );
 
         assert_eq!(
             find(&opted_out, "foo", ImportLookupMode::TypeChecking),
@@ -4300,6 +4334,28 @@ mod tests {
 
     /// A custom typeshed replaces the bundled one, so a module that the custom typeshed excludes
     /// or omits never resolves to the bundled stub.
+    #[test]
+    fn test_buck_upstream_of_partial_shape_stub() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        let config = buck_check_config(
+            root,
+            &["main.py"],
+            &["foo-shape-stubs/__init__.pyi", "foo/__init__.py"],
+            &[],
+            PythonVersion::new(3, 12, 0),
+        );
+        assert_eq!(
+            find_from_source(
+                &config,
+                root,
+                ModuleName::upstream(ModuleName::from_str("foo")).as_str(),
+                ImportLookupMode::TypeChecking
+            ),
+            ModulePath::filesystem(root.join("deps/foo/__init__.py"))
+        );
+    }
+
     #[test]
     fn test_buck_dependency_source_with_custom_typeshed_stub() {
         let typeshed = custom_typeshed(Some("graphlib: 3.0-3.10\n"));

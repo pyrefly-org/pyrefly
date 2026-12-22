@@ -87,7 +87,6 @@ use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
-use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
@@ -141,6 +140,7 @@ use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationStyle;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::AnnotationWithTarget;
+use crate::binding::binding::AssignToAttribute;
 use crate::binding::binding::AttrsSpecifier;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
@@ -418,7 +418,7 @@ struct EnclosingLegacyTParam {
 impl EnclosingLegacyTParam {
     /// Whether a reference in a body sees the type parameter. A class body hides the type
     /// parameters of enclosing classes, but not those of enclosing functions. A function
-    /// signature behind a class body is stricter (see `solve_legacy_tparam`).
+    /// signature behind a class body is stricter (see `solve_legacy_type_params`).
     fn visible_in_body(&self) -> bool {
         !(self.of_class && self.behind_class)
     }
@@ -438,11 +438,15 @@ pub(crate) enum TypeFormContext<'a> {
     FunctionArgument,
     /// Arguments to Generic[] or Protocol[]
     GenericBase,
-    /// Parameter annotation for a function
+    /// Ordinary parameter annotation. The initializer's explicit receiver is tracked separately.
     ParameterAnnotation,
+    /// The receiver of an instance `__init__`, which can specialize the constructed type.
+    InitReceiverAnnotation,
     ParameterArgsAnnotation,
     ParameterKwargsAnnotation,
     ReturnAnnotation,
+    /// The return annotation of a marked lookup's `__class_getitem__`.
+    TypeLookupDefinition,
     /// Constraints or upper bound for type variables
     TypeVarConstraint,
     /// Default values for each kind of type variable
@@ -1019,25 +1023,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         enclosing.visible_in_body().then_some(enclosing.quantified)
     }
 
-    /// Whether a type at `range` can use `q`. A PEP 695 type parameter of a class is in scope in
-    /// the class's header and body, including its methods, but not in a nested class, although
-    /// the nested class can see it at runtime.
-    fn scoped_class_tparam_in_scope(&self, q: &Quantified, range: TextRange) -> bool {
-        let identity = q.identity();
-        let (QuantifiedOrigin::Pep695(_), QuantifiedAnchor::Class(owner)) =
-            (&identity.origin, identity.anchor.anchor)
-        else {
-            return true;
-        };
-        let bindings = self.bindings();
-        let innermost_class = bindings.class_header(range).or_else(|| {
-            bindings
-                .body_scopes(range)
-                .find_map(|scope| Some(scope.class?.1))
-        });
-        innermost_class.is_none_or(|class| class == owner)
-    }
-
     /// Replace the raw legacy type variables in `ty`, which are not in scope where `ty` is
     /// written, with the type parameters of the definition whose key is `legacy` that they name.
     pub(crate) fn quantify_raw_legacy_type_variables(
@@ -1202,7 +1187,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> AnnotationWithTarget {
         match binding {
             BindingAnnotation::AnnotateExpr(target, x, class_key, override_func) => {
-                let type_form_context = target.type_form_context();
+                let type_form_context = if matches!(target, AnnotationTarget::Return(name) if name == &dunder::CLASS_GETITEM)
+                    && let Some(class_key) = class_key
+                    && let Some(class) = self.get_idx(*class_key).0.as_ref()
+                    && self.has_type_lookup_marker(class)
+                {
+                    TypeFormContext::TypeLookupDefinition
+                } else {
+                    target.type_form_context()
+                };
                 // Filter repeated inherited `Any` only when both this operation and
                 // its module collect diagnostics. Binding solves use active local
                 // collectors even for silent dependencies, whose module collector
@@ -1213,6 +1206,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && matches!(
                         type_form_context,
                         TypeFormContext::ParameterAnnotation
+                            | TypeFormContext::InitReceiverAnnotation
                             | TypeFormContext::ParameterArgsAnnotation
                             | TypeFormContext::ParameterKwargsAnnotation
                             | TypeFormContext::ReturnAnnotation
@@ -1726,23 +1720,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn has_named_tuple_iter_override(&self, cls: &ClassType) -> bool {
-        if self
-            .get_metadata_for_class(cls.class_object())
-            .named_tuple_metadata()
-            .is_none()
-        {
-            return false;
+    /// Whether `cls` gets `__iter__` from a class that isn't a known builtin such as `tuple`,
+    /// `list` or the typeshed base of a `NamedTuple`. For those, the element type that the
+    /// `Iterable` base gives is the one that `__iter__` returns, so iteration doesn't call it.
+    pub(crate) fn has_iter_override(&self, cls: &ClassType) -> bool {
+        self.get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
+            .is_some_and(|iter_method| iter_method.defining_class.known().is_none())
+    }
+
+    /// The element type from calling an overridden `__iter__` with no arguments, or `None` if the
+    /// call has a hard error (e.g. a metaclass `__iter__` whose `self` is annotated `type[...]`) or
+    /// doesn't return an iterator; iteration then falls back to the `Iterable` base and
+    /// `__getitem__`. The call is not recorded for hover, and its errors are dropped, since the
+    /// iterable is not an argument the user wrote.
+    fn iterate_with_iter_override(&self, iterable: &Type, range: TextRange) -> Option<Type> {
+        let call_errors = self.error_collector();
+        let iter_ty = self.without_tracing(|| {
+            self.call_magic_dunder_method(
+                iterable,
+                &dunder::ITER,
+                range,
+                &[],
+                &[],
+                &call_errors,
+                None,
+                false,
+            )
+        })?;
+        if call_errors.len_hard() > 0 {
+            return None;
         }
-        let Some(iter_method) = self
-            .get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
-        else {
-            return false;
-        };
-        !matches!(
-            iter_method.defining_class.known(),
-            Some(KnownClass::Tuple | KnownClass::TypeshedNamedTupleFallback)
-        )
+        self.unwrap_iterator(&iter_ty)
     }
 
     /// Given an `iterable` type, determine the iteration type; this is the type
@@ -1765,6 +1773,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 |ctx| ctx(),
             )
         };
+        if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
+            && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
+            && let [_, send_ty, _] = generator.targs().as_slice()
+            && !self.is_subset_eq(&Type::None, send_ty)
+        {
+            // Iteration resumes the generator with `None`, not an explicit send value.
+            self.error(
+                errors,
+                range,
+                ErrorKind::NotIterable,
+                format!(
+                    "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
+                    self.display(iterable.clone()),
+                    self.display(send_ty.clone()),
+                ),
+            );
+        }
         match iterable {
             Type::ClassType(_) | Type::SelfType(_) | Type::ClassDef(_) | Type::Type(_)
                 if self.is_iteration_disabled(iterable) =>
@@ -1777,28 +1802,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
-                if self.has_named_tuple_iter_override(cls) =>
+                if self.has_iter_override(cls)
+                    && let Some(ty) = self.iterate_with_iter_override(iterable, range) =>
             {
-                let ty = self
-                    .call_magic_dunder_method(
-                        iterable,
-                        &dunder::ITER,
-                        range,
-                        &[],
-                        &[],
-                        errors,
-                        Some(&context),
-                        true,
-                    )
-                    .and_then(|iter_ty| self.unwrap_iterable(&iter_ty))
-                    .unwrap_or_else(|| {
-                        self.error(
-                            errors,
-                            range,
-                            ErrorKind::NotIterable,
-                            context().format(self),
-                        )
-                    });
                 vec![Iterable::OfType(ty)]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
@@ -1877,23 +1883,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 vec![iterable]
             }
             _ => {
-                if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
-                    && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
-                    && let [_, send_ty, _] = generator.targs().as_slice()
-                    && !self.is_subset_eq(&Type::None, send_ty)
-                {
-                    // Iteration resumes the generator with `None`, not an explicit send value.
-                    self.error(
-                        errors,
-                        range,
-                        ErrorKind::NotIterable,
-                        format!(
-                            "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
-                            self.display(iterable.clone()),
-                            self.display(send_ty.clone()),
-                        ),
-                    );
-                }
                 let ty = self
                     .unwrap_iterable(iterable)
                     .or_else(|| {
@@ -2179,7 +2168,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .legacy_type_params(Some(legacy_params))
             .map(|param| (param.name().clone(), param))
             .collect::<SmallMap<_, _>>();
-        // `legacy_params` contains the tparams (built via solve_legacy_tparam) actually used in
+        // `legacy_params` contains the tparams (built via solve_legacy_type_params) actually used in
         // the alias. If we find a tparam in `tparams` but not in `legacy_tparams`, that means it's
         // declared and not used, which is pointless but legal.
         let tparams = collector
@@ -2830,34 +2819,46 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn context_value_exit(
+    /// The types `__exit__` is called with for an exception: its class, the exception and its
+    /// traceback.
+    fn context_exit_exception_types(&self) -> [Type; 3] {
+        [
+            self.heap.mk_type_of(
+                self.heap
+                    .mk_class_type(self.stdlib.base_exception().clone()),
+            ),
+            self.heap
+                .mk_class_type(self.stdlib.base_exception().clone()),
+            self.heap
+                .mk_class_type(self.stdlib.traceback_type().clone()),
+        ]
+    }
+
+    /// Call `__exit__` or `__aexit__` of `context_manager_type` with `args`, and unwrap the result
+    /// if async. `call_errors` gets the errors of the call itself, and `errors` the error of an
+    /// `__aexit__` whose result is not awaitable.
+    fn call_context_exit(
         &self,
         context_manager_type: &Type,
         kind: IsAsync,
         range: TextRange,
+        args: &[CallArg],
+        call_errors: &ErrorCollector,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
-    ) -> ContextExit {
-        // Call `__exit__` or `__aexit__` and unwrap the results if async, swallowing any errors from the call itself
-        let call_exit = |exit_arg_types, swallow_errors| match kind {
-            IsAsync::Sync => self.call_method_or_error(
-                context_manager_type,
-                &kind.context_exit_dunder(),
-                range,
-                exit_arg_types,
-                &[],
-                swallow_errors,
-                context,
-            ),
-            IsAsync::Async => match self.unwrap_awaitable(&self.call_method_or_error(
-                context_manager_type,
-                &kind.context_exit_dunder(),
-                range,
-                exit_arg_types,
-                &[],
-                swallow_errors,
-                context,
-            )) {
+    ) -> Type {
+        let result = self.call_method_or_error(
+            context_manager_type,
+            &kind.context_exit_dunder(),
+            range,
+            args,
+            &[],
+            call_errors,
+            context,
+        );
+        match kind {
+            IsAsync::Sync => result,
+            IsAsync::Async => match self.unwrap_awaitable(&result) {
                 Some(ty) => ty,
                 // We emit this error directly, since it's different from type checking the arguments
                 None => self.error_with_context(
@@ -2868,18 +2869,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     context,
                 ),
             },
+        }
+    }
+
+    fn context_value_exit(
+        &self,
+        context_manager_type: &Type,
+        kind: IsAsync,
+        range: TextRange,
+        errors: &ErrorCollector,
+        context: Option<&dyn Fn() -> ErrorContext>,
+    ) -> ContextExit {
+        let call_exit = |exit_arg_types, swallow_errors| {
+            self.call_context_exit(
+                context_manager_type,
+                kind,
+                range,
+                exit_arg_types,
+                swallow_errors,
+                errors,
+                context,
+            )
         };
-        let base_exception_class_type = self.heap.mk_type_of(
-            self.heap
-                .mk_class_type(self.stdlib.base_exception().clone()),
-        );
-        let arg1 = base_exception_class_type;
-        let arg2 = self
-            .heap
-            .mk_class_type(self.stdlib.base_exception().clone());
-        let arg3 = self
-            .heap
-            .mk_class_type(self.stdlib.traceback_type().clone());
+        let [arg1, arg2, arg3] = self.context_exit_exception_types();
         let exit_with_error_args = [
             CallArg::ty(&arg1, range),
             CallArg::ty(&arg2, range),
@@ -3354,10 +3366,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // ForwardToFirstUse is handled here too: the partial answer shortcut
         // lives in get_idx (before push), so by the time we reach solve_binding
         // the shortcut didn't match and we fall through to normal resolution.
-        if let Binding::Forward(fwd)
-        | Binding::PatternCapture(fwd)
-        | Binding::ForwardToFirstUse(fwd) = binding
-        {
+        let fwd = match binding {
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                Some(&checkpoint.target)
+            }
+            Binding::FieldRead { source: fwd, .. }
+            | Binding::Forward(fwd)
+            | Binding::PatternCapture(fwd)
+            | Binding::ForwardToFirstUse(fwd) => Some(fwd),
+            _ => None,
+        };
+        if let Some(fwd) = fwd {
             // An alias shares the target slot's allocation, so it can only be
             // recorded once that slot holds the answer. An answer the
             // `AnswerScope` holds instead must be copied.
@@ -3390,7 +3410,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             self.binding_to_type_info(binding, errors)
         };
-        type_info.visit_mut(&mut |ty| {
+        // The facets that the answer shares with the answers it starts from were pinned and
+        // expanded with those answers.
+        type_info.visit_fresh_mut(&mut |ty| {
             self.pin_all_placeholder_types(ty, true, range, errors);
             self.expand_mut(ty);
         });
@@ -3459,9 +3481,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Binding::UnpackedValue(x) => self.target_value_range(self.bindings().get(x.source)),
             // Comprehension unpacking forwards to its iteration value, chained assignment shares
             // its right-hand side, and a sequence pattern narrows the match subject.
-            Binding::Forward(idx)
-            | Binding::MultiTargetAssign(_, idx, _, _)
-            | Binding::Narrow(idx, _, _) => self.target_value_range(self.bindings().get(*idx)),
+            Binding::MultiTargetAssign(_, idx, _, _) | Binding::Narrow(idx, _, _) => {
+                self.target_value_range(self.bindings().get(*idx))
+            }
+            binding if let Some(idx) = binding.forward_target() => {
+                self.target_value_range(self.bindings().get(idx))
+            }
             _ => None,
         }
     }
@@ -3904,6 +3929,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || matches!(test.ty(), Type::Literal(lit) if lit.value == Lit::Bool(!runs_when))
     }
 
+    /// Solve the checkpoints that a checkpoint names, and the unsolved checkpoints that they name in
+    /// turn, oldest first. A checkpoint names only checkpoints made before it, so each finds those
+    /// it names solved, and solving a long chain of checkpoints takes a loop rather than a stack
+    /// frame per checkpoint. A checkpoint that the SCC being solved has already started in this
+    /// iteration counts as solved, so that each iteration visits each checkpoint once.
+    fn solve_checkpoints_first(&self, previous: &[Idx<Key>]) {
+        let unsolved = |idx: &Idx<Key>| !self.is_solved_or_started(*idx);
+        let mut pending: Vec<Idx<Key>> = previous.iter().copied().filter(unsolved).collect();
+        let mut found = SmallSet::new();
+        while let Some(idx) = pending.pop() {
+            if found.insert(idx)
+                && let Binding::FlowCheckpoint(checkpoint) = self.bindings().get(idx)
+            {
+                pending.extend(checkpoint.previous.iter().copied().filter(unsolved));
+            }
+        }
+        let mut found: Vec<Idx<Key>> = found.into_iter().collect();
+        found.sort();
+        for idx in found {
+            self.force_idx(idx);
+        }
+    }
+
     /// The binding that a read of `name` starts from, before any forwarding or flow narrowing.
     /// A merge in which every branch only narrowed the name, as after an earlier `if name:`,
     /// starts from the binding it narrowed.
@@ -3912,13 +3960,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .bindings()
             .read_target(ShortIdentifier::expr_name(name))
             .expect("a name read in a solved binding has a read");
-        while let Binding::Forward(next)
-        | Binding::ForwardToFirstUse(next)
-        | Binding::PromoteForward(next)
-        | Binding::Narrow(next, ..)
-        | Binding::Phi(JoinStyle::NarrowOf(next), ..) = self.bindings().get(idx)
-        {
-            idx = *next;
+        while let Some(next) = self.bindings().get(idx).before_narrowing_step() {
+            idx = next;
         }
         idx
     }
@@ -4169,14 +4212,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Everything from the first gate that cannot be passed is dead, so report from
                 // there; later gates describe code that region already covers.
                 let closed = |gate: &SuiteGate| match &gate.condition {
-                    GateCondition::ManagerSuppresses { contexts, kind } => {
-                        contexts.iter().all(|context| {
-                            self.context_manager_definitely_does_not_suppress(
-                                self.get_idx(*context).ty(),
-                                *kind,
-                            )
-                        })
-                    }
+                    GateCondition::ManagerSuppresses { exits } => exits
+                        .iter()
+                        .all(|exit| self.exit_never_suppresses(self.get_idx(exit).ty())),
                     GateCondition::ExpressionReturns { result } => self.statement_diverges(*result),
                     GateCondition::SomePathReturns { last_exprs } => last_exprs
                         .iter()
@@ -4205,7 +4243,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                 }
             }
-            BindingExpect::BranchSuiteReachability(branches) => {
+            BindingExpect::BranchSuiteReachability {
+                suites,
+                skipped_tests,
+            } => {
+                for test in skipped_tests {
+                    self.check_bool_expr(test, false, errors);
+                }
                 // An `if` or `elif` suite runs when its own test is true, and an `else` suite
                 // when the latest test is false. A chain whose first test has type `Never` is in
                 // code that control never reaches or that narrowing rules out, so none of its
@@ -4214,7 +4258,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // being reported.
                 let mut chain_reached = None;
                 let mut previous = None;
-                for branch in branches {
+                for branch in suites {
                     if let Some(test) = branch.test {
                         let ty = match self.bindings().get(test) {
                             Binding::BranchTest(x) => self.check_bool_expr(&x.test, false, errors),
@@ -4733,6 +4777,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(cls) = &class.0 {
             let class_bases = self.get_base_types_for_class(cls);
             let class_field_map = self.get_class_field_map(cls);
+            self.validate_type_lookup_class(cls, cls.range(self), errors);
             self.check_consistent_override_for_class(cls, class_bases, &class_field_map, errors);
             self.check_descriptor_inheritance(cls, class_bases, errors);
             self.check_variance_for_class(cls, errors);
@@ -4948,10 +4993,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// #3728: flag `@abstractmethod` on a method of a class that is not abstract
-    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Such a class is
-    /// directly instantiable yet carries an unimplemented method. This runs as a
-    /// class-level diagnostic (alongside the override checks), so it forces no
-    /// field resolution for importers of the class and stays lazy.
+    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Stubs
+    /// can omit the runtime metaclass, so defer to the abstract-member check
+    /// if it already treats the method as abstract. This runs as a class-level
+    /// diagnostic without forcing field resolution for importers.
     fn check_invalid_abstract_methods(
         &self,
         cls: &Class,
@@ -4971,6 +5016,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // ones) and gives the definition range to report at.
             if field.is_abstract()
                 && let Some(range) = cls_fields.field_decl_range(name)
+                && !self
+                    .get_abstract_members_for_class(cls)
+                    .unimplemented_abstract_methods()
+                    .contains(name)
             {
                 self.error(
                     errors,
@@ -5395,6 +5444,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             NarrowOp::And(ops) | NarrowOp::Or(ops) => {
                 ops.iter().find_map(Self::extract_facet_from_op)
             }
+            NarrowOp::JoinBranch(narrow) => Self::extract_facet_from_op(&narrow.op),
         }
     }
 
@@ -5451,7 +5501,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     )
                 }
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => match_args,
+            Type::Any(style) if style.is_error() => match_args,
             _ => self.error_with_context(
                 errors,
                 range,
@@ -5637,8 +5687,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // checks the value against the inherited annotation.
                 let inherited_ty = class_key.and_then(|k| {
                     let cls = self.get_idx(k).0?;
-                    self.get_inherited_type_and_annotation(&cls, name)
-                        .1
+                    self.get_inherited_annotation(&cls, name)
                         .map(|annot| annot.get_type().clone())
                 });
                 let hint = inherited_ty.as_ref().map(|ty| HintRef::new(ty, None));
@@ -5705,13 +5754,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         ),
                     );
                 }
-                Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self
-                    .error_unknown_from_error(
-                        errors,
-                        name_range,
-                        expr.range(),
-                        format!("The type of `{name}`"),
-                    ),
+                Type::Any(style) if style.is_error() => self.error_unknown_from_error(
+                    errors,
+                    name_range,
+                    expr.range(),
+                    format!("The type of `{name}`"),
+                ),
                 Type::Any(AnyStyle::Explicit) => {
                     self.error_explicit_any_use(errors, name_range, format!("The type of `{name}`"))
                 }
@@ -5813,8 +5861,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 implicit_return,
                 yields,
                 yield_froms,
+                is_generator,
             } => {
-                let is_generator = !(yields.is_empty() && yield_froms.is_empty());
                 let returns = returns.iter().map(|k| self.get_idx(*k).ty().clone());
                 let implicit_return = self.get_idx(*implicit_return);
                 // TODO: It should always be a no-op to include a `Type::Never` in unions, but
@@ -5859,7 +5907,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         &any,
                     )
                 };
-                if is_generator {
+                if *is_generator {
                     let yield_ty = self.unions({
                         let yield_tys =
                             yields.iter().map(|idx| self.get_idx(*idx).yield_ty.clone());
@@ -6090,13 +6138,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .to_owned(),
                     );
                 }
-                Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self
-                    .error_unknown_from_error(
-                        errors,
-                        range,
-                        range,
-                        "The type of the returned value",
-                    ),
+                Type::Any(style) if style.is_error() => self.error_unknown_from_error(
+                    errors,
+                    range,
+                    range,
+                    "The type of the returned value",
+                ),
                 Type::Any(AnyStyle::Explicit) => {
                     self.error_explicit_any_use(errors, range, "The type of the returned value")
                 }
@@ -6191,49 +6238,47 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
     }
 
-    /// Whether an exception raised inside a `with` body may be suppressed by the
-    /// context manager, per
+    /// What the `__exit__` (`__aexit__` if async) of `context_manager_type` returns when called
+    /// with an exception, with any errors from the call swallowed.
+    fn context_exit_with_exception(&self, context_manager_type: &Type, kind: IsAsync) -> Type {
+        let range = TextRange::default();
+        let [arg1, arg2, arg3] = self.context_exit_exception_types();
+        self.call_context_exit(
+            context_manager_type,
+            kind,
+            range,
+            &[
+                CallArg::ty(&arg1, range),
+                CallArg::ty(&arg2, range),
+                CallArg::ty(&arg3, range),
+            ],
+            &self.error_swallower(),
+            &self.error_swallower(),
+            None,
+        )
+    }
+
+    /// Whether an exception raised inside a `with` body may be suppressed by the context manager
+    /// whose `__exit__` returns `exit` for it (see `Binding::ContextExit`), per
     /// https://typing.python.org/en/latest/spec/exceptions.html#context-managers.
-    fn context_manager_suppresses(&self, context_manager_type: &Type, kind: IsAsync) -> bool {
-        let exit = self
-            .context_value_exit(
-                context_manager_type,
-                kind,
-                TextRange::default(),
-                &self.error_swallower(),
-                None,
-            )
-            .with_exception;
-        match &exit {
+    fn exit_may_suppress(&self, exit: &Type) -> bool {
+        match exit {
             Type::Literal(lit) if let Lit::Bool(b) = lit.value => b,
             Type::ClassType(cls) => cls == self.stdlib.bool(),
             _ => false, // Default to assuming exceptions are not suppressed
         }
     }
 
-    /// Whether `__exit__` is known not to suppress exceptions.
+    /// Whether an `__exit__` that returns `exit` for an exception is known not to suppress it.
     ///
-    /// This is deliberately not the negation of `context_manager_suppresses`. That predicate
+    /// This is deliberately not the negation of `exit_may_suppress`. That predicate
     /// answers "definitely suppresses" and treats everything it cannot interpret as
     /// non-suppressing, which is the right default when inferring an implicit return but the
     /// wrong one for claiming code is dead: a gradual, erroneous, or merely unusual `__exit__`
     /// would then be read as proof. Here anything we cannot interpret answers `false`, so both
     /// predicates default to "cannot tell" and a diagnostic never rests on an unread type.
-    fn context_manager_definitely_does_not_suppress(
-        &self,
-        context_manager_type: &Type,
-        kind: IsAsync,
-    ) -> bool {
-        let exit = self
-            .context_value_exit(
-                context_manager_type,
-                kind,
-                TextRange::default(),
-                &self.error_swallower(),
-                None,
-            )
-            .with_exception;
-        match &exit {
+    fn exit_never_suppresses(&self, exit: &Type) -> bool {
+        match exit {
             Type::None => true,
             Type::Literal(lit) if let Lit::Bool(b) = lit.value => !b,
             Type::ClassType(cls) => cls == self.stdlib.none_type(),
@@ -6312,13 +6357,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             DivergenceQuestion::DeadCode => self.statement_is_a_diverging_call(k),
                         }
                 }
-                LastStmt::With(kind) => match question {
-                    DivergenceQuestion::ImplicitReturn => {
-                        !self.context_manager_suppresses(e.ty(), *kind)
-                    }
-                    DivergenceQuestion::DeadCode => {
-                        self.context_manager_definitely_does_not_suppress(e.ty(), *kind)
-                    }
+                LastStmt::With(_) => match question {
+                    DivergenceQuestion::ImplicitReturn => !self.exit_may_suppress(e.ty()),
+                    DivergenceQuestion::DeadCode => self.exit_never_suppresses(e.ty()),
                 },
                 // A `match` with no irrefutable case is passed only when some value escapes
                 // every pattern. That is the proof behind `unreachable-match-case` and the
@@ -7194,7 +7235,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } = self.get_idx(k)
         {
             // Validate the annotation but always preserve the special TypeVarTuple type,
-            // so that solve_legacy_tparam can recognize it downstream.
+            // so that solve_legacy_type_params can recognize it downstream.
             self.check_type(&ty, want, x.range(), errors, &|| {
                 TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
             });
@@ -7378,7 +7419,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // `__init__.py`-defined name and a submodule of the same name
         // exist, Python prefers the submodule).
         if !is_self_import && self.exports.export_exists(m, name) {
-            if self.exports.is_implicit_reexport(m, name) && !fallback.is_unreachable {
+            if self.exports.is_implicit_reexport(m, name) {
                 errors
                     .error_builder(
                         fallback.diagnostic.range,
@@ -7398,8 +7439,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             FindingOrError::Finding(finding) => {
                 // The statement's `Binding::Module` reports the parent's error. Suppress
                 // only the same diagnostic kind, not independent submodule failures.
-                if !fallback.is_unreachable
-                    && let Some(error) = &finding.error
+                if let Some(error) = &finding.error
                     && self
                         .exports
                         .module_exists(m)
@@ -7451,15 +7491,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             FindingOrError::Finding(_) => {}
         }
         if matches!(submodule_error, FindError::MissingImport(..)) {
-            if !fallback.is_unreachable {
-                errors
-                    .error_builder(
-                        fallback.diagnostic.range,
-                        ErrorKind::MissingModuleAttribute,
-                        format!("Could not import `{name}` from `{m}`"),
-                    )
-                    .emit();
-            }
+            errors
+                .error_builder(
+                    fallback.diagnostic.range,
+                    ErrorKind::MissingModuleAttribute,
+                    format!("Could not import `{name}` from `{m}`"),
+                )
+                .emit();
             self.heap.mk_any(AnyStyle::MissingImport)
         } else {
             self.heap.mk_any_implicit()
@@ -7557,14 +7595,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let [branch] = branches {
             return self.get_idx(branch.value_key).clone();
         }
-        self.join_phi_answers(
-            self.phi_branch_answers(branches)
-                .map(|(_, answer)| answer.clone())
-                .collect(),
-            join_style.map(|idx| self.get_idx(*idx)),
-            written_facets,
-            &|ts| self.unions(ts),
-        )
+        let answers: Vec<TypeInfo> = self
+            .phi_branch_answers(branches)
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        // A join leaves out the answers whose type is `Never`, and with one answer left, that
+        // answer is the join whatever the base and the writes are, so they are solved only for a
+        // join of two answers or more.
+        let (base, written_facets) = if answers
+            .iter()
+            .filter(|answer| !answer.ty().is_never())
+            .count()
+            < 2
+        {
+            (JoinStyle::SimpleMerge, None)
+        } else {
+            (join_style.map(|idx| self.get_idx(*idx)), written_facets)
+        };
+        self.join_phi_answers(answers, base, written_facets, &|ts| self.unions(ts))
     }
 
     /// Join the answers of a phi's branches, given the answer of its base and the writes to the
@@ -7638,6 +7686,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
+    /// Whether some branch of the `Binding::Phi` at `phi` whose value is one of `values` reaches its
+    /// join, and no other branch does, deciding reach as `phi_branch_answers` does.
+    pub(crate) fn only_live_branches(&self, phi: Idx<Key>, values: &[Idx<Key>]) -> bool {
+        let Binding::Phi(_, branches, _) = self.bindings().get(phi) else {
+            unreachable!("a narrow through a join's branches names a phi")
+        };
+        let filtered = branches.len() > 1;
+        let reaches = |info: &&BranchInfo| {
+            !filtered || info.reach.is_none_or(|path| self.label_path_reaches(path))
+        };
+        let (holding, others): (Vec<_>, Vec<_>) = branches
+            .iter()
+            .partition(|info| values.contains(&info.value_key));
+        holding.iter().any(reaches) && !others.iter().any(reaches)
+    }
+
     /// The answers of the branches that a `Phi` joins, each with its branch. A single branch is
     /// always joined. Otherwise a branch is left out when its path of the merge's label does not
     /// reach the merge (its termination key solves to `Never`, such as after a `NoReturn` call),
@@ -7674,21 +7738,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if ks.len() == 1 {
             self.get_idx(*ks.first().unwrap()).clone()
         } else {
-            let type_infos = ks
-                .iter()
-                .filter_map(|k| {
-                    let t = self.get_idx(*k);
-                    // Filter out all `@overload`-decorated types except the one that
-                    // accumulates all signatures into a Type::Overload.
-                    if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
-                        || !t.ty().is_overload()
-                    {
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
+            let type_infos = if let Some(effects) = &phi.effects {
+                self.loop_field_answers(phi.entering, effects)
+            } else {
+                ks.iter()
+                    .filter_map(|k| {
+                        let t = self.get_idx(*k);
+                        // Filter out all `@overload`-decorated types except the one that
+                        // accumulates all signatures into a Type::Overload.
+                        if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
+                            || !t.ty().is_overload()
+                        {
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let union_types = |ts| widen_loop_tuples(self.unions(ts), self, self.heap);
             if let Some(written_facets) = phi.written_facets {
                 // Every back edge keeps the value entering the loop, so the phi narrows it.
@@ -7710,35 +7777,67 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Handle `Binding::AssignToAttribute` in binding_to_type_info.
-    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    /// A field absent on entry cannot survive a join with the zero-iteration path.
+    /// Read only the last store of each field that can survive. The ordinary bindings still
+    /// check all the stores and retain the intermediate states for reads and exceptional exits.
+    #[inline(never)]
+    fn loop_field_answers(
+        &self,
+        entering: Idx<Key>,
+        effects: &[(Name, Idx<Key>)],
+    ) -> Vec<TypeInfo> {
+        let entering = self.get_idx(entering);
+        let mut back = entering.clone();
+        for (field, key) in effects {
+            let facet = FacetKind::Attribute(field.clone());
+            if entering.has_facet(&facet) {
+                let ty = self.get_idx(*key).type_at_facet(&facet).cloned();
+                back.update_for_assignment(&Vec1::new(facet), ty);
+            }
+        }
+        vec![back, entering.clone()]
+    }
+
+    /// A store reads its actual receiver even if the loop head has already checked the RHS.
     #[inline(never)]
     fn binding_to_type_info_assign_to_attribute(
         &self,
-        attr: &ExprAttribute,
-        got: &ExprOrBinding,
-        allow_assign_to_final: bool,
+        store: &AssignToAttribute,
         errors: &ErrorCollector,
     ) -> TypeInfo {
-        // NOTE: Deterministic pinning of placeholder types based on first use relies on an
-        // invariant: if `got` is used in the binding for a class field, we must always solve
-        // that `ClassField` binding *before* analyzing `got`.
-        //
-        // This should be the case since contextual typing requires working out the class field
-        // type information first, but is difficult to see from a skim.
+        let attr = &store.attr;
+        // Resolve the field before the RHS: a class field can pin its first use here.
         let base = self.expr_infer(&attr.value, errors);
-        self.check_private_module_attribute_access(&base, &attr.attr, errors);
+        let narrowed = match store.effect {
+            Some(effect) => self
+                .get_idx(effect)
+                .type_at_facet(&FacetKind::Attribute(attr.attr.id.clone()))
+                .cloned(),
+            None => self.check_attribute_effect(&base, store, errors),
+        };
+        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), narrowed)
+    }
+
+    #[inline(never)]
+    fn check_attribute_effect(
+        &self,
+        base: &Type,
+        store: &AssignToAttribute,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let attr = &store.attr;
+        self.check_private_module_attribute_access(base, &attr.attr, errors);
         self.record_attribute_definition_index(
-            &base,
+            base,
             &attr.attr.id,
             attr.attr.range,
             AttributeReferenceKind::Textual,
         );
         let res = self.check_assign_to_attribute_and_infer_narrow(
-            &base,
+            base,
             &attr.attr.id,
-            got,
-            allow_assign_to_final,
+            &store.value,
+            store.allow_assign_to_final,
             attr.range,
             errors,
         );
@@ -7746,7 +7845,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(ty) = &res.target_type {
             self.record_type_trace(attr.range, ty);
         }
-        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), res.narrowed)
+        res.narrowed
     }
 
     /// The value of the name that a store to the facet `target`, an attribute or an item, goes
@@ -7918,7 +8017,35 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
         match update {
-            DeleteFacetUpdate::Clear(facets) => type_info.update_for_assignment(&facets, None),
+            DeleteFacetUpdate::Clear(facets) => {
+                type_info.update_for_assignment(&facets, None);
+                // `del x.attr` undoes the `HasAttr["attr"]` that `hasattr(x, "attr")` intersected
+                // into the type of `x`, and `del x.y.attr` does the same for the facet `x.y`.
+                if let FacetKind::Attribute(attr) = facets.last() {
+                    let owner = &facets[..facets.len() - 1];
+                    let owner = Vec1::try_from_vec(owner.to_vec()).ok();
+                    let owner_ty = match &owner {
+                        None => type_info.ty().clone(),
+                        Some(owner) => owner
+                            .iter()
+                            .fold(type_info.clone(), |info, facet| {
+                                info.at_facet(facet, Type::any_implicit)
+                            })
+                            .into_ty(),
+                    };
+                    let without_has_attr = self.distribute_over_union(&owner_ty, |member| {
+                        let mut member = member.clone();
+                        member.remove_has_attr(self.stdlib, &|name| name == attr);
+                        member
+                    });
+                    if without_has_attr != owner_ty {
+                        type_info = match &owner {
+                            None => type_info.with_ty(without_has_attr),
+                            Some(owner) => type_info.with_narrow(owner, without_has_attr),
+                        };
+                    }
+                }
+            }
             DeleteFacetUpdate::InvalidateIndexes(facets) => {
                 type_info.invalidate_all_indexes_for_assignment(&facets)
             }
@@ -7947,7 +8074,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // results could preserve sharing by being represented as aliases.
         self.get_idx(fwd)
             .clone()
-            .map_ty(|ty| ty.promote_shallow(self.stdlib))
+            .map_ty(|ty| ty.promote_captured_read(self.stdlib))
     }
 
     pub(crate) fn binding_to_type_info(
@@ -7956,7 +8083,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         match binding {
-            Binding::Forward(k) | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FieldRead { source: k, .. }
+            | Binding::Forward(k)
+            | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                self.get_idx(checkpoint.target).clone()
+            }
             Binding::PromoteForward(k) => self.resolve_promote_forward(*k),
             Binding::ForwardToFirstUse(k) => {
                 if let Some(def_idx) = self.def_idx_for_forward_to_first_use(*k)
@@ -7973,6 +8106,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.binding_to_type_info_phi(join_style, branches, *written_facets)
             }
             Binding::LoopPhi(phi) => self.binding_to_type_info_loop_phi(phi),
+            Binding::Gated(x) => {
+                let (gate, key) = **x;
+                if self.get_idx(gate).ty().is_never() {
+                    TypeInfo::of_ty(self.heap.mk_never())
+                } else {
+                    self.get_idx(key).clone()
+                }
+            }
+            Binding::ClassFallback(x) => {
+                if x.unset_nodes
+                    .as_deref()
+                    .is_none_or(|nodes| self.some_unset_path_continues(nodes))
+                {
+                    let branches = [x.class, x.module].map(|value_key| BranchInfo {
+                        value_key,
+                        reach: None,
+                    });
+                    self.binding_to_type_info_phi(&JoinStyle::SimpleMerge, &branches, None)
+                } else {
+                    self.get_idx(x.class).clone()
+                }
+            }
             Binding::NameAssign(x) => {
                 // Receiver-constrained class assignments behave like
                 // annotated names: the implicit class receiver pins the
@@ -7986,12 +8141,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.binding_to_type_info_name_assign(binding, x.expr.as_ref(), errors)
                 }
             }
-            Binding::AssignToAttribute(x) => self.binding_to_type_info_assign_to_attribute(
-                &x.attr,
-                &x.value,
-                x.allow_assign_to_final,
-                errors,
-            ),
+            Binding::AttributeEffect(store, receiver) => {
+                self.attribute_effect(*store, *receiver, errors)
+            }
+            Binding::AssignToAttribute(x) => {
+                self.binding_to_type_info_assign_to_attribute(x, errors)
+            }
             Binding::AssignToSubscript(x) => {
                 self.binding_to_type_info_assign_to_subscript(&x.0, &x.1, errors)
             }
@@ -8003,6 +8158,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 TypeInfo::of_ty(self.binding_to_type(binding, errors))
             }
         }
+    }
+
+    #[inline(never)]
+    fn attribute_effect(
+        &self,
+        store: Idx<Key>,
+        receiver: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let Binding::AssignToAttribute(x) = self.bindings().get(store) else {
+            unreachable!("an attribute effect belongs to a direct attribute assignment")
+        };
+        let base = self.get_idx(receiver).ty().clone();
+        let narrowed = self.check_attribute_effect(&base, x, errors);
+        let mut result = TypeInfo::of_ty(base);
+        result.update_for_assignment(
+            &Vec1::new(FacetKind::Attribute(x.attr.attr.id.clone())),
+            narrowed,
+        );
+        result
     }
 
     fn populate_dict_literal_facets(
@@ -8124,8 +8299,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let base = self.expr_infer(&subscript.value, errors);
         self.record_typed_dict_key_index(&base, &subscript.slice);
         let slice_ty = self.expr_infer(&subscript.slice, errors);
-        let assigned_ty = self.distribute_over_union(&base, |base| {
-            self.distribute_over_union(&slice_ty, |key| {
+        let assigned_ty = self.distribute_over_union_or_never(&base, |base| {
+            self.distribute_over_union_or_never(&slice_ty, |key| {
                 match (base, key) {
                     (Type::ClassType(typed_dict), key)
                         if self.is_typed_dict_class(typed_dict.class_object())
@@ -8160,6 +8335,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             subscript.range(),
                             errors,
                         )
+                    }
+                    // A `Never` key does not determine a field, so only the value's own errors
+                    // are reported.
+                    (Type::ClassType(typed_dict), Type::Never(_))
+                        if self.is_typed_dict_class(typed_dict.class_object()) =>
+                    {
+                        match value {
+                            ExprOrBinding::Expr(e) => self.expr_infer(e, errors),
+                            ExprOrBinding::Binding(b) => {
+                                self.solve_binding(b, subscript.range, errors).into_ty()
+                            }
+                        }
                     }
                     // An anonymous TypedDict has no required or read-only keys, and its extra
                     // items type is the union of its field types, so any string key can be
@@ -8467,12 +8654,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_to_type(&self, binding: &Binding, errors: &ErrorCollector) -> Type {
         match binding {
             Binding::Forward(..)
+            | Binding::FlowCheckpoint(..)
             | Binding::PatternCapture(..)
             | Binding::PromoteForward(..)
             | Binding::ForwardToFirstUse(..)
             | Binding::Phi(..)
             | Binding::LoopPhi(..)
+            | Binding::Gated(..)
+            | Binding::ClassFallback(..)
             | Binding::Narrow(..)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(..)
@@ -8491,15 +8683,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::Exhaustive(x) => self.binding_to_type_exhaustive(&x.narrow_entries),
             Binding::SuppressedException(x) => {
-                let body_terminates = x.body.is_none_or(|body| self.get_idx(body).ty().is_never());
-                if body_terminates
-                    && !x.contexts.iter().any(|context| {
-                        self.context_manager_suppresses(self.get_idx(*context).ty(), x.kind)
-                    })
-                {
-                    self.heap.mk_never()
+                let suppressed = x
+                    .exits
+                    .iter()
+                    .any(|exit| self.exit_may_suppress(self.get_idx(exit).ty()));
+                let end_live = x.end.is_some_and(|end| !self.get_idx(end).ty().is_never());
+                let live = if x.when_suppressed {
+                    suppressed || end_live
                 } else {
+                    !suppressed || end_live
+                };
+                if live {
                     self.heap.mk_none()
+                } else {
+                    self.heap.mk_never()
                 }
             }
             Binding::BranchTest(x) => {
@@ -8573,6 +8770,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     None,
                 )
             }
+            Binding::PatternMatchMappingRest(subject) => {
+                // A member of the subject that is not a mapping does not match the pattern.
+                let subject = self.get_idx(*subject);
+                self.distribute_over_union(subject.ty(), |mapping| {
+                    self.unwrap_mapping(mapping).map_or_else(
+                        || self.heap.mk_never(),
+                        |(key, value)| self.heap.mk_class_type(self.stdlib.dict(key, value)),
+                    )
+                })
+            }
             Binding::PatternMatchClassPositional(pattern) => self
                 .binding_to_type_pattern_match_class_positional(
                     pattern.1, pattern.2, pattern.3, errors,
@@ -8618,7 +8825,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special TypeVar type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });
@@ -8640,7 +8847,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special ParamSpec type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });
@@ -8669,6 +8876,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::ContextValue(ann, e, range, kind, _) => {
                 self.binding_to_type_context_value(*ann, *e, *range, *kind, errors)
+            }
+            Binding::ContextExit(context, kind) => {
+                self.context_exit_with_exception(self.get_idx(*context).ty(), *kind)
             }
             Binding::UnpackedValue(value) => self.binding_to_type_unpacked_value(
                 value.annotation,
@@ -9211,8 +9421,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name =
-                        IdentityIgnored(Some((self.module().name(), (*ta.name).clone())));
+                    f.display_name = IdentityIgnored(
+                        (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
+                    );
                 }
                 Some(aliased_type)
             }
@@ -9250,17 +9461,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // A quantified *value* (e.g. an `IntVar` used in value position) is
             // validated like its type form: convert via `to_type` so the same
             // kind check applies.
-            Type::QuantifiedValue(q) | Type::ArgsValue(q) | Type::KwargsValue(q)
-                if !self.scoped_class_tparam_in_scope(&q, range) =>
-            {
-                self.error(
-                    errors,
-                    range,
-                    ErrorKind::InvalidTypeVar,
-                    format!("Type variable `{}` is not in scope", q.name()),
-                );
-                Some(self.heap.mk_any_error())
-            }
             Type::QuantifiedValue(q) => Some(self.validate_untyped_type_var_context(
                 q.to_type(self.heap),
                 range,

@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
@@ -237,7 +238,7 @@ impl AnchorIndex {
 /// owning definition and index, and `origin` prevents collisions between quantifieds of different
 /// kinds at the same anchor. The module is named by its key, its name and path, because two files
 /// can have the same module name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuantifiedIdentity {
     pub module: ModuleKey,
     pub anchor: AnchorIndex,
@@ -256,6 +257,23 @@ impl Ord for QuantifiedIdentity {
             .cmp(&other.module)
             .then_with(|| self.anchor.cmp(&other.anchor))
             .then_with(|| self.origin.cmp(&other.origin))
+    }
+}
+
+/// Hashes the module, the anchor and which origin the identity has, with a declared origin
+/// represented by its declaration's id alone: the rest of a `TParamDecl`, its module and what it
+/// writes, is fixed by the declaration. Every type argument hashes its parameter's identity, so
+/// hashing only what tells identities apart keeps hashing a type with type arguments cheap.
+impl Hash for QuantifiedIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.module.hash(state);
+        self.anchor.hash(state);
+        match &self.origin {
+            QuantifiedOrigin::ScopedLegacy(decl)
+            | QuantifiedOrigin::InferredLegacy(decl)
+            | QuantifiedOrigin::Pep695(decl) => decl.id.hash(state),
+            origin => mem::discriminant(origin).hash(state),
+        }
     }
 }
 
@@ -322,6 +340,11 @@ pub struct Quantified {
 }
 
 impl Quantified {
+    /// Clear the boundary-finalization marker and report whether it was set.
+    pub fn take_finalization_marker(&mut self) -> bool {
+        mem::take(&mut self.needs_finalization)
+    }
+
     pub fn with_needs_finalization(self) -> Self {
         Self {
             needs_finalization: true,
@@ -837,6 +860,18 @@ impl Quantified {
             .unwrap_or_else(|never| match never {})
     }
 
+    /// The gradual form of the quantified, as `as_gradual_type` computes it, if it has a default.
+    /// The default is read once.
+    pub fn gradual_default<E: TypeEnv + ?Sized>(&self, env: &E) -> Option<Type> {
+        let default = self.default(env)?;
+        Some(
+            self.try_gradual_type_of(Some(default), env, 0, &mut |_, depth| {
+                Ok::<_, Infallible>(depth)
+            })
+            .unwrap_or_else(|never| match never {}),
+        )
+    }
+
     /// Compute the ordinary gradual argument, giving the caller a chance to
     /// bound every borrowed default before it is copied. `before_copy` returns
     /// the deepest position in the copied default for checking nested defaults.
@@ -854,6 +889,17 @@ impl Quantified {
         depth: usize,
         before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
     ) -> Result<Type, Limit> {
+        self.try_gradual_type_of(self.default(env), env, depth, before_copy)
+    }
+
+    /// The gradual form of the quantified given its default, `default`.
+    fn try_gradual_type_of<E: TypeEnv + ?Sized, Limit>(
+        &self,
+        default: Option<&Type>,
+        env: &E,
+        depth: usize,
+        before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
+    ) -> Result<Type, Limit> {
         let mut expanding = match &self.identity.origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
@@ -862,7 +908,7 @@ impl Quantified {
         };
         Self::try_gradual_type_of_default(
             self.kind(),
-            self.default(env),
+            default,
             &mut expanding,
             env,
             depth,

@@ -41,6 +41,7 @@ use ruff_python_ast::ExprContext;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Pattern;
+use ruff_python_ast::PatternOrKeyword;
 use ruff_python_ast::StmtFunctionDef;
 use ruff_python_ast::StmtImportFrom;
 use ruff_python_ast::name::Name;
@@ -664,6 +665,7 @@ impl Transaction<'_> {
             let type_env = self.type_env(handle);
             let bindings = answers.bindings();
             let matcher = SkimMatcherV2::default();
+            let mut walk = bindings.use_def();
             for idx in bindings.available_definitions(position) {
                 let key = bindings.idx_to_key(idx);
                 let binding = bindings.get(idx);
@@ -681,8 +683,13 @@ impl Transaction<'_> {
                     continue;
                 }
                 let ty = answers.get_type_at(idx);
-                let export_info =
-                    self.key_to_export_with_solver(&solver, handle, idx, FindPreference::default());
+                let export_info = self.key_to_export_with_solver(
+                    &solver,
+                    &mut walk,
+                    handle,
+                    idx,
+                    FindPreference::default(),
+                );
 
                 let kind = if let Some((_, ref export)) = export_info {
                     export
@@ -1231,13 +1238,15 @@ impl Transaction<'_> {
         if position <= arguments.range.start() || !arguments.range.contains(position) {
             return;
         }
-        let keyword = arguments
-            .keywords
-            .iter()
-            .find(|keyword| keyword.attr.range().contains_inclusive(position));
+        let keywords = || {
+            arguments.items.iter().filter_map(|item| match item {
+                PatternOrKeyword::Pattern(_) => None,
+                PatternOrKeyword::Keyword(keyword) => Some(keyword),
+            })
+        };
+        let keyword = keywords().find(|keyword| keyword.attr.range().contains_inclusive(position));
         let positional = arguments
-            .patterns
-            .iter()
+            .iter_positionals()
             .enumerate()
             .find_map(|(index, pattern)| {
                 if let Pattern::MatchAs(capture) = pattern
@@ -1256,15 +1265,13 @@ impl Transaction<'_> {
             range
         } else {
             // Only gaps between direct arguments can begin a new keyword name.
-            if arguments
-                .patterns
-                .iter()
-                .any(|pattern| pattern.range().contains_inclusive(position))
-                || arguments
-                    .keywords
-                    .iter()
-                    .any(|keyword| keyword.range().contains_inclusive(position))
-            {
+            if arguments.items.iter().any(|item| {
+                let range = match item {
+                    PatternOrKeyword::Pattern(pattern) => pattern.range(),
+                    PatternOrKeyword::Keyword(keyword) => keyword.range(),
+                };
+                range.contains_inclusive(position)
+            }) {
                 return;
             }
             let Some(tokens) = self
@@ -1295,9 +1302,7 @@ impl Transaction<'_> {
             return;
         };
         let prefix = module_info.code_at(TextRange::new(replacement_range.start(), position));
-        let mut used: SmallSet<Name> = arguments
-            .keywords
-            .iter()
+        let mut used: SmallSet<Name> = keywords()
             .filter(|argument| {
                 Some(argument.attr.range()) != keyword.map(|keyword| keyword.attr.range())
             })
@@ -1316,7 +1321,7 @@ impl Transaction<'_> {
                 },
                 _ => return Vec::new(),
             };
-            if !arguments.patterns.is_empty()
+            if arguments.iter_positionals().next().is_some()
                 && let Type::Tuple(Tuple::Concrete(match_args)) = solver.type_of_attr_get(
                     &instance_ty,
                     &dunder::MATCH_ARGS,
@@ -1327,7 +1332,7 @@ impl Transaction<'_> {
                     "completion_match_class_keywords",
                 )
             {
-                for (index, _) in arguments.patterns.iter().enumerate() {
+                for (index, _) in arguments.iter_positionals().enumerate() {
                     if positional.is_some_and(|(current, _)| current == index) {
                         continue;
                     }
@@ -1553,9 +1558,7 @@ impl Transaction<'_> {
                     .and_then(|nodes| self.expected_match_value_type(handle, nodes))
                     .or_else(|| self.get_expected_type_at(handle, position));
                 allow_function_call_parens = true;
-                if let Some(answers) = self.get_answers(handle)
-                    && let Some(base_type) = answers.get_type_trace(base_range)
-                {
+                if let Some(base_type) = self.get_type_trace(handle, base_range) {
                     // Polars resolves `col.name` against the enclosing DataFrame operation.
                     if let Type::ClassType(cls) = &base_type
                         && is_polars_col(cls.class_object())

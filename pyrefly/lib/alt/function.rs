@@ -181,7 +181,7 @@ impl OverrideCorrespondence {
             AnnotationTarget::Return(_) => Some(Self::Return),
             AnnotationTarget::ArgsParam(_) => Some(Self::Varargs),
             AnnotationTarget::KwargsParam(_) => Some(Self::Kwargs),
-            AnnotationTarget::Param(name) => {
+            AnnotationTarget::Param(name) | AnnotationTarget::InitReceiver(name) => {
                 let params = &def.parameters;
                 if let Some(index) = params.posonlyargs.iter().position(|p| &p.name().id == name) {
                     return Some(Self::PositionalOnly(index));
@@ -2838,10 +2838,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn step_pred(&self, pred: &mut Option<Idx<Key>>) -> Option<Idx<KeyDecoratedFunction>> {
         let pred_idx = (*pred)?;
         let mut b = self.bindings().get(pred_idx);
-        while let Binding::Forward(k) | Binding::PromoteForward(k) | Binding::ForwardToFirstUse(k) =
-            b
-        {
-            b = self.bindings().get(*k);
+        while let Some(k) = b.forward_target() {
+            b = self.bindings().get(k);
         }
         if let Binding::Function {
             decorated_idx,

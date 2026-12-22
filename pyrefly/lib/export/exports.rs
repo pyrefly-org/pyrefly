@@ -35,9 +35,11 @@ use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
 use crate::export::symbols::FlatSymbols;
 use crate::state::loader::FindingOrError;
+use crate::state::module_timings::TimingScope;
 use crate::state::pytest::PytestFixtureDefinition;
 use crate::state::pytest::collect_pytest_fixture_definitions;
 use crate::state::state::ModuleChanges;
+use crate::state::state::NameDep;
 
 /// Find the exports of a given module. Beware: these APIs record dependencies between modules during lookups. Using the
 /// wrong API can lead to invalidation bugs.
@@ -58,6 +60,15 @@ pub(crate) trait LookupExport {
 
     /// Get all export names for a module. Records no dependencies.
     fn get_every_export_untracked(&self, module: ModuleName) -> Option<SmallSet<Name>>;
+
+    /// Get all export names for a module. Records a dependency on which names the module exports.
+    fn get_every_export(&self, module: ModuleName) -> Option<SmallSet<Name>>;
+
+    /// Get the names that a module defines itself, rather than through a star import, other than
+    /// implicit globals such as `__name__` and names defined only under
+    /// `if __name__ == "__main__":`, which aren't exported. Records a dependency on which names the
+    /// module defines.
+    fn defined_names(&self, module: ModuleName) -> Option<SmallSet<Name>>;
 
     /// Check if a submodule is imported implicitly. Records a dependency on `name` from `module` regardless of if it exists.
     fn is_submodule_imported_implicitly(&self, module: ModuleName, name: &Name) -> bool;
@@ -82,6 +93,12 @@ pub(crate) trait LookupExport {
 
     /// Get where an export originates. Records a dependency on `name` from `module` regardless of if it exists.
     fn export_origin(&self, module: ModuleName, name: &Name) -> ExportOrigin;
+
+    /// A scope for computing a lazy calculation of the `Exports` of this lookup's module, as
+    /// `Exports` is always given the lookup of its own module. See `ModuleTimings`.
+    fn time_exports(&self) -> Option<TimingScope<'_>> {
+        None
+    }
 }
 
 /// Result of checking whether an export is `Final`, including the defining module and name
@@ -155,6 +172,9 @@ pub(crate) struct Exports {
     symbols: Option<FlatSymbols>,
     /// Fixture metadata remains available after the module AST is evicted.
     pytest_fixtures: Vec<PytestFixtureDefinition>,
+    /// For a partial shape-stub file, the module beneath it. Every name that the module beneath
+    /// exports and the file doesn't define is also a name of the file.
+    upstream: Option<ModuleName>,
 }
 
 impl Display for Exports {
@@ -172,10 +192,12 @@ impl Display for Exports {
 
 impl Exports {
     /// When `build_symbols` is true, retain the flat table of supported source
-    /// declarations used by IDE symbol features; exports are always built.
+    /// declarations used by IDE symbol features; exports are always built. `is_partial` says
+    /// whether the module is a partial shape-stub file.
     pub(crate) fn new(
         x: &[Stmt],
         module_info: &Module,
+        is_partial: bool,
         sys_info: SysInfo,
         build_symbols: bool,
     ) -> Self {
@@ -196,6 +218,17 @@ impl Exports {
         let partially_known_dunder_all = Self::get_partially_known_dunder_all(&definitions);
         let explicit_dunder_all_names = Self::compute_explicit_dunder_all_names(&definitions);
         definitions.ensure_dunder_all(module_info.path().style());
+        let upstream = is_partial.then(|| ModuleName::upstream(module_info.name()));
+        // Without an `__all__` of its own, a partial file's star imports also import those of the
+        // module beneath it.
+        if let Some(upstream) = upstream
+            && definitions.dunder_all.kind != DunderAllKind::Specified
+        {
+            definitions
+                .dunder_all
+                .entries
+                .push(DunderAllEntry::Module(TextRange::default(), upstream));
+        }
         if module_info.name() == ModuleName::builtins() {
             // The `builtins` module is a bit weird. It has no `__all__` in TypeShed,
             // if you do `from builtins import *` it behaves weirdly, and things that
@@ -224,7 +257,37 @@ impl Exports {
             declaration_docstrings,
             symbols,
             pytest_fixtures: collect_pytest_fixture_definitions(x),
+            upstream,
         }
+    }
+
+    /// The module scope has already been walked, including its implicit globals. The
+    /// binder consumes these tables but needs none of the export-only metadata.
+    pub(crate) fn definitions_for_binding(&self) -> Definitions {
+        Definitions {
+            definitions: self.definitions.definitions.clone(),
+            import_all: self.definitions.import_all.clone(),
+            final_names: self.definitions.final_names.clone(),
+            last_finally_or_class: self.definitions.last_finally_or_class,
+            ..Definitions::default()
+        }
+    }
+
+    /// For a partial shape-stub file, the module beneath it.
+    pub(crate) fn upstream(&self) -> Option<ModuleName> {
+        self.upstream
+    }
+
+    /// The module beneath this partial shape-stub file, if `name` is one of the file's names only
+    /// because the module beneath exports it.
+    pub(crate) fn upstream_of(&self, name: &Name, lookup: &dyn LookupExport) -> Option<ModuleName> {
+        self.upstream.filter(|upstream| {
+            !self.definitions.definitions.contains_key(name)
+                && matches!(
+                    self.exports(lookup).get(name),
+                    Some(ExportLocation::OtherModule(module, None)) if module == upstream
+                )
+        })
     }
 
     pub(crate) fn pytest_fixtures(&self) -> &[PytestFixtureDefinition] {
@@ -234,6 +297,18 @@ impl Exports {
     /// The trailing docstring for the resolved declaration site.
     pub(crate) fn declaration_docstring(&self, definition_range: TextRange) -> Option<TextRange> {
         self.declaration_docstrings.get(&definition_range).copied()
+    }
+
+    /// See `LookupExport::defined_names`.
+    pub(crate) fn defined_names(&self) -> SmallSet<Name> {
+        self.definitions
+            .definitions
+            .iter()
+            .filter(|(_, definition)| {
+                definition.style != DefinitionStyle::ImplicitGlobal && !definition.main_guard_only
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// The range of the name that defines `name` in this module, such as `y` in
@@ -263,6 +338,7 @@ impl Exports {
     /// What symbols will I get if I do `from <this_module> import *`?
     pub(crate) fn wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut result = SmallSet::new();
             for x in &self.definitions.dunder_all.entries {
                 match x {
@@ -330,6 +406,11 @@ impl Exports {
         // Single pass over old definitions: detect removals and metadata changes.
         for (name, self_def) in self_defs.definitions.iter() {
             match other_defs.definitions.get(name) {
+                Some(other_def) if self_def.main_guard_only != other_def.main_guard_only => {
+                    // `exports()` skips names defined only under `if __name__ == "__main__":`, so
+                    // the name was added or removed. Existence change.
+                    changed.0.names.entry(name.clone()).or_default();
+                }
                 Some(other_def) => {
                     // Name exists in both. Check metadata.
                     if self_def.style.is_import() != other_def.style.is_import()
@@ -342,7 +423,6 @@ impl Exports {
                         || self_defs.deprecated.get(name) != other_defs.deprecated.get(name)
                         || self_defs.special_exports.get(name)
                             != other_defs.special_exports.get(name)
-                        || self_def.main_guard_only != other_def.main_guard_only
                         || self.partially_known_dunder_all.contains(name)
                             != other.partially_known_dunder_all.contains(name)
                         || self
@@ -378,6 +458,14 @@ impl Exports {
         };
         let new_all = (other.definitions.dunder_all.kind == DunderAllKind::Specified)
             .then(|| other.wildcard(lookup));
+        // An entry for an added or removed name already invalidates every dependency on the name,
+        // and must stay that way, so only a name without an entry gets a metadata change.
+        let mut metadata_changed = |name: &Name| {
+            changed.0.names.entry(name.clone()).or_insert(NameDep {
+                metadata: true,
+                type_: false,
+            });
+        };
         // Explicit __all__ can change privacy without changing the bound names.
         for names in [
             Some(&self.partially_known_dunder_all),
@@ -399,7 +487,7 @@ impl Exports {
                 let is_public = other.is_dunder_all_export(name)
                     || new_all.as_ref().is_some_and(|all| all.contains(name));
                 if was_public != is_public {
-                    changed.0.names.entry(name.clone()).or_default().metadata = true;
+                    metadata_changed(name);
                 }
             }
         }
@@ -414,7 +502,28 @@ impl Exports {
                 .filter(|name| !new.contains(*name))
                 .chain(new.iter().filter(|name| !old.contains(*name)))
             {
-                changed.0.names.entry(name.clone()).or_default().metadata = true;
+                metadata_changed(name);
+            }
+        }
+
+        // A partial file's names also change when the module beneath it adds or removes a name,
+        // or when the file gains or loses its partial directive, without any change to the file's
+        // own definitions. Only compare if the old exports were forced, since otherwise no rdep
+        // read them.
+        if (self.upstream.is_some() || other.upstream.is_some())
+            && let Some(old_exports) = self.exports.get()
+        {
+            let new_exports = other.exports(lookup);
+            for name in old_exports
+                .keys()
+                .filter(|name| !new_exports.contains_key(*name))
+                .chain(
+                    new_exports
+                        .keys()
+                        .filter(|name| !old_exports.contains_key(*name)),
+                )
+            {
+                changed.0.names.entry(name.clone()).or_default();
             }
         }
 
@@ -482,6 +591,7 @@ impl Exports {
     /// modules it star-imports may bind differently.
     pub(crate) fn environment_wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut names = self.definitions.environment_names.clone();
             for module in &self.definitions.environment_import_all {
                 if let Some(wildcard) = lookup.get_wildcard(*module) {
@@ -590,6 +700,12 @@ impl Exports {
                 if found_in_import {
                     continue;
                 }
+                // A partial file's other names come from the module beneath it.
+                if let Some(upstream) = self.upstream
+                    && lookup.export_exists(upstream, name)
+                {
+                    continue;
+                }
                 // In __init__.py, __all__ can list submodule names
                 if self.is_init {
                     let submodule = self.module_name.append(name);
@@ -605,6 +721,7 @@ impl Exports {
 
     pub(crate) fn exports(&self, lookup: &dyn LookupExport) -> Arc<SmallMap<Name, ExportLocation>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut result: SmallMap<Name, ExportLocation> = SmallMap::new();
             for (name, definition) in self.definitions.definitions.iter_hashed() {
                 if definition.main_guard_only {
@@ -676,6 +793,14 @@ impl Exports {
                 if let Some(wildcard) = lookup.get_wildcard(*m) {
                     for name in wildcard.iter_hashed() {
                         result.insert_hashed(name.cloned(), ExportLocation::OtherModule(*m, None));
+                    }
+                }
+            }
+            // A partial file's other names come from the module beneath it.
+            if let Some(upstream) = self.upstream {
+                for name in lookup.get_every_export(upstream).unwrap_or_default() {
+                    if !result.contains_key(&name) {
+                        result.insert(name, ExportLocation::OtherModule(upstream, None));
                     }
                 }
             }
@@ -804,6 +929,14 @@ mod tests {
                 .map(|x| x.exports(self).keys().cloned().collect::<SmallSet<Name>>())
         }
 
+        fn get_every_export(&self, module: ModuleName) -> Option<SmallSet<Name>> {
+            self.get_every_export_untracked(module)
+        }
+
+        fn defined_names(&self, module: ModuleName) -> Option<SmallSet<Name>> {
+            self.get(&module).map(|x| x.defined_names())
+        }
+
         fn module_exists(&self, module: ModuleName) -> FindingOrError<()> {
             match self.get(&module) {
                 Some(_) => FindingOrError::new_finding(()),
@@ -861,6 +994,7 @@ mod tests {
         Arc::new(Exports::new(
             &ast.body,
             &module_info,
+            false,
             SysInfo::default(),
             true,
         ))
@@ -876,12 +1010,12 @@ mod tests {
         );
 
         assert!(
-            Exports::new(&ast.body, &module_info, SysInfo::default(), false)
+            Exports::new(&ast.body, &module_info, false, SysInfo::default(), false)
                 .symbols()
                 .is_none()
         );
         assert!(
-            Exports::new(&ast.body, &module_info, SysInfo::default(), true)
+            Exports::new(&ast.body, &module_info, false, SysInfo::default(), true)
                 .symbols()
                 .is_some()
         );
@@ -1007,6 +1141,30 @@ _x = 2
         eq_wildcards(&b, &imports, &[]);
         assert!(!contains(&a, &imports, "magic"));
         assert!(contains(&b, &imports, "magic"));
+    }
+
+    #[test]
+    fn changed_exports_keeps_added_name_under_environment_as_existence() {
+        let old = mk_exports(
+            "import sys\nif sys.version_info >= (3, 0):\n    y = 1",
+            ModuleStyle::Executable,
+        );
+        let new = mk_exports(
+            "import sys\nif sys.version_info >= (3, 0):\n    y = 1\n    x = 1",
+            ModuleStyle::Executable,
+        );
+        let lookup = SmallMap::new();
+        old.environment_wildcard(&lookup);
+        let mut changed = ModuleChanges::default();
+        old.changed_exports(&new, &lookup, &mut changed);
+        assert!(
+            changed
+                .0
+                .names
+                .get(&Name::new("x"))
+                .is_some_and(|dep| !dep.type_ && !dep.metadata),
+            "a name added under an environment check is still an added name"
+        );
     }
 
     #[test]

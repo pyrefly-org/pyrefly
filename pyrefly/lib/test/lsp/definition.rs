@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::fmt::Write;
 use std::fs;
 use std::slice;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::lsp::fastapi_endpoint_support::report_with_framework;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::code_frame_of_source_at_range;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
@@ -82,6 +84,277 @@ def f(value: X | Y) -> None:
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(report.contains("def meth(self) -> int"), "{report}");
     assert!(report.contains("def meth(self) -> str"), "{report}");
+}
+
+#[test]
+fn goto_def_in_statically_false_if_test() {
+    let code = r#"
+import sys
+if sys.platform == "win32":
+#       ^
+    pass
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("platform: "), "{report}");
+}
+
+#[test]
+fn goto_def_after_del_of_attribute() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        self.a = 1
+        del self.a
+        self.b = 2
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("3 |     def bar(self) -> None:\n                ^^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_after_finally_that_assigns_attribute() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        try:
+            print(1)
+        finally:
+            self.a = 1
+        print(self)
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("3 |     def bar(self) -> None:\n                ^^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_of_name_first_bound_in_loop() {
+    let code = r#"
+def f(xs: list[int]) -> None:
+    for x in xs:
+        if x == 1:
+            foo = x
+        else:
+            print(foo)
+#                 ^
+for y in [1, 2]:
+    if y == 1:
+        bar = y
+    elif y == 2:
+        baz = y
+print(baz)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("5 |             foo = x\n                ^^^"),
+        "{report}"
+    );
+    assert!(
+        report.contains("13 |         baz = y\n             ^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_after_del_of_two_attributes() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        self.a = 1
+        self.b = 2
+        del self.a, self.b
+#                   ^
+        print(self)
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert_eq!(
+        report
+            .matches("3 |     def bar(self) -> None:\n                ^^^^")
+            .count(),
+        2,
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_after_del_of_item() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    del xs[0]
+    print(xs)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("2 | def foo(xs: list[int]) -> None:\n            ^^"),
+        "{report}"
+    );
+}
+
+// A forward reference to a class in a string in its own decorators goes to the class, which typing
+// reads it as.
+#[test]
+fn goto_def_forward_ref_to_class_in_its_own_decorator() {
+    let code = r#"
+from typing import Callable, cast
+
+@cast("Callable[[type[Foo]], int]", lambda cls: 1)
+#                      ^
+class Foo: ...
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("6 | class Foo: ...\n          ^^^"),
+        "{report}"
+    );
+}
+
+// Both definitions reach the read. Navigation prefers the class binding, even when
+// the first branch is the one that falls back to the module.
+#[test]
+fn goto_def_class_body_value_after_a_branch() {
+    let code = r#"
+def foo() -> bool: ...
+x = "a"
+class Foo:
+    if foo():
+        pass
+    else:
+        x = 2
+    y = x
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("8 |         x = 2\n            ^"),
+        "{report}"
+    );
+}
+
+// A read after a loop whose body imports a submodule of a module goes to the module, with or
+// without an import of it before the loop.
+#[test]
+fn goto_def_module_imported_in_a_loop() {
+    for code in [
+        "import foo\nfor _ in []:\n    import foo.bar\nfoo\n# ^\n",
+        "for _ in []:\n    import foo.bar\nfoo\n# ^\n",
+    ] {
+        let report = get_batched_lsp_operations_report_allow_error(
+            &[("main", code), ("foo", "x = 1\n"), ("foo.bar", "x = 1\n")],
+            get_test_report,
+        );
+        assert!(
+            report.contains("Definition Result:\n1 | x = 1\n    ^"),
+            "{report}"
+        );
+    }
+}
+
+// An import under another name after imports of the module goes to the module, whichever earlier
+// imports reach the read.
+#[test]
+fn goto_def_module_imported_under_another_name() {
+    let code = r#"
+import foo.bar
+import foo
+import foo as baz
+baz.bar
+# ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("foo", "x = 1\n"), ("foo.bar", "x = 1\n")],
+        get_test_report,
+    );
+    assert!(
+        report.contains("Definition Result:\n1 | x = 1\n    ^"),
+        "{report}"
+    );
+}
+
+// A read after many narrows of a name, each by an `if` statement, goes to the name's definition,
+// however long the chain of narrows is.
+#[test]
+fn goto_def_after_many_narrows() {
+    let code = format!(
+        "\ndef foo(x: int | None) -> None:\n{}    print(x)\n#         ^\n",
+        "    if x is not None:\n        pass\n".repeat(150)
+    );
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("2 | def foo(x: int | None) -> None:\n            ^"),
+        "{report}"
+    );
+}
+
+// With no import of `a` before a loop, `a` may be unset at the loop's head, so `import a.b` in the
+// loop extends no earlier import of `a`: it is an import of `a` itself.
+#[test]
+fn goto_def_module_import_in_loop() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    for x in xs:
+        import a.b
+    print(a)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("a", "x = 1\n"), ("a.b", "x = 1\n")],
+        get_test_report,
+    );
+    assert!(!report.contains("Definition Result: None"), "{report}");
+}
+
+// With an import of `a` before a loop, `import a.b` in the loop makes a module alias that extends the
+// value of `a` at the loop's head, which goes to that import before the alias's own loop back edge.
+#[test]
+fn goto_def_module_alias_in_loop_after_import() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    import a.c
+    for x in xs:
+        import a.b
+    print(a)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[
+            ("main", code),
+            ("a", "x = 1\n"),
+            ("a.b", "x = 1\n"),
+            ("a.c", "x = 1\n"),
+        ],
+        get_test_report,
+    );
+    assert!(!report.contains("Definition Result: None"), "{report}");
+}
+
+#[test]
+fn goto_def_of_type_alias_in_type_alias() {
+    let code = r#"
+type Foo = int
+type Bar = list[Foo]
+#               ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("2 | type Foo = int\n         ^^^"),
+        "{report}"
+    );
 }
 
 fn get_test_report_do_not_jump_through_renamed_import(
@@ -250,6 +523,72 @@ Definition Result: None
 7 |     y = x
             ^
 Definition Result: None
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// After a `with` statement whose manager may suppress, a name can have only the value it had where
+// the body raised, and go-to-definition finds that value's definition.
+#[test]
+fn definition_through_suppressing_with() {
+    let code = r#"
+from contextlib import suppress
+
+def g() -> None: ...
+
+def f() -> None:
+    with suppress(ValueError):
+        x = 1
+        g()
+        del x
+    print(x)  # pyrefly: ignore[unbound-name]
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 |     print(x)  # pyrefly: ignore[unbound-name]
+               ^
+Definition Result:
+8 |         x = 1
+            ^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// So does go-to-definition when the value is one that the join takes only where a branch that
+// jumps out of the body raised.
+#[test]
+fn definition_through_suppressing_with_of_value_on_jumping_branch() {
+    let code = r#"
+from contextlib import suppress
+
+def g() -> None: ...
+
+def f(cond: bool) -> None:
+    with suppress(ValueError):
+        if cond is True:
+            x = 1
+            g()
+            return
+        pass
+    print(x)  # pyrefly: ignore[unbound-name]
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+13 |     print(x)  # pyrefly: ignore[unbound-name]
+               ^
+Definition Result:
+9 |             x = 1
+                ^
 "#
         .trim(),
         report.trim(),
@@ -5574,7 +5913,8 @@ Definition Result:
 #[test]
 fn goto_def_ignores_strings_that_are_not_type_expressions() {
     // Only strings the checker parsed as type expressions resolve: ordinary strings,
-    // `Literal` values, and malformed annotations stay plain text.
+    // `Literal` values, and malformed annotations stay plain text. A `Literal` value is still
+    // the index of a subscript, so it navigates to `__getitem__` like any other index.
     let code = r#"
 from typing import Literal
 
@@ -5597,7 +5937,9 @@ Definition Result: None
 
 8 | y: Literal["Model"]
                 ^
-Definition Result: None
+Definition Result:
+251 |     def __getitem__(self, parameters: Any) -> object: ...
+              ^^^^^^^^^^^
 
 10 | z: "list[Model"
                 ^
@@ -5629,6 +5971,145 @@ Definition Result: None
 5 | a: "\x4dodel | Other"
                    ^
 Definition Result: None
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn goto_def_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(report.contains("def f(x: C) -> None:"), "got: {report}");
+}
+
+#[test]
+fn goto_def_of_import_after_long_narrow_chain() {
+    let mut library = String::from(
+        "class Function:\n    restype: object\nclass Library:\n    def __getattr__(self, name: str) -> Function: ...\n\
+         def load() -> Library | None: ...\nlib = load()\nif lib is None:\n    raise ImportError()\n",
+    );
+    for i in 0..150 {
+        library.push_str(&format!("lib.f{i}.restype = {i}\n"));
+    }
+    let main = "from library import lib\nlib\n# ^\n";
+    let report = get_batched_lsp_operations_report(
+        &[("main", main), ("library", &library)],
+        get_test_report,
+    );
+    assert!(report.contains("lib = load()"), "got: {report}");
+}
+
+// A merge before a long chain of narrows still leads back to the parameter.
+#[test]
+fn goto_def_after_merge_and_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str(
+        "def f(x: C, cond: bool) -> None:\n    if cond:\n        assert x.a0 is not None\n",
+    );
+    for i in 1..199 {
+        writeln!(code, "    assert x.a{i} is not None").unwrap();
+    }
+    code.push_str("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(
+        report.contains("def f(x: C, cond: bool) -> None:"),
+        "got: {report}"
+    );
+}
+
+// Neither scope binds the global that it narrows.
+#[test]
+fn goto_def_of_global_after_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str("g = C()\nclass K:\n");
+    for i in 0..150 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\ndef f() -> None:\n");
+    for i in 0..199 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("g = C()").count(), 2, "got: {report}");
+}
+
+// A write to an attribute of a global in a function starts from a promoted read.
+#[test]
+fn goto_def_of_global_written_in_function() {
+    let mut code = String::from("class C:\n    a: int = 0\ng = C()\n");
+    for writes in [99, 199] {
+        writeln!(code, "def f{writes}() -> None:").unwrap();
+        for _ in 0..writes {
+            code.push_str("    g.a = 1\n");
+        }
+        code.push_str("    g\n#   ^\n");
+    }
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("3 | g = C()").count(), 2, "got: {report}");
+}
+
+// A class body's read of a name that the class may leave unset can find the module's or the
+// builtins' binding instead, but it navigates to the class's binding, as a read after a join
+// navigates to one of the joined bindings.
+#[test]
+fn goto_def_class_read_that_may_fall_back_to_module() {
+    let code = r#"
+def c() -> bool: ...
+foo = 0
+bar = 0
+class Foo:
+    if c():
+        foo = 1
+    print(foo)
+#         ^
+    print(foo)
+#         ^
+    bar = 1
+    if c():
+        del bar
+    print(bar)
+#         ^
+    if c():
+        len = 1
+    print(len)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+8 |     print(foo)
+              ^
+Definition Result:
+7 |         foo = 1
+            ^^^
+
+10 |     print(foo)
+               ^
+Definition Result:
+7 |         foo = 1
+            ^^^
+
+15 |     print(bar)
+               ^
+Definition Result:
+12 |     bar = 1
+         ^^^
+
+19 |     print(len)
+               ^
+Definition Result:
+18 |         len = 1
+             ^^^
 "#
         .trim(),
         report.trim(),

@@ -65,6 +65,7 @@ use crate::alt::shape_extension::capture_named_ints_source;
 use crate::alt::shape_extension::extend_shape_extension_vars_from_targs;
 use crate::alt::shape_extension::shape_extension_vars;
 use crate::alt::solve::Iterable;
+use crate::alt::type_lookup::TypeLookupError;
 use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
 use crate::error::collector::ErrorCollector;
@@ -128,6 +129,8 @@ pub(crate) struct CallWithTypes {
 pub(crate) enum CallValue<'a> {
     Plain(TypeOrExpr<'a>),
     Prepared(&'a Expr, &'a ArgumentCache),
+    /// A literal splat whose elements have already been inferred by argument matching.
+    FixedSplat(&'a Type, TextRange),
 }
 
 impl Ranged for CallValue<'_> {
@@ -142,12 +145,13 @@ impl<'a> CallValue<'a> {
         match self {
             Self::Plain(value) => value,
             Self::Prepared(expr, _) => TypeOrExpr::Expr(expr),
+            Self::FixedSplat(ty, range) => TypeOrExpr::Type(ty, range),
         }
     }
 
     fn argument_cache(self) -> Option<&'a ArgumentCache> {
         match self {
-            Self::Plain(_) => None,
+            Self::Plain(_) | Self::FixedSplat(..) => None,
             Self::Prepared(_, cache) => Some(cache),
         }
     }
@@ -159,6 +163,7 @@ impl<'a> CallValue<'a> {
     ) -> Type {
         match self {
             Self::Plain(value) => value.infer(solver, errors),
+            Self::FixedSplat(ty, _) => ty.clone(),
             Self::Prepared(expr, cache) => solver
                 .expr_with_argument_cache(expr, ExprOptions::infer(errors, None), Some(cache))
                 .into_ty(),
@@ -207,18 +212,25 @@ pub(crate) struct ConstructorArguments(Option<OnceCell<Box<Owner<ArgumentCache>>
 
 /// Lambda and comprehension bindings must be checked again under each parameter context.
 pub(crate) fn contains_argument_bindings(expr: &Expr) -> bool {
-    if matches!(
+    contains(expr, |expr| {
+        matches!(expr, Expr::Lambda(_)) || is_comprehension(expr)
+    })
+}
+
+fn is_comprehension(expr: &Expr) -> bool {
+    matches!(
         expr,
-        Expr::Lambda(_)
-            | Expr::ListComp(_)
-            | Expr::SetComp(_)
-            | Expr::DictComp(_)
-            | Expr::Generator(_)
-    ) {
+        Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_)
+    )
+}
+
+/// Whether `expr` or any expression nested in it satisfies `matches`.
+fn contains(expr: &Expr, matches: fn(&Expr) -> bool) -> bool {
+    if matches(expr) {
         return true;
     }
     let mut found = false;
-    expr.recurse(&mut |child: &Expr| found = found || contains_argument_bindings(child));
+    expr.recurse(&mut |child: &Expr| found = found || contains(child, matches));
     found
 }
 
@@ -227,7 +239,9 @@ impl ConstructorArguments {
         Self(hint.map(|_| OnceCell::new()))
     }
 
-    /// Retains expressions and shares only closed inference of nested calls.
+    /// Retains expressions and shares only closed inference of nested calls. A nested call's
+    /// cached inference includes the contextual types of its lambdas' parameters, but
+    /// comprehension bindings must be checked again under each parameter context.
     pub(crate) fn prepare<'a, 'b: 'a>(
         &'a self,
         args: &'a [CallArg<'b>],
@@ -238,7 +252,7 @@ impl ConstructorArguments {
         };
         let prepare = |value| match value {
             CallValue::Plain(TypeOrExpr::Expr(expr @ Expr::Call(_)))
-                if !contains_argument_bindings(expr) =>
+                if !contains(expr, is_comprehension) =>
             {
                 let caches = caches.get_or_init(|| Box::new(Owner::new()));
                 Some(CallValue::Prepared(
@@ -296,6 +310,7 @@ impl CallWithTypes {
             CallValue::Plain(value) => {
                 CallValue::Plain(self.type_or_expr(value, unpacked, solver, errors))
             }
+            CallValue::FixedSplat(ty, range) => CallValue::FixedSplat(ty, range),
             // Only calls are prepared, so flattening cannot discard a lambda or literal hint.
             CallValue::Prepared(expr, _) => CallValue::Plain(TypeOrExpr::Type(
                 self.types.push(value.infer(solver, errors)),
@@ -354,6 +369,42 @@ impl CallWithTypes {
             CallArg::Arg(x) => CallArg::Arg(self.call_value(*x, false, solver, errors)),
             // Unpacking infers the operand without a parameter hint.
             CallArg::Star(x, r) => CallArg::Star(self.call_value(*x, true, solver, errors), *r),
+        }
+    }
+
+    /// Reuse ordinary splat matching to find fixed-length expansions. Cache either the
+    /// whole operand type or the types of a literal display's individual elements.
+    pub(crate) fn prepare_fixed_splat<'a, Ans: LookupAnswer>(
+        &'a self,
+        arg: &mut CallArg<'a>,
+        solver: &AnswersSolver<Ans>,
+        errors: &ErrorCollector,
+    ) -> Option<Vec<Type>> {
+        let CallArg::Star(value, _) = arg else {
+            return None;
+        };
+        if let TypeOrExpr::Expr(expr) = value.as_type_or_expr() {
+            if matches!(expr, Expr::Set(_) | Expr::Dict(_)) {
+                return None;
+            }
+            let range = value.range();
+            if let Some(elts) = literal_splat_elements(expr) {
+                let items: Vec<_> = elts
+                    .iter()
+                    .map(|elt| solver.expr_infer(elt, errors))
+                    .collect();
+                let tuple = self
+                    .types
+                    .push(solver.heap.mk_concrete_tuple(items.clone()));
+                *value = CallValue::FixedSplat(tuple, range);
+                return Some(items);
+            }
+            let ty = self.types.push(value.infer(solver, errors));
+            *value = CallValue::Plain(TypeOrExpr::Type(ty, range));
+        }
+        match arg.pre_eval(solver, &solver.error_swallower()) {
+            CallArgPreEval::Fixed(items, _) => Some(items),
+            _ => None,
         }
     }
 
@@ -445,6 +496,19 @@ impl<'a> CallKeyword<'a> {
     }
 }
 
+fn literal_splat_elements(expr: &Expr) -> Option<&[Expr]> {
+    let elements = match expr {
+        Expr::List(list) => &list.elts,
+        Expr::Set(set) => &set.elts,
+        Expr::Tuple(tuple) => &tuple.elts,
+        _ => return None,
+    };
+    elements
+        .iter()
+        .all(|element| !matches!(element, Expr::Starred(_)))
+        .then_some(elements.as_slice())
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum CallArg<'a> {
     Arg(CallValue<'a>),
@@ -458,6 +522,15 @@ pub(crate) enum AnyTypeSite {
     Argument,
     /// The value of an attribute without an annotation, which was inferred from the value.
     UnannotatedAttribute,
+}
+
+/// A diagnostic discovered while finalizing a call candidate's return type.
+///
+/// These diagnostics do not affect overload or contextual-hint selection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReturnTypeResolutionError {
+    Shape(ShapeDslDiagnostic),
+    TypeLookup(TypeLookupError),
 }
 
 impl Ranged for CallArg<'_> {
@@ -531,30 +604,26 @@ impl<'a> CallArg<'a> {
         arg_errors: &ErrorCollector,
     ) -> CallArgPreEval<'_> {
         match self {
-            Self::Arg(CallValue::Plain(TypeOrExpr::Type(ty, _))) => CallArgPreEval::Type(ty, false),
+            Self::Arg(CallValue::Plain(TypeOrExpr::Type(ty, _)) | CallValue::FixedSplat(ty, _)) => {
+                CallArgPreEval::Type(ty, false)
+            }
             Self::Arg(CallValue::Plain(TypeOrExpr::Expr(e))) => {
                 CallArgPreEval::Expr(e, None, false)
             }
             Self::Arg(CallValue::Prepared(e, cache)) => CallArgPreEval::Expr(e, Some(cache), false),
+            Self::Star(CallValue::FixedSplat(Type::Tuple(Tuple::Concrete(items)), _), _) => {
+                CallArgPreEval::Fixed(items.to_vec(), 0)
+            }
             Self::Star(e, _range) => {
                 // Special-case list/set/tuple literals with statically known element count.
                 // Only do this if there are no starred elements inside the literal.
                 if let TypeOrExpr::Expr(expr) = e.as_type_or_expr() {
-                    let literal_elts: Option<&[Expr]> = match expr {
-                        Expr::List(list_expr) => Some(&list_expr.elts),
-                        Expr::Set(set_expr) => Some(&set_expr.elts),
-                        Expr::Tuple(tuple_expr) => Some(&tuple_expr.elts),
-                        _ => None,
-                    };
-                    if let Some(elts) = literal_elts {
-                        let has_starred = elts.iter().any(|elt| matches!(elt, Expr::Starred(_)));
-                        if !has_starred {
-                            let tys: Vec<Type> = elts
-                                .iter()
-                                .map(|elt| solver.expr_infer(elt, arg_errors))
-                                .collect();
-                            return CallArgPreEval::Fixed(tys, 0);
-                        }
+                    if let Some(elts) = literal_splat_elements(expr) {
+                        let tys = elts
+                            .iter()
+                            .map(|elt| solver.expr_infer(elt, arg_errors))
+                            .collect();
+                        return CallArgPreEval::Fixed(tys, 0);
                     }
                     // Unpacking a dict literal yields one key per item. Only do this if there
                     // are no `**` items, which add an unknown number of keys.
@@ -950,6 +1019,20 @@ impl ArgMap {
         self
     }
 
+    /// Read the inferred input matched to a named parameter, including an implicit receiver.
+    pub(crate) fn argument_type_for_parameter(&self, name: &str) -> Option<&Type> {
+        self.arg_to_param.iter().find_map(|(argument, param)| {
+            if self
+                .parameter_name(*argument)
+                .is_some_and(|param| param.as_str() == name)
+            {
+                param.arg_ty.as_ref()
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn parameter_name(&self, argument: ArgumentKey) -> Option<&Name> {
         if self.ambiguous_arguments.contains(&argument) {
             return None;
@@ -957,7 +1040,7 @@ impl ArgMap {
         self.arg_to_param.get(&argument)?.name.as_ref()
     }
 
-    fn insert(
+    pub(crate) fn insert(
         &mut self,
         argument: ArgumentKey,
         ty: Type,
@@ -1083,7 +1166,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::Any(AnyStyle::Implicit) => {
                 self.error(errors, range, unknown_kind, unknown.to_owned());
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => {
+            Type::Any(style) if style.is_error() => {
                 self.error_unknown_from_error(errors, range, range, subject)
             }
             Type::Any(AnyStyle::Explicit) => self.error_explicit_any_use(errors, range, subject),
@@ -2608,7 +2691,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2658,7 +2741,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2831,87 +2914,80 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 argmap
             }
             Params::ParamSpec(concatenate, p) => {
+                // A gradual tail accepts any arguments after the prefix, but the arguments are
+                // still inferred and the prefix is still checked.
+                let gradual = || {
+                    Cow::Owned(
+                        ParamList::everything()
+                            .prepend_types(&concatenate)
+                            .into_owned(),
+                    )
+                };
                 let p = self.solver().expand(p, self);
-                match p {
-                    Type::ParamSpecValue(params) => self.callable_infer_params(
-                        callable_name,
-                        &params.prepend_types(&concatenate),
-                        None,
-                        self_arg,
-                        &mut self_qs,
-                        args,
-                        keywords,
-                        arguments_range,
-                        arg_errors,
-                        call_errors,
-                        context,
-                        &call_context,
-                    ),
+                let (params, paramspec, args, keywords) = match &p {
+                    Type::ParamSpecValue(params) => {
+                        (params.prepend_types(&concatenate), None, args, keywords)
+                    }
                     // This can happen with a signature like `(f: Callable[P, None], *args: P.args, **kwargs: P.kwargs)`.
                     // Before we match an argument to `f`, we don't know what `P` is, so we don't have an answer for the Var yet.
                     // Use to_subset_param to preserve Pos vs PosOnly: prefix params from a
                     // function definition should remain keyword-passable in direct calls.
-                    Type::Var(var) => self.callable_infer_params(
-                        callable_name,
-                        &ParamList::new(
+                    Type::Var(var) => (
+                        Cow::Owned(ParamList::new(
                             concatenate
                                 .iter()
                                 .map(|p| p.to_param_preserve_name())
                                 .collect(),
-                        ),
-                        Some(var),
-                        self_arg,
-                        &mut self_qs,
+                        )),
+                        Some(*var),
+                        args,
+                        keywords,
+                    ),
+                    Type::Quantified(q) => match self.paramspec_forwarding(
+                        q,
+                        None,
                         args,
                         keywords,
                         arguments_range,
                         arg_errors,
                         call_errors,
                         context,
-                        &call_context,
-                    ),
-                    Type::Quantified(q) => {
-                        if let Some((args, keywords)) = self.paramspec_forwarding(
-                            &q,
+                    ) {
+                        Some((args, keywords)) => (
+                            Cow::Owned(ParamList::new_types(concatenate.to_vec())),
                             None,
                             args,
                             keywords,
-                            arguments_range,
-                            arg_errors,
-                            call_errors,
-                            context,
-                        ) {
-                            self.callable_infer_params(
-                                callable_name,
-                                &ParamList::new_types(concatenate.into_vec()),
-                                None,
-                                self_arg,
-                                &mut self_qs,
-                                args,
-                                keywords,
-                                arguments_range,
-                                arg_errors,
-                                call_errors,
-                                context,
-                                &call_context,
-                            )
-                        } else {
-                            ArgMap::new()
-                        }
-                    }
-                    Type::Any(_) | Type::Ellipsis => ArgMap::new(),
+                        ),
+                        None => (gradual(), None, args, keywords),
+                    },
+                    Type::Any(_) | Type::Ellipsis => (gradual(), None, args, keywords),
                     _ => {
                         // This could well be our error, but not really sure
                         self.error_with_context(
                             call_errors,
                             arguments_range,
                             ErrorKind::InvalidParamSpec,
-                            format!("Unexpected ParamSpec type: `{}`", self.display(p)),
+                            format!("Unexpected ParamSpec type: `{}`", self.display(p.clone())),
                             context,
                         );
-                        ArgMap::new()
+                        (gradual(), None, args, keywords)
                     }
-                }
+                };
+                self.callable_infer_params(
+                    callable_name,
+                    &params,
+                    paramspec,
+                    self_arg,
+                    &mut self_qs,
+                    args,
+                    keywords,
+                    arguments_range,
+                    arg_errors,
+                    call_errors,
+                    context,
+                    &call_context,
+                )
             }
         };
         argmap.positional_offset = implicit_receiver_count;
@@ -2959,7 +3035,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut errors = finish_result.map_or_else(|e| e.to_vec(), |_| Vec::new());
         errors.extend(restriction_errors);
 
-        let (ret, return_type_errors) = self.finish_return(&overload_table, callable.ret.clone());
+        let (ret, return_type_errors) =
+            self.finish_return(&overload_table, callable.ret.clone(), arguments_range);
 
         (
             ret,

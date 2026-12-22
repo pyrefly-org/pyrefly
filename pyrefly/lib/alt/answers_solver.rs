@@ -12,10 +12,13 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry as BTreeEntry;
+use std::collections::hash_map::Entry as HashMapEntry;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::hash::Hash;
+use std::mem;
+use std::ops::Bound;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -78,7 +81,6 @@ use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::Fmt;
 use pyrefly_util::recurser::Guard;
 use pyrefly_util::uniques::UniqueFactory;
-use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
@@ -118,6 +120,7 @@ use crate::binding::binding::KeyTParamVariance;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::Keyed;
 use crate::binding::binding::LambdaParamId;
+use crate::binding::binding::ReadEntry;
 use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
@@ -295,6 +298,42 @@ impl AnswerScope {
             module_provider_indices: RefCell::new(SmallMap::new()),
             temporary_answers: AppendOnlyVec::new(),
         })
+    }
+
+    /// Whether the scope retains nothing, as a new scope does.
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        generations.len() == 0
+            && generation_indices.borrow().is_empty()
+            && module_providers.len() == 0
+            && module_provider_indices.borrow().is_empty()
+            && temporary_answers.len() == 0
+    }
+
+    /// Drop everything the scope retains, so that it serves the next calculation as a new scope
+    /// would. A scope that retains nothing is left alone, without zeroing its inline storage.
+    pub(crate) fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        *generations = AppendOnlyVec::new();
+        generation_indices.get_mut().clear();
+        *module_providers = AppendOnlyVec::new();
+        module_provider_indices.get_mut().clear();
+        *temporary_answers = AppendOnlyVec::new();
     }
 
     fn retain_answer<'answer>(&'answer self, answer: GenerationAnswer<'_>) -> &'answer AnyAnswer {
@@ -484,6 +523,43 @@ impl SccAnswers {
     }
 }
 
+/// The positions of one `CalcId` on `CalcStack::stack`.
+///
+/// Most calculations are on the stack only once, so the newest position is
+/// stored inline and only a repeated push allocates.
+struct StackPositions {
+    newest: usize,
+    /// The older positions, oldest first.
+    older: Vec<usize>,
+}
+
+impl StackPositions {
+    fn new(position: usize) -> Self {
+        Self {
+            newest: position,
+            older: Vec::new(),
+        }
+    }
+
+    /// The position immediately below the newest one, if there is more than one.
+    fn previous(&self) -> Option<usize> {
+        self.older.last().copied()
+    }
+
+    /// Add a newer position, returning the position that was newest before it.
+    fn push(&mut self, position: usize) -> usize {
+        let previous = mem::replace(&mut self.newest, position);
+        self.older.push(previous);
+        previous
+    }
+
+    /// Remove the newest position, returning `None` if it was the only one.
+    fn without_newest(mut self) -> Option<Self> {
+        self.newest = self.older.pop()?;
+        Some(self)
+    }
+}
+
 /// Represent a stack of in-progress calculations in an `AnswersSolver`.
 ///
 /// This is useful for debugging, particularly for debugging scc handling.
@@ -495,7 +571,8 @@ pub(crate) struct CalcStack {
     stack: RefCell<Vec<CalcId>>,
     scc_stack: RefCell<Vec<Scc>>,
     /// Reverse lookup of `stack`, to enable O(1) access for a given CalcId.
-    position_of: RefCell<FxHashMap<CalcId, Vec1<usize>>>,
+    /// Holds exactly the CalcIds on `stack`, each with all its positions.
+    position_of: RefCell<FxHashMap<CalcId, StackPositions>>,
     /// The SCC (if any) that completed during `on_calculation_finished` but
     /// hasn't been committed yet. Taken by `get_idx` after each frame completes.
     /// At most one SCC can complete per completion point.
@@ -610,18 +687,12 @@ impl CalcStack {
             action: BindingAction::Calculate,
         };
 
-        self.position_of
-            .borrow_mut()
-            .entry(current.dupe())
-            .and_modify(|positions| positions.push(position))
-            .or_insert_with(|| Vec1::new(position));
+        let previous_position = self.record_position(current.dupe(), position);
 
-        // Membership back-edge detection: check if the target is a member of
-        // a *non-top* SCC. If so, this is a cross-SCC back-edge that must merge
-        // all SCCs from that index to the top and demote (restart at iteration 1).
-        //
-        // This check runs BEFORE the top-SCC membership check because cross-SCC
-        // back-edges must be caught first.
+        // Membership check: if the target is a member of any SCC, its node
+        // state in the top SCC determines the action. A member of a *non-top*
+        // SCC is a cross-SCC back-edge that must first merge all SCCs from that
+        // index to the top and demote (restart at iteration 1).
         //
         // Borrow safety: `find_scc_containing` returns an owned
         // `Option<usize>`, so the shared borrow on `scc_stack` is released
@@ -670,38 +741,36 @@ impl CalcStack {
             return guard;
         }
 
-        // Top-SCC membership check: if the target is already a member of the
-        // top SCC's iteration state, determine the action from its node state.
-        // This catches back-edges within the top SCC and any member that is
-        // already tracked in the top SCC's iteration state.
-        //
-        // Borrow safety: `get_iteration_node_state` returns an owned
-        // `SccNodeStateKind`, so the shared borrow on `scc_stack` is
-        // released before any exclusive borrow for mutation.
-        if self.get_iteration_node_state(current).is_some() {
-            // Top-SCC member handling is shared across all re-entry paths.
-            guard.action = self.binding_action_for_top_scc_member(answer_scope, current);
-            return guard;
-        }
-
         // At this point, the node is not a known member of any SCC. But it
-        // may still *become* one. If this push itself closes a cycle,
-        // `current_cycle` below triggers immediate SCC creation. Otherwise,
-        // a dependency chain explored during `K::solve` can still cycle back
-        // and create an SCC that includes this node before computation returns.
+        // may still *become* one. If this push itself closes a cycle, we
+        // create an SCC immediately below. Otherwise, a dependency chain
+        // explored during `K::solve` can still cycle back and create an SCC
+        // that includes this node before computation returns.
         // Because of that, this node's "not in any SCC" status is only final
         // after computation finishes (see `is_scc_participant` in
         // `calculate_and_record_answer`).
         //
         // Check whether this push itself completes a cycle (i.e., this CalcId
         // already appears lower on the stack). If so, create a new SCC.
-        guard.action = if let Some(current_cycle) = self.current_cycle() {
-            self.on_scc_detected(current_cycle);
+        guard.action = if let Some(cycle_start) = previous_position {
+            self.on_scc_detected(self.cycle_above(cycle_start));
             BindingAction::NeedsColdPlaceholder
         } else {
             BindingAction::Calculate
         };
         guard
+    }
+
+    /// Record that `current` is at `position`, the top of `stack`, and return
+    /// the position of its previous occurrence, if any.
+    fn record_position(&self, current: CalcId, position: usize) -> Option<usize> {
+        match self.position_of.borrow_mut().entry(current) {
+            HashMapEntry::Vacant(entry) => {
+                entry.insert(StackPositions::new(position));
+                None
+            }
+            HashMapEntry::Occupied(mut entry) => Some(entry.get_mut().push(position)),
+        }
     }
 
     /// Pop a binding frame from the raw binding-level CalcId stack.
@@ -710,12 +779,14 @@ impl CalcStack {
         let popped = self.stack.borrow_mut().pop();
         if let Some(ref calc_id) = popped {
             let mut position_of = self.position_of.borrow_mut();
-            if let Some(positions) = position_of.get_mut(calc_id) {
-                // Try to pop from Vec1 - if it fails (Size0Error), this was the last position
-                if positions.pop().is_err() {
-                    // Vec1 only has one element, so remove the entire entry
-                    position_of.remove(calc_id);
-                }
+            // Most CalcIds are on the stack once, so removing the entry and
+            // reinserting it for a repeated CalcId takes a single lookup in the
+            // common case.
+            let (key, positions) = position_of
+                .remove_entry(calc_id)
+                .expect("every CalcId on the stack has positions");
+            if let Some(positions) = positions.without_newest() {
+                position_of.insert(key, positions);
             }
         }
         popped
@@ -725,11 +796,11 @@ impl CalcStack {
     ///
     /// This is used in `calculate_and_record_answer` to detect nodes that
     /// became SCC members *during* computation. At push time, a node may not
-    /// be in any SCC yet (so `get_iteration_node_state` returns `None` and
-    /// `push` returns `Calculate`). But during `K::solve`, a dependency chain
-    /// can cycle back to this node, creating an SCC that includes it. After
-    /// `K::solve` returns, this check catches that case so the answer is
-    /// stored in SCC-local state rather than published directly.
+    /// be in any SCC yet (so `push` returns `Calculate`). But during
+    /// `K::solve`, a dependency chain can cycle back to this node, creating an
+    /// SCC that includes it. After `K::solve` returns, this check catches that
+    /// case so the answer is stored in SCC-local state rather than published
+    /// directly.
     fn is_scc_participant(&self, current: &CalcId) -> bool {
         let scc_stack = self.scc_stack.borrow();
         scc_stack
@@ -746,11 +817,7 @@ impl CalcStack {
             stack.push(current.dupe());
             pos
         };
-        self.position_of
-            .borrow_mut()
-            .entry(current)
-            .and_modify(|positions| positions.push(position))
-            .or_insert_with(|| Vec1::new(position));
+        self.record_position(current, position);
     }
 
     pub(crate) fn peek(&self) -> Option<CalcId> {
@@ -788,21 +855,24 @@ impl CalcStack {
     ///   where the order of (module, idx) pairs is recency (so starting with current
     ///   module and idx, and ending with the oldest).
     pub(crate) fn current_cycle(&self) -> Option<Vec1<CalcId>> {
+        let cycle_start = {
+            let stack = self.stack.borrow();
+            let current = stack.last()?;
+            let position_of = self.position_of.borrow();
+            position_of
+                .get(current)
+                .expect("every CalcId on the stack has positions")
+                .previous()?
+        };
+        Some(self.cycle_above(cycle_start))
+    }
+
+    /// The cycle closed by the top of the stack, whose previous occurrence is
+    /// at `cycle_start`: the entries above `cycle_start`, newest first.
+    fn cycle_above(&self, cycle_start: usize) -> Vec1<CalcId> {
         let stack = self.stack.borrow();
-        let current = stack.last()?;
-        let positions = self.position_of.borrow();
-        let target_positions = positions.get(current)?;
-        // If there are is now more than one position,we have encountered a cycle.
-        if target_positions.len() == 1 {
-            None
-        } else {
-            // The actual cycle is the set of nodes between the occurrence we just pushed
-            // and the most recent *previous* occurrence of this CalcId (i.e. the second-to-last)
-            let cycle_start = target_positions[target_positions.len() - 2];
-            let cycle_entries: Vec<CalcId> =
-                stack[cycle_start + 1..].iter().rev().duped().collect();
-            Vec1::try_from_vec(cycle_entries).ok()
-        }
+        Vec1::try_from_vec(stack[cycle_start + 1..].iter().rev().duped().collect())
+            .expect("the top of the stack is above its previous occurrence")
     }
 
     // SCC methods - these manage the scc_stack
@@ -1054,6 +1124,16 @@ impl CalcStack {
             .is_some_and(|scc| scc.iterative.iteration <= 1)
     }
 
+    /// Whether `target` is a member of the top SCC whose calculation has started in the current
+    /// iteration.
+    fn is_started_iteration_member(&self, target: &CalcId) -> bool {
+        self.scc_stack
+            .borrow()
+            .last()
+            .and_then(|scc| scc.node_state.get(target))
+            .is_some_and(|state| !matches!(state, SccNodeState::Fresh))
+    }
+
     /// Get the lightweight summary of a target's iteration node state in
     /// the top SCC.
     ///
@@ -1064,8 +1144,7 @@ impl CalcStack {
         let scc_stack = self.scc_stack.borrow();
         let top_scc = scc_stack.last()?;
         let node_state = top_scc.node_state.get(target)?;
-        let has_previous_answer = top_scc.iterative.answers.get_previous(target).is_some();
-        Some(node_state.kind(has_previous_answer))
+        Some(node_state.kind(|| top_scc.iterative.answers.get_previous(target).is_some()))
     }
 
     /// Convert an `SccNodeStateKind` into the appropriate `BindingAction`.
@@ -1073,7 +1152,7 @@ impl CalcStack {
     /// This is the shared logic for all paths in `push` that find a node in
     /// an SCC's iteration state: cross-SCC merge, same-top-SCC membership,
     /// and the iterative bypass. The mapping is:
-    /// - Fresh → mark InProgress, Calculate
+    /// - Fresh → mark InProgress, CalculateIterative
     /// - InProgressWithPreviousAnswer → mark recursion break, return previous answer
     /// - InProgressWithPlaceholder → return the SCC-local placeholder answer
     /// - InProgressCold → NeedsColdPlaceholder (caller allocates)
@@ -1087,7 +1166,7 @@ impl CalcStack {
         match kind {
             SccNodeStateKind::Fresh => {
                 self.set_iteration_node_in_progress(current);
-                BindingAction::Calculate
+                BindingAction::CalculateIterative
             }
             SccNodeStateKind::InProgressWithPreviousAnswer => {
                 self.mark_recursion_break(current);
@@ -1241,20 +1320,6 @@ impl CalcStack {
         answer
     }
 
-    /// Set `has_changed = true` on the top SCC's iteration state.
-    ///
-    /// Called when a node's answer differs from its previous-iteration answer,
-    /// indicating the fixpoint has not yet converged.
-    ///
-    /// The iterating SCC must remain on the stack throughout the calculation.
-    fn mark_iteration_changed(&self) {
-        let mut scc_stack = self.scc_stack.borrow_mut();
-        let top_scc = scc_stack
-            .last_mut()
-            .expect("mark_iteration_changed: no iterating SCC on the stack");
-        top_scc.iterative.has_changed = true;
-    }
-
     /// Whether the inferred return type being calculated should be widened to
     /// `Any`, given whether it exceeds the union width limit in this iteration.
     ///
@@ -1333,16 +1398,27 @@ impl CalcStack {
     /// Find the first member in the top SCC's iteration state that is `Fresh`.
     ///
     /// Returns `None` if all members have been processed or there is no top
-    /// SCC. BTreeMap iteration order gives deterministic results.
+    /// SCC. BTreeMap iteration order gives deterministic results. The search
+    /// starts at the member the previous one found, since none before it is
+    /// `Fresh` any more (see `Scc::fresh_from`), so a pass that drives the
+    /// members one at a time takes time linear, not quadratic, in their number.
     fn next_fresh_member(&self) -> Option<CalcId> {
-        let scc_stack = self.scc_stack.borrow();
-        let top_scc = scc_stack.last()?;
-        for (calc_id, state) in &top_scc.node_state {
-            if matches!(state, SccNodeState::Fresh) {
-                return Some(calc_id.dupe());
-            }
+        let mut scc_stack = self.scc_stack.borrow_mut();
+        let top_scc = scc_stack.last_mut()?;
+        let from = match &top_scc.fresh_from {
+            Some(from) => Bound::Included(from.as_ref().dupe()),
+            None => Bound::Unbounded,
+        };
+        let fresh = top_scc
+            .node_state
+            .range((from, Bound::Unbounded))
+            .find(|(_, state)| matches!(state, SccNodeState::Fresh))
+            .map(|(calc_id, _)| calc_id.dupe());
+        match (&mut top_scc.fresh_from, &fresh) {
+            (Some(from), Some(calc_id)) => **from = calc_id.dupe(),
+            (from, calc_id) => *from = calc_id.as_ref().map(|calc_id| Box::new(calc_id.dupe())),
         }
-        None
+        fresh
     }
 
     fn record_placeholder_read(&self) {
@@ -1471,9 +1547,14 @@ impl SccNodeState {
 /// returning the action that `get_idx` should take. This is purely thread-local
 /// and never touches shared result slots.
 enum BindingAction<'answer> {
-    /// Calculate the binding and record the answer.
+    /// Calculate a binding that is not a known member of an SCC, and record
+    /// the answer.
     /// Action: call `calculate_and_record_answer`
     Calculate,
+    /// Calculate a member of the top SCC, which `push` has marked in progress,
+    /// and record the answer in SCC-local state.
+    /// Action: call `calculate_and_record_answer_iterative`
+    CalculateIterative,
     /// An answer is available in the top SCC.
     /// Borrowed and type-erased; will be downcast to `K::Answer` in `get_idx`.
     /// Action: downcast and return.
@@ -1500,13 +1581,10 @@ struct SccIterationState {
     /// membership expanded and the iteration must restart cold after active
     /// calls unwind.
     answers: SccAnswers,
-    /// Whether any answer changed compared to the previous generation during
-    /// this iteration. When `false` after iteration >= 2, the SCC has converged.
-    pub(crate) has_changed: bool,
     /// Members whose cycle was broken by returning a previous-iteration answer
     /// (i.e., hit `InProgressWithPreviousAnswer`). These are the actual recursion
     /// break points; other non-converging members are downstream consequences.
-    /// Used to limit non-convergence error reporting to only the break points.
+    /// Only these answers need comparing for convergence and reporting on failure.
     pub(crate) recursion_breaks: BTreeSet<CalcId>,
     /// Members whose inferred return type exceeded the union width limit and
     /// was widened to `Any` during a warm iteration. They stay widened until
@@ -1541,13 +1619,14 @@ enum SccNodeStateKind {
 
 impl SccNodeState {
     /// Compute the lightweight summary kind from this state plus whether a
-    /// previous answer exists for the same node.
-    pub(crate) fn kind(&self, has_previous_answer: bool) -> SccNodeStateKind {
+    /// previous answer exists for the same node. Only the `InProgress` state
+    /// depends on the previous answer, so only it calls `has_previous_answer`.
+    pub(crate) fn kind(&self, has_previous_answer: impl FnOnce() -> bool) -> SccNodeStateKind {
         match self {
             SccNodeState::Fresh => SccNodeStateKind::Fresh,
             SccNodeState::HasPlaceholder(_) => SccNodeStateKind::InProgressWithPlaceholder,
             SccNodeState::InProgress => {
-                if has_previous_answer {
+                if has_previous_answer() {
                     SccNodeStateKind::InProgressWithPreviousAnswer
                 } else {
                     SccNodeStateKind::InProgressCold
@@ -1593,6 +1672,11 @@ struct Scc {
     /// State of each participant in this SCC.
     /// Keys are all participants; values track their computation state.
     node_state: BTreeMap<CalcId, SccNodeState>,
+    /// No member before this one in `node_state`'s order is `Fresh`, so the driver looks for the
+    /// next `Fresh` member from here (see `CalcStack::next_fresh_member`). `None` means from the
+    /// first member: a reset makes every member `Fresh`, and a merge can add a `Fresh` one
+    /// anywhere. Boxed, because recursion repeats frames that hold an `Scc`.
+    fresh_from: Option<Box<CalcId>>,
     /// Where we detected the SCC (for debugging only)
     detected_at: CalcId,
     /// Stack position of the SCC anchor (the position of the detected_at CalcId).
@@ -1674,13 +1758,13 @@ impl Scc {
 
         Scc {
             node_state,
+            fresh_from: None,
             detected_at,
             bottom_pos_inclusive,
             owner,
             iterative: SccIterationState {
                 iteration: 0,
                 answers: SccAnswers::new(),
-                has_changed: false,
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
@@ -1777,6 +1861,7 @@ impl Scc {
                 }
             }
         }
+        self.fresh_from = None;
         // Keep the smallest detected_at for consistency/determinism
         self.detected_at = self.detected_at.min(other.detected_at);
         // Keep the minimum anchor position
@@ -1805,7 +1890,6 @@ impl Scc {
         self.iterative = SccIterationState {
             iteration,
             answers,
-            has_changed: false,
             recursion_breaks: BTreeSet::new(),
             widened_returns: BTreeSet::new(),
         };
@@ -1913,10 +1997,10 @@ impl Scc {
         for state in self.node_state.values_mut() {
             *state = SccNodeState::Fresh;
         }
+        self.fresh_from = None;
         self.iterative = SccIterationState {
             iteration: 1,
             answers: SccAnswers::new(),
-            has_changed: false,
             recursion_breaks: BTreeSet::new(),
             widened_returns: BTreeSet::new(),
         };
@@ -1936,15 +2020,15 @@ impl Scc {
     ///
     /// Advances answer storage so the current generation becomes the previous
     /// generation, resets all member states to Fresh, increments the iteration
-    /// counter, resets `has_changed`, and clears `recursion_breaks`.
+    /// counter, and clears `recursion_breaks`.
     fn advance_to_next_warm_iteration(&mut self) {
         let current_iteration = self.iterative.iteration;
         self.iterative.answers.advance();
         for state in self.node_state.values_mut() {
             *state = SccNodeState::Fresh;
         }
+        self.fresh_from = None;
         self.iterative.iteration = current_iteration + 1;
-        self.iterative.has_changed = false;
         self.iterative.recursion_breaks.clear();
         debug_assert!(
             self.node_state
@@ -1956,6 +2040,20 @@ impl Scc {
             self.iteration() >= 2,
             "advance_to_next_warm_iteration: iteration should be >= 2 after warm advance"
         );
+    }
+
+    /// In a warm iteration, only a recursion break reads an answer from the previous
+    /// iteration. If all those reads would give the same answers now, every member has
+    /// already been solved with its current inputs. Changes elsewhere need no further pass.
+    fn has_converged(&self, equal: impl Fn(&AnyIdx, &AnyAnswer, &AnyAnswer) -> bool) -> bool {
+        let answers = &self.iterative.answers;
+        self.iteration() >= 2
+            && self.iterative.recursion_breaks.iter().all(|id| {
+                match (answers.get_previous(id), answers.get_current(id)) {
+                    (Some(old), Some(new)) => equal(&id.1, old, new),
+                    _ => false,
+                }
+            })
     }
 
     /// The member loop phis that have entries without seeds (see `Scc::loop_phi_seeds`).
@@ -2333,22 +2431,20 @@ impl<Ans: LookupAnswer> TypeEnv for AnswersSolver<'_, '_, Ans> {
     /// May solve the declaration's default on demand. A default read while it is being computed
     /// is treated as absent.
     fn declared_default<'a>(&'a self, decl: &'a TParamDecl) -> Option<&'a Type> {
-        let module = LookupModule::Exact(decl.module);
-        let key = KeyTParamDefault(decl.id);
-        let default = self.get_from_module(module, &key);
+        let (default, calc) = self.get_from_module_with_calc_id(
+            LookupModule::Exact(decl.module),
+            &KeyTParamDefault(decl.id),
+        )?;
         // A default that is being computed, because it is on the stack or a member of an SCC
         // being solved, refers back to itself, directly (`class Foo[T = "Foo"]`) or through other
         // defaults. Using its placeholder or its previous answer would nest it one level deeper
         // on every fixpoint iteration, so the reference uses the gradual form of the parameter
         // instead. The default is read first, so that the cycle is recorded and every member of
         // it makes the same choice regardless of solve order.
-        if self
-            .calc_id(module, &key)
-            .is_some_and(|calc| self.stack().is_active(&calc))
-        {
+        if calc.is_some_and(|calc| self.stack().is_active(&calc)) {
             return None;
         }
-        default
+        Some(default)
     }
 
     /// May solve the declaration's variance on demand.
@@ -2759,12 +2855,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         !self.stack().sccs_is_empty()
     }
 
-    /// Read the configuration used to resolve Django's user model.
-    pub(crate) fn django_auth_config(&self) -> Option<(ModuleName, Vec<ModuleKey>)> {
-        Some((
-            self.answers.django_settings_module()?,
-            self.answers.django_model_modules(),
-        ))
+    pub(crate) fn django_settings_module(&self) -> Option<ModuleName> {
+        self.answers.django_settings_module()
+    }
+
+    pub(crate) fn django_model_modules(&self) -> impl Iterator<Item = ModuleName> {
+        self.answers
+            .django_model_modules()
+            .into_iter()
+            .map(ModuleKey::name)
     }
 
     pub(crate) fn django_reverse_relations(&self, cls: &Class) -> Option<ClassSynthesizedFields> {
@@ -2917,12 +3016,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Given the target idx of a ForwardToFirstUse binding, find the NameAssign's
     /// def_idx for partial answer lookup.
     ///
-    /// ForwardToFirstUse always points to a NameAssign with `def_idx.is_some()`.
+    /// ForwardToFirstUse points to a NameAssign with `def_idx.is_some()`, or to a join that holds
+    /// one (see `Bindings::first_use_join`).
     pub(crate) fn def_idx_for_forward_to_first_use(&self, target: Idx<Key>) -> Option<Idx<Key>> {
         let binding = self.bindings().get(target);
         match binding {
             Binding::NameAssign(na) if na.def_idx.is_some() => Some(target),
-            _ => None,
+            _ => self.bindings().first_use_join(target),
         }
     }
 
@@ -2964,6 +3064,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         self.force_idx(idx).0
+    }
+
+    /// Whether the answer for `idx` is published, or `idx` is a member of the SCC being solved whose
+    /// calculation has started in the current iteration.
+    pub(crate) fn is_solved_or_started(&self, idx: Idx<Key>) -> bool {
+        self.current().get_idx(idx).is_some()
+            || self.stack().is_started_iteration_member(&CalcId(
+                self.answers.handle().dupe(),
+                Key::to_anyidx(idx),
+            ))
     }
 
     /// Calculate `idx` and report whether the returned answer is the one
@@ -3011,6 +3121,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let frame = self.stack().push(self.answer_scope, &current);
             let borrowed = match frame.action() {
                 BindingAction::Calculate => self.calculate_and_record_answer(&current, idx),
+                BindingAction::CalculateIterative => {
+                    self.calculate_and_record_answer_iterative(&current, idx)
+                }
                 BindingAction::SccLocalAnswer(type_erased) => {
                     self.stack().record_scc_local_read();
                     type_erased
@@ -3048,15 +3161,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Calculate the answer for a binding using `K::solve` and record it.
     ///
     /// This is called when the `push` method determines we need to actually
-    /// compute the value (i.e., `push` returned `BindingAction::Calculate`).
+    /// compute the value of a node that is not a known member of an SCC (i.e.,
+    /// `push` returned `BindingAction::Calculate`). A node whose SCC membership
+    /// is known before computation begins is a member of the top SCC, and
+    /// `push` returns `BindingAction::CalculateIterative` for it instead, which
+    /// `calculate_and_record_answer_iterative` handles.
     ///
-    /// There are three recording paths, reflecting the fact that SCC membership
-    /// can be discovered at two different times:
-    ///
-    /// - **Already-known SCC member** (iterative path): If the node is already
-    ///   in the top SCC's iteration state at the start of this function, we
-    ///   delegate to `calculate_and_record_answer_iterative`. This applies
-    ///   whenever SCC membership is known before computation begins.
+    /// There are two recording paths, because a node can still become an SCC
+    /// member during its own computation:
     ///
     /// - **Became an SCC member during computation** (SCC discovery path): A
     ///   node may not be in any SCC when `push` returns `Calculate`, but a
@@ -3083,14 +3195,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
-        // Already-known SCC member: the node was in the top SCC's
-        // iteration state when `push` was called.
-        // Delegate to the iterative path, which handles error suppression,
-        // convergence comparison, and SCC-local storage.
-        if self.stack().get_iteration_node_state(current).is_some() {
-            return self.calculate_and_record_answer_iterative(current, idx);
-        }
-
         // Skip trace sink setup during cold-start iterations: their answers and
         // diagnostics are intentionally discarded, so collecting trace side
         // effects would only add avoidable allocation churn.
@@ -3135,7 +3239,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 raw_answer
             };
             self.sanitize_answer_vars::<K>(&answer, range, &local_errors);
-            let answer = self.force_exported_answer::<K>(answer);
+            let mut answer = self.force_exported_answer::<K>(answer);
+            K::seal(&mut answer);
             // Also store in SccNodeState::Done for SCC-local isolation (the SCC
             // uses these answers via SccLocalAnswer without touching shared slots).
             let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(answer));
@@ -3159,11 +3264,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             match solve_result {
                 SolveResult::Answer(raw_answer) => {
                     self.sanitize_answer_vars::<K>(&raw_answer, range, &local_errors);
-                    let raw_answer = self.force_exported_answer::<K>(raw_answer);
+                    let mut raw_answer = self.force_exported_answer::<K>(raw_answer);
+                    K::seal(&mut raw_answer);
                     self.current().record(
                         idx,
                         AnswerBox::new(raw_answer),
-                        self.retain_annotated_metadata_errors(range, local_errors),
+                        self.retain_unchecked_errors(range, local_errors),
                         trace_side_effects,
                     )
                 }
@@ -3172,7 +3278,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 SolveResult::Alias(target) => self.current().record_alias(
                     idx,
                     target,
-                    self.retain_annotated_metadata_errors(range, local_errors),
+                    self.retain_unchecked_errors(range, local_errors),
                     trace_side_effects,
                 ),
             }
@@ -3193,7 +3299,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) {
         let mut vars = Vec::new();
-        answer.visit(&mut |ty| vars.extend(ty.collect_all_vars()));
+        K::visit_unsanitized(answer, &mut |ty| vars.extend(ty.collect_all_vars()));
         for error in self.solver().sanitize_vars(vars, true, self) {
             self.report_pin_error(error, range, errors);
         }
@@ -3225,10 +3331,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Iterative path for `calculate_and_record_answer`.
+    /// Iterative counterpart of `calculate_and_record_answer`.
     ///
-    /// Called when the current CalcId is a member of the top SCC's iteration
-    /// state. Unlike the legacy path, this:
+    /// Called when `push` returns `BindingAction::CalculateIterative`, i.e. the
+    /// current CalcId is a member of the top SCC's iteration state. Unlike the
+    /// legacy path, this:
     /// - During cold-start iteration 1, bypasses `LoopPhi` bindings by
     ///   resolving only the value entering the loop. This prevents LoopPhi from
     ///   creating its own recursive placeholder, which would conflict with
@@ -3240,8 +3347,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// - Deep-forces the answer before storage to avoid Var-ID inequality
     ///   in convergence comparisons.
     /// - Finalizes any placeholder created for this node during cycle breaking.
-    /// - Compares the answer to `previous_answers` via `answers_equal` and
-    ///   calls `mark_iteration_changed` if they differ.
     /// - Stores the answer in `IterationSccNodeState::Done` (SCC-local), NOT in
     ///   the shared result slot. The answer is only published there when
     ///   the iteration driver commits the final converged answers.
@@ -3284,10 +3389,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let answer = AnswerBox::new(forced);
 
                 let answer_erased = AnyAnswer::new::<Key>(answer);
-
-                // Cold start has no previous answer; always mark changed so
-                // iteration 1 never appears converged.
-                self.stack().mark_iteration_changed();
 
                 // Store as Done in iteration state. Errors are None because
                 // this is cold-start iteration 1 (errors are swallowed).
@@ -3366,22 +3467,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // for convergence comparisons: without forcing, structurally identical
         // answers can appear different due to unresolved Var IDs.
         let mut forced = answer;
-        forced.visit_mut(&mut |x| self.current.solver().force_mut(x, self));
+        K::force_and_seal(&mut forced, &mut |x| {
+            self.current.solver().force_mut(x, self)
+        });
 
         let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(forced));
-
-        // Compare to the previous iteration's answer (if any) to detect
-        // convergence. If the answer has changed, the fixpoint has not yet
-        // converged and the iteration driver must run another iteration.
-        if let Some(previous) = self.stack().get_previous_answer(self.answer_scope, current) {
-            if !self.answers_equal(&current.1, previous, &answer_erased) {
-                self.stack().mark_iteration_changed();
-            }
-        } else {
-            // No previous answer (cold start): always mark changed so that
-            // iteration 1 never appears converged.
-            self.stack().mark_iteration_changed();
-        }
 
         // Store in IterationSccNodeState::Done. Do NOT publish to the result slot;
         // that happens only when the iteration driver commits final answers.
@@ -3391,7 +3481,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let errors = if self.stack().is_cold_iteration() {
             None
         } else {
-            Some(self.retain_annotated_metadata_errors(range, local_errors))
+            Some(self.retain_unchecked_errors(range, local_errors))
         };
         let answer_erased = self.stack().set_iteration_node_done(
             self.answer_scope,
@@ -3719,10 +3809,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // A state that needs demotion retains answers only for recursive
             // unwind. Once back at the driver, discard them and restart with
             // the expanded membership.
-            let needs_demotion = scc.iterative.answers.needs_demotion();
-            let has_changed = scc.iterative.has_changed;
-
-            if needs_demotion {
+            if scc.iterative.answers.needs_demotion() {
                 demotions += 1;
                 check_demotion_limit(demotions, &scc.detected_at);
                 scc.reset_for_cold_start();
@@ -3736,9 +3823,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             }
 
-            // Convergence check: if this is iteration >= 2 and no answers
-            // changed, the fixpoint has converged.
-            if scc.iteration() >= 2 && !has_changed {
+            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new)) {
                 break;
             }
 
@@ -4011,18 +4096,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// The calculation of `k` in `module` (see `LookupAnswer::calc_id`).
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
+    /// Like `get_from_module`, and also the calculation of `k` in `module` (see
+    /// `LookupAnswer::get_with_calc_id`).
+    fn get_from_module_with_calc_id<K: Solve<Ans> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
     where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         if let LookupModule::Exact(key) = module
             && key.exact() == self.module().key().exact()
         {
+            // As in `get_from_module`, the key can be missing from our own bindings.
             let idx = self.bindings().key_to_idx_hashed_opt(Hashed::new(k))?;
-            Some(CalcId(self.answers.handle().dupe(), K::to_anyidx(idx)))
+            let calc = CalcId(self.answers.handle().dupe(), K::to_anyidx(idx));
+            Some((self.get_idx(idx), Some(calc)))
         } else {
-            self.answers.calc_id(module, k)
+            self.answers
+                .get_with_calc_id(module, k, self.thread_state, self.answer_scope)
         }
     }
 
@@ -4118,14 +4213,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// The type of the read of a name at `read`: the answer of its target (`Bindings::read`).
     pub(crate) fn get_read(&self, read: ShortIdentifier) -> &'answer TypeInfo {
-        let target = self.bindings().read_target(read).unwrap_or_else(|| {
+        self.get_idx(self.read_entry(read).target)
+    }
+
+    pub(crate) fn read_entry(&self, read: ShortIdentifier) -> &ReadEntry {
+        self.bindings().read(read).unwrap_or_else(|| {
             panic!(
                 "Internal error: read not found, module `{}`, path `{}`, read {read:?}",
                 self.module().name(),
                 self.module().path(),
             )
-        });
-        self.get_idx(target)
+        })
     }
 
     pub(crate) fn get_hashed_opt<K: Solve<Ans>>(&self, k: Hashed<&K>) -> Option<&'answer K::Answer>
@@ -4414,6 +4512,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.unions(res)
     }
 
+    /// Like `distribute_over_union`, but also calls `f` on `Never`, which `distribute_over_union`
+    /// treats as an empty union. Use this when `f` infers the other operands of an expression, so
+    /// that they are checked even when this operand is `Never`. The result for `Never` is `Never`.
+    pub(crate) fn distribute_over_union_or_never(
+        &self,
+        ty: &Type,
+        mut f: impl FnMut(&Type) -> Type,
+    ) -> Type {
+        if ty.is_never() {
+            f(ty);
+            ty.clone()
+        } else {
+            self.distribute_over_union(ty, f)
+        }
+    }
+
     pub(crate) fn map_over_union(&self, ty: &Type, f: impl FnMut(&Type)) {
         struct Data<'ctx, 'answer, 'solver, Ans: LookupAnswer, F: FnMut(&Type)> {
             /// The `self` of `AnswersSolver`
@@ -4536,14 +4650,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.heap.mk_any_error()
     }
 
-    /// Bindings inside `Annotated` metadata are not type-checked, but names in them must still
-    /// resolve, so only name resolution errors are kept for them.
-    fn retain_annotated_metadata_errors(
-        &self,
-        range: TextRange,
-        errors: ErrorCollector,
-    ) -> ErrorCollector {
-        if !self.bindings().in_annotated_metadata(range) {
+    /// Bindings inside `Annotated` metadata or inactive code are not type-checked, but names in
+    /// them must still resolve, so only name resolution errors are kept for them.
+    fn retain_unchecked_errors(&self, range: TextRange, errors: ErrorCollector) -> ErrorCollector {
+        let bindings = self.bindings();
+        if !bindings.in_annotated_metadata(range) && !bindings.in_inactive_code(range) {
             return errors;
         }
         let kept = self.error_collector();
@@ -4598,8 +4709,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Compare two type-erased answers for equality, dispatching through
     /// the concrete answer type based on the `AnyIdx` variant.
     ///
-    /// Used for convergence detection in the iterative fixpoint solver:
-    /// if answers haven't changed between iterations, the SCC has converged.
     /// Assumes both answers have already been deep-forced (no unresolved Vars).
     fn answers_equal(&self, idx: &AnyIdx, old: &AnyAnswer, new: &AnyAnswer) -> bool {
         dispatch_anyidx!(idx, self, answers_equal_typed, old, new)
@@ -4760,13 +4869,13 @@ mod scc_tests {
         }
         Scc {
             node_state,
+            fresh_from: None,
             detected_at,
             bottom_pos_inclusive,
             owner: SccOwner::Phase0(0),
             iterative: SccIterationState {
                 iteration: 0,
                 answers,
-                has_changed: false,
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
@@ -4825,6 +4934,29 @@ mod scc_tests {
     }
 
     #[test]
+    fn test_checkpoint_is_started_only_in_the_current_iteration() {
+        let key = CalcId::for_test("m", 0);
+        let stack = make_calc_stack(&[]);
+        let mut scc = make_test_scc(fresh_nodes(&[key.dupe()]), key.dupe(), 0);
+        scc.reset_for_cold_start();
+        stack.push_scc(scc);
+        assert!(!stack.is_started_iteration_member(&key));
+        stack.set_iteration_node_in_progress(&key);
+        assert!(stack.is_started_iteration_member(&key));
+        let mut scc = stack.scc_stack.borrow_mut().pop().unwrap();
+        scc.node_state.insert(key.dupe(), done_for_test());
+        stack.push_scc(scc);
+        assert!(stack.is_started_iteration_member(&key));
+        stack
+            .scc_stack
+            .borrow_mut()
+            .last_mut()
+            .unwrap()
+            .advance_to_next_warm_iteration();
+        assert!(!stack.is_started_iteration_member(&key));
+    }
+
+    #[test]
     fn test_driver_defers_scc_with_live_member_frame() {
         let member = CalcId::for_test("m", 0);
         let calc_stack = make_calc_stack(&[member.dupe()]);
@@ -4843,6 +4975,47 @@ mod scc_tests {
             .pop_and_take_completed_scc()
             .expect("caller completion should release the SCC");
         assert_eq!(completed.start_driver(), SccDriver(0));
+    }
+
+    // The driver's search for the next `Fresh` member resumes at the member the previous search
+    // found, and starts over after a reset or a merge, either of which can make an earlier member
+    // `Fresh`.
+    #[test]
+    fn test_next_fresh_member_resumes_until_a_reset_or_merge() {
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let c = CalcId::for_test("m", 2);
+        let calc_stack = make_calc_stack(&[]);
+        let mut scc = make_test_scc(fresh_nodes(&[a.dupe(), b.dupe(), c.dupe()]), a.dupe(), 0);
+        scc.iterative.iteration = 1;
+        calc_stack.push_scc(scc);
+        assert_eq!(calc_stack.next_fresh_member(), Some(a.dupe()));
+        calc_stack.set_iteration_node_in_progress(&a);
+        assert_eq!(calc_stack.next_fresh_member(), Some(b.dupe()));
+        calc_stack.remove_unstarted_iteration_member(&b);
+        assert_eq!(calc_stack.next_fresh_member(), Some(c.dupe()));
+        calc_stack.set_iteration_node_in_progress(&c);
+        assert_eq!(calc_stack.next_fresh_member(), None);
+
+        // A cold restart makes every member `Fresh` again.
+        calc_stack
+            .scc_stack
+            .borrow_mut()
+            .last_mut()
+            .expect("the SCC is on the stack")
+            .reset_for_cold_start();
+        assert_eq!(calc_stack.next_fresh_member(), Some(a.dupe()));
+        calc_stack.set_iteration_node_in_progress(&a);
+        assert_eq!(calc_stack.next_fresh_member(), Some(c.dupe()));
+
+        // A merge adds a `Fresh` member before the one the search found.
+        let scc = calc_stack
+            .scc_stack
+            .borrow_mut()
+            .pop()
+            .expect("the SCC is on the stack");
+        calc_stack.push_scc(scc.merge(make_test_scc(fresh_nodes(&[b.dupe()]), b.dupe(), 0)));
+        assert_eq!(calc_stack.next_fresh_member(), Some(b.dupe()));
     }
 
     //   Driver / CalcStack                         Publisher
@@ -4870,7 +5043,10 @@ mod scc_tests {
 
         let answer_scope = AnswerScope::new();
         let member_frame = calc_stack.push(&answer_scope, &member);
-        assert!(matches!(member_frame.action(), BindingAction::Calculate));
+        assert!(matches!(
+            member_frame.action(),
+            BindingAction::CalculateIterative
+        ));
 
         let recursive_frame = calc_stack.push(&answer_scope, &caller);
         assert!(matches!(
@@ -4923,6 +5099,37 @@ mod scc_tests {
 
         assert!(calc_stack.take_top_scc_for_driver(SccDriver(0)).is_some());
         assert!(calc_stack.sccs_is_empty());
+    }
+
+    #[test]
+    fn test_convergence_depends_only_on_previous_answers_read() {
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let mut scc = make_test_scc(fresh_nodes(&[a.dupe(), b.dupe()]), a.dupe(), 0);
+        let answer = |n| AnyAnswer::new::<Key>(AnswerBox::new(test_answer(n)));
+        let equal = |_: &AnyIdx, old: &AnyAnswer, new: &AnyAnswer| {
+            old.downcast_ref::<TypeInfo>().unwrap() == new.downcast_ref::<TypeInfo>().unwrap()
+        };
+        scc.reset_for_cold_start();
+        scc.iterative.answers.insert_current(&a, answer(1));
+        scc.iterative.answers.insert_current(&b, answer(2));
+        assert!(!scc.has_converged(equal));
+
+        // A read of the old `a` saw the right value. The change to `b` is irrelevant
+        // unless some calculation also read the old `b`.
+        scc.advance_to_next_warm_iteration();
+        scc.iterative.recursion_breaks.insert(a.dupe());
+        scc.iterative.answers.insert_current(&a, answer(1));
+        scc.iterative.answers.insert_current(&b, answer(3));
+        assert!(scc.has_converged(equal));
+        scc.iterative.recursion_breaks.insert(b.dupe());
+        assert!(!scc.has_converged(equal));
+
+        scc.advance_to_next_warm_iteration();
+        scc.iterative.recursion_breaks.insert(b.dupe());
+        assert!(!scc.has_converged(equal));
+        scc.iterative.answers.insert_current(&b, answer(3));
+        assert!(scc.has_converged(equal));
     }
 
     #[test]
@@ -5154,6 +5361,113 @@ mod scc_tests {
     }
 
     #[test]
+    fn test_stack_positions() {
+        let mut positions = StackPositions::new(0);
+        assert_eq!(positions.previous(), None);
+        assert_eq!(positions.older.capacity(), 0, "a single position is inline");
+
+        assert_eq!(positions.push(2), 0);
+        assert_eq!(positions.push(4), 2);
+        assert_eq!((positions.newest, positions.previous()), (4, Some(2)));
+
+        let positions = positions.without_newest().expect("two positions remain");
+        assert_eq!((positions.newest, positions.previous()), (2, Some(0)));
+        let positions = positions.without_newest().expect("one position remains");
+        assert_eq!((positions.newest, positions.previous()), (0, None));
+        assert!(positions.without_newest().is_none());
+    }
+
+    #[test]
+    fn test_current_cycle_repeated_target() {
+        // Stack [A, B, A, B, A]: the cycle closed by the newest A starts at the
+        // previous A (position 2), not at the oldest one.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe(), b.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), b.dupe()]));
+
+        // [A, B, A, B]: the newest B closes the cycle that starts at the oldest B.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![b, a]));
+    }
+
+    #[test]
+    fn test_current_cycle_after_pops() {
+        // Stack [A, B, A, C, A], popped one entry at a time.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let c = CalcId::for_test("m", 2);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe(), c.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), c.dupe()]));
+
+        // [A, B, A, C]: C is on the stack once.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert!(calc_stack.current_cycle().is_none());
+
+        // [A, B, A]: the cycle starts at the oldest A again.
+        assert_eq!(calc_stack.pop(), Some(c.dupe()));
+        assert!(!calc_stack.position_of.borrow().contains_key(&c));
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), b.dupe()]));
+
+        // [A, B] and then [A]: each CalcId is on the stack once.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert!(calc_stack.current_cycle().is_none());
+        assert_eq!(calc_stack.pop(), Some(b));
+        assert!(calc_stack.current_cycle().is_none());
+
+        assert_eq!(calc_stack.pop(), Some(a));
+        assert!(calc_stack.position_of.borrow().is_empty());
+        assert_eq!(calc_stack.pop(), None);
+    }
+
+    #[test]
+    fn test_current_cycle_reentry_after_pop() {
+        // Pushing B again after popping it is not a cycle.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe()]);
+        assert_eq!(calc_stack.pop(), Some(b.dupe()));
+        calc_stack.push_for_test(b.dupe());
+
+        assert!(calc_stack.current_cycle().is_none());
+        assert_eq!(calc_stack.position_of.borrow().len(), 2);
+    }
+
+    #[test]
+    fn test_push_detects_cycle_at_previous_occurrence() {
+        // On [A, B, A], pushing C is not a cycle. Pushing A again then closes
+        // the cycle [A, C] that starts at the previous A, so B is not a member.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let c = CalcId::for_test("m", 2);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe()]);
+        let answer_scope = AnswerScope::new();
+
+        let frame_c = calc_stack.push(&answer_scope, &c);
+        assert!(matches!(frame_c.action(), BindingAction::Calculate));
+        assert!(calc_stack.sccs_is_empty());
+
+        let frame_a = calc_stack.push(&answer_scope, &a);
+        assert!(matches!(
+            frame_a.action(),
+            BindingAction::NeedsColdPlaceholder
+        ));
+        {
+            let scc_stack = calc_stack.borrow_scc_stack();
+            assert_eq!(scc_stack.len(), 1);
+            let scc = &scc_stack[0];
+            assert_eq!(scc.detected_at, a);
+            assert_eq!(scc.node_state.keys().collect::<Vec<_>>(), vec![&a, &c]);
+        }
+
+        drop(frame_a);
+        drop(frame_c);
+        assert_eq!(calc_stack.into_vec(), vec![a.dupe(), b.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a, b]));
+    }
+
+    #[test]
     fn test_back_edge_before_existing_cycle() {
         // CalcStack: [M0, M1, M2, M3, M4, M5]
         // Existing SCC: {M1, M2, M3}
@@ -5277,6 +5591,38 @@ mod scc_tests {
 
         // Should keep the minimum bottom_pos_inclusive
         assert_eq!(merged.bottom_pos_inclusive, 2);
+    }
+
+    #[test]
+    fn test_node_state_kind_asks_for_previous_answer_only_in_progress() {
+        let asked = Cell::new(0);
+        let has_previous_answer = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        assert_eq!(
+            SccNodeState::Fresh.kind(|| has_previous_answer(true)),
+            SccNodeStateKind::Fresh
+        );
+        assert_eq!(
+            SccNodeState::HasPlaceholder(Var::ZERO).kind(|| has_previous_answer(true)),
+            SccNodeStateKind::InProgressWithPlaceholder
+        );
+        assert_eq!(
+            done_for_test().kind(|| has_previous_answer(true)),
+            SccNodeStateKind::Done
+        );
+        assert_eq!(asked.get(), 0, "only an InProgress state asks");
+
+        assert_eq!(
+            SccNodeState::InProgress.kind(|| has_previous_answer(true)),
+            SccNodeStateKind::InProgressWithPreviousAnswer
+        );
+        assert_eq!(
+            SccNodeState::InProgress.kind(|| has_previous_answer(false)),
+            SccNodeStateKind::InProgressCold
+        );
+        assert_eq!(asked.get(), 2);
     }
 
     #[test]
@@ -5421,13 +5767,13 @@ mod scc_tests {
             node_state.insert(b.dupe(), SccNodeState::Fresh);
             Scc {
                 node_state,
+                fresh_from: None,
                 detected_at: a.dupe(),
                 bottom_pos_inclusive: 0,
                 owner: SccOwner::Driver(0),
                 iterative: SccIterationState {
                     iteration: 2,
                     answers: SccAnswers::new(),
-                    has_changed: false,
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },
@@ -5442,13 +5788,13 @@ mod scc_tests {
             node_state.insert(e.dupe(), SccNodeState::Fresh);
             Scc {
                 node_state,
+                fresh_from: None,
                 detected_at: d.dupe(),
                 bottom_pos_inclusive: 3,
                 owner: SccOwner::Driver(1),
                 iterative: SccIterationState {
                     iteration: 1,
                     answers: SccAnswers::new(),
-                    has_changed: false,
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },
@@ -5471,9 +5817,10 @@ mod scc_tests {
         let answer_scope = AnswerScope::new();
         let frame = calc_stack.push(&answer_scope, &a);
         assert!(
-            matches!(frame.action(), BindingAction::Calculate),
-            "push should return Calculate for a Fresh member after merge"
+            matches!(frame.action(), BindingAction::CalculateIterative),
+            "push should return CalculateIterative for a Fresh member after merge"
         );
+        assert!(calc_stack.get_iteration_node_state(&a).is_some());
         frame.finish();
 
         // After merge, there should be exactly one SCC.
@@ -5532,7 +5879,7 @@ mod scc_tests {
         let answer_scope = AnswerScope::new();
         let frame = calc_stack.push(&answer_scope, &member);
         assert!(
-            matches!(frame.action(), BindingAction::Calculate),
+            matches!(frame.action(), BindingAction::CalculateIterative),
             "the absorbed caller should leave the requested member Fresh"
         );
         frame.finish();
@@ -5639,5 +5986,39 @@ mod scc_tests {
             BTreeSet::from([own, imported[0].dupe(), imported[1].dupe()]).len(),
             3,
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_scope_tests {
+    use super::*;
+    use crate::test::util::mk_state;
+
+    #[test]
+    fn test_clear_drops_everything_the_scope_retains() {
+        let (handle, state) = mk_state("x = 1");
+        let solutions = Arc::new(state.reader().get_solutions(&handle).unwrap().clone());
+        let answer = || AnswerBox::new(TypeInfo::of_ty(Type::None));
+        let generation = Rc::new(AnswerGeneration::new());
+        let answer_index = generation.answers.push(AnyAnswer::new::<Key>(answer()));
+        let module = ArcId::new(());
+
+        let mut scope = AnswerScope::new();
+        scope.retain_answer(GenerationAnswer {
+            generation: &generation,
+            answer_index,
+        });
+        scope.retain_module(&module, || AnswerProvider::Solutions(solutions));
+        scope.hold_temporary::<Key>(answer());
+        assert!(scope.generations.len() == 1 && scope.generation_indices.borrow().len() == 1);
+        assert!(
+            scope.module_providers.len() == 1 && scope.module_provider_indices.borrow().len() == 1
+        );
+        assert_eq!(scope.temporary_answers.len(), 1);
+
+        scope.clear();
+        assert!(scope.is_empty());
+        // The scope gave up its references to what it retained.
+        assert_eq!(Rc::strong_count(&generation), 1);
     }
 }

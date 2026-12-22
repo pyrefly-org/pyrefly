@@ -14,6 +14,7 @@ pub(crate) mod config_finder;
 mod coverage;
 mod dump_config;
 pub(crate) mod files;
+mod filter_errors;
 #[cfg(not(target_arch = "wasm32"))]
 mod infer;
 #[cfg(not(target_arch = "wasm32"))]

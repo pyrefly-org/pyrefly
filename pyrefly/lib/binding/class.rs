@@ -92,6 +92,7 @@ use crate::binding::expr::Usage;
 use crate::binding::function::constructor_helper_attributes;
 use crate::binding::metadata::ClassMetadata;
 use crate::binding::pydantic::PydanticConfigDict;
+use crate::binding::raises::Op;
 use crate::binding::scope::ClassIndices;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::Scope;
@@ -280,9 +281,10 @@ impl<'a> BindingsBuilder<'a> {
         let pydantic_before_validator_fields = self.extract_field_validator_fields(&body);
         let mut attrs_decorators = AttrsDecoratorMethods::default();
         collect_attrs_decorator_methods(&body, &mut attrs_decorators);
-        // This uses the full statement range; see `ShapeDeclarations::enclosing_class`.
-        self.shape_declarations
-            .push_class(x.range, class_indices.class_idx);
+        // The class's row covers its whole statement, so shape declarations resolve in its
+        // decorators and bases (see `ShapeDeclarations::enclosing`).
+        self.scopes
+            .reserve_class_row(x.range, class_indices.class_idx);
         self.record_shape_declaration(
             &x.decorator_list,
             &x.name,
@@ -299,7 +301,14 @@ impl<'a> BindingsBuilder<'a> {
         let decorators =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), class_object.usage());
 
-        self.scopes.push(Scope::annotation(x.range));
+        // Python evaluates the bases and keywords of a class without type parameters in the scope
+        // around it, so they are bound before the annotation scope is entered, as the expressions
+        // of a statement there are. Those of a class with type parameters are evaluated in the
+        // annotation scope, where the type parameters are bound.
+        let is_generic = x.type_params.is_some();
+        if is_generic {
+            self.scopes.push_annotation(x.range, true);
+        }
 
         if let Some(tp) = x.type_params.as_mut() {
             let owner = parent.owner_path(&self.module_info, x.name.id.as_str());
@@ -310,14 +319,17 @@ impl<'a> BindingsBuilder<'a> {
                 owner,
             );
         }
-        // The bases are evaluated in the annotation scope, where the type parameters are bound.
         let synthesized_base_classes = self.prescan_synthesized_bases(&mut x, parent);
         // Only a subscripted base, a base with a shape comment, or the `extra_items` keyword can
         // use a type variable.
         let mut may_have_legacy_tparams = false;
         let bases_range = x.arguments.as_ref().map(|arguments| arguments.range);
-        let bases = x.bases().map(|base| {
-            let mut base = base.clone();
+        let (bases, mut keywords) = x
+            .arguments
+            .take()
+            .map(|args| (args.args, args.keywords))
+            .unwrap_or_default();
+        let bind_base = |mut base: Expr| {
             if self.shape_comments.annotations.contains_key(&base.range())
                 && !matches!(
                     self.base_class_of(base.clone(), BaseClassSite::ClassStatement),
@@ -369,10 +381,12 @@ impl<'a> BindingsBuilder<'a> {
                 .map(|comment| comment.range);
             may_have_legacy_tparams |=
                 base_comment_range.is_some() || matches!(base, Expr::Subscript(_));
-            self.ensure_type_with_usage(
-                &mut base,
-                &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
-            );
+            self.with_evaluated_types(|this| {
+                this.ensure_type_with_usage(
+                    &mut base,
+                    &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
+                )
+            });
 
             if let Some(comment_range) = base_comment_range {
                 self.shape_declarations
@@ -404,7 +418,8 @@ impl<'a> BindingsBuilder<'a> {
                 );
             }
             base_class
-        });
+        };
+        let bases: Arc<[BaseClass]> = bases.into_iter().map(bind_base).collect();
 
         let mut has_protocol_base = false;
         for base in bases.iter() {
@@ -425,25 +440,28 @@ impl<'a> BindingsBuilder<'a> {
             }
         }
 
-        let mut keywords = Vec::new();
-        if let Some(args) = &mut x.arguments {
-            args.keywords.iter_mut().for_each(|keyword| {
-                if keyword
-                    .arg
-                    .as_ref()
-                    .is_some_and(|name| name.id == "extra_items")
-                {
-                    // TypedDict's `extra_items` keyword is a type expression.
-                    may_have_legacy_tparams = true;
-                    self.ensure_type(&mut keyword.value, Evaluation::Eager);
-                } else {
-                    self.ensure_expr(&mut keyword.value, class_object.usage());
-                }
-                keywords.push(keyword.clone());
-            });
+        for keyword in &mut keywords {
+            if keyword
+                .arg
+                .as_ref()
+                .is_some_and(|name| name.id == "extra_items")
+            {
+                // TypedDict's `extra_items` keyword is a type expression.
+                may_have_legacy_tparams = true;
+                self.with_evaluated_types(|this| {
+                    this.ensure_type(&mut keyword.value, Evaluation::Eager)
+                });
+            } else {
+                self.ensure_expr(&mut keyword.value, class_object.usage());
+            }
         }
-        let bases: Arc<[BaseClass]> = Arc::from(bases.into_boxed_slice());
-
+        // Once its bases and keywords are evaluated, a class statement runs its body and calls its
+        // metaclass, either of which may raise before the class's name is bound. The body runs in
+        // the state here, since it stores its names in a namespace of its own.
+        self.scopes.raise_point(Op::MetaclassCall);
+        if !is_generic {
+            self.scopes.push_annotation(x.range, false);
+        }
         self.insert_binding_idx(
             class_indices.base_type_idx,
             BindingClassBaseType {
@@ -492,19 +510,9 @@ impl<'a> BindingsBuilder<'a> {
         {
             self.record_signature_scope(bases_range, legacy_tparams, false);
         }
-        if let Some(first) = body.first() {
-            self.class_headers.push((
-                TextRange::new(x.name.range.end(), first.range().start()),
-                class_indices.def_index,
-            ));
-        }
-        self.record_body_scope(
-            &body,
-            Some((class_indices.class_idx, class_indices.def_index)),
-            legacy_tparams,
-        );
+        self.record_body_scope(&body, Some(class_indices.class_idx), legacy_tparams);
         let django_queryset_only = collect_django_queryset_only(&body);
-        self.init_static_scope(&body, false);
+        self.init_static_scope(&body, None);
         self.stmts(
             body,
             &NestingContext::class(
@@ -665,6 +673,10 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_django_relation_class(class_indices.class_idx, django_relation_fields);
 
+        // The decorators are applied once the class is created, before its name is bound.
+        if !decorators.is_empty() {
+            self.scopes.raise_point(Op::Decorator);
+        }
         self.bind_current_as(
             &x.name,
             class_object,
@@ -717,6 +729,7 @@ impl<'a> BindingsBuilder<'a> {
                 has_protocol_base,
                 deprecation,
                 !decorators.is_empty(),
+                self.scopes.has_overlay_import(&x.name.id),
             ),
             fields: ClassFields::new(fields),
         };
@@ -748,7 +761,7 @@ impl<'a> BindingsBuilder<'a> {
             BindingClassMetadata {
                 class_idx: class_indices.class_idx,
                 bases,
-                keywords: keywords.into_boxed_slice(),
+                keywords: keywords.into(),
                 decorators: decorators.into_boxed_slice(),
                 is_new_type: false,
                 pydantic_config_dict,
@@ -773,13 +786,15 @@ impl<'a> BindingsBuilder<'a> {
         for (i, stmt) in body.iter().enumerate() {
             if let Stmt::FunctionDef(func_def) = stmt {
                 let first_range = *first_function_ranges
-                    .entry(func_def.name.id.clone())
+                    .entry(&func_def.name.id)
                     .or_insert(func_def.name.range);
                 let doc_ranges = function_doc_ranges(func_def);
                 if !doc_ranges.is_empty() {
-                    field_docstrings.insert(func_def.name.range, doc_ranges.clone());
                     // Class field metadata points at the first declaration in an overload chain,
                     // while its documentation belongs to the implementation.
+                    if first_range != func_def.name.range {
+                        field_docstrings.insert(func_def.name.range, doc_ranges.clone());
+                    }
                     field_docstrings.insert(first_range, doc_ranges);
                 }
                 // A field defined in a method is keyed by its first assignment there.
@@ -1276,6 +1291,7 @@ impl<'a> BindingsBuilder<'a> {
                 false,
                 None,
                 false,
+                self.scopes.has_overlay_import(&class_name.id),
             ),
             fields: ClassFields::new(fields),
         };

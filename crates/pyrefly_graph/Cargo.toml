@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly_graph"
-version = "1.6.0-dev.4"
+version = "1.6.0-dev.5"
 authors = ["Meta"]
 edition = "2024"
 description = "Graph and calculation utilities for Pyrefly. Internal to Pyrefly, with no stable API."
@@ -11,6 +11,7 @@ license = "MIT"
 
 [dependencies]
 dupe = "0.9.1"
+hashbrown = "0.17.2"
 pyrefly_util = { path = "../pyrefly_util" }
 starlark_map = "0.14.2"
 

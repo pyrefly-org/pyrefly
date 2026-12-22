@@ -25,12 +25,14 @@ use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprDictComp;
 use ruff_python_ast::ExprGenerator;
+use ruff_python_ast::ExprLambda;
 use ruff_python_ast::ExprListComp;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprSetComp;
 use ruff_python_ast::ExprStarred;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Operator;
+use ruff_python_ast::Parameters;
 use ruff_python_ast::Pattern;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
@@ -233,6 +235,100 @@ impl Definition {
     }
 }
 
+/// A walk of a module for `Definitions::nested_globals`.
+struct NestedGlobals {
+    module_name: ModuleName,
+    is_init: bool,
+    sys_info: SysInfo,
+    /// The names that a function or class body declares `global` and binds, with the range of the
+    /// first such declaration, and whether only one body binds the name.
+    found: SmallMap<Name, (TextRange, bool)>,
+}
+
+impl NestedGlobals {
+    /// Walk the statements of a body, and return whether they include a `global` statement of the
+    /// body's own. A `global` statement applies wherever it is in the body, but a definition in a
+    /// suite that this configuration rules out never runs, as for the binder: `live` says whether
+    /// the statements can run.
+    fn body(&mut self, body: &[Stmt], live: bool) -> bool {
+        body.iter()
+            .fold(false, |has_global, stmt| self.stmt(stmt, live) | has_global)
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, live: bool) -> bool {
+        match stmt {
+            Stmt::Global(_) => true,
+            Stmt::FunctionDef(x) => {
+                if live {
+                    self.scope(&x.body);
+                }
+                false
+            }
+            Stmt::ClassDef(x) => {
+                if live {
+                    self.scope(&x.body);
+                }
+                false
+            }
+            Stmt::If(x) => {
+                let sys_info = self.sys_info;
+                let mut live_branches = sys_info
+                    .pruned_if_branches(x)
+                    .map(|(range, ..)| range)
+                    .peekable();
+                Ast::if_branches(x).fold(false, |has_global, (range, _, body)| {
+                    let live = live && live_branches.next_if_eq(&range).is_some();
+                    self.body(body, live) | has_global
+                })
+            }
+            Stmt::For(x) => self.body(&x.body, live) | self.body(&x.orelse, live),
+            Stmt::While(x) => {
+                let live_body = live && self.sys_info.evaluate_bool(&x.test) != Some(false);
+                self.body(&x.body, live_body) | self.body(&x.orelse, live)
+            }
+            Stmt::With(x) => self.body(&x.body, live),
+            Stmt::Try(x) => {
+                let handlers = x.handlers.iter().fold(false, |has_global, handler| {
+                    let ExceptHandler::ExceptHandler(handler) = handler;
+                    self.body(&handler.body, live) | has_global
+                });
+                self.body(&x.body, live)
+                    | handlers
+                    | self.body(&x.orelse, live)
+                    | self.body(&x.finalbody, live)
+            }
+            Stmt::Match(x) => x.cases.iter().fold(false, |has_global, case| {
+                self.body(&case.body, live) | has_global
+            }),
+            // The other statements contain no statements.
+            _ => false,
+        }
+    }
+
+    /// Walk the body of a function or a class, and record the names it declares `global` and binds.
+    fn scope(&mut self, body: &[Stmt]) {
+        if !self.body(body, true) {
+            return;
+        }
+        let definitions =
+            Definitions::new(body, self.module_name, self.is_init, false, self.sys_info);
+        for (name, definition) in definitions.definitions {
+            if matches!(
+                definition.style,
+                DefinitionStyle::MutableCapture(MutableCaptureKind::Global)
+            ) && definition.sites.binds_value()
+            {
+                match self.found.entry(name) {
+                    Entry::Vacant(e) => {
+                        e.insert((definition.range, true));
+                    }
+                    Entry::Occupied(mut e) => e.get_mut().1 = false,
+                }
+            }
+        }
+    }
+}
+
 /// What the export step records about a name marked `Final`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FinalName {
@@ -242,6 +338,21 @@ pub(crate) struct FinalName {
     /// Whether the name's type is declared rather than inferred: `Final[T]` gives the type, and
     /// a bare `Final` assigned a literal has the literal's type.
     pub(crate) has_declared_type: bool,
+}
+
+/// What the suites the configuration rules out in a function body bind.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuledOutNames {
+    /// The names that these suites define, other than by a `global` or `nonlocal` declaration,
+    /// each with the range of a definition, unless a suite that runs at runtime (see
+    /// `runtime_names`) defines them too. Python decides a function's locals from every binding in
+    /// its body, so such a name is local in a function even if nothing reachable binds it, unless
+    /// the function declares it.
+    pub(crate) unreachable_names: SmallMap<Name, TextRange>,
+    /// The names that the suites a test reading `TYPE_CHECKING` rules out define, other than by a
+    /// `global` or `nonlocal` declaration, each with the range of a definition. Such a suite runs
+    /// at runtime unless a suite enclosing it never runs.
+    runtime_names: SmallMap<Name, TextRange>,
 }
 
 /// Find the definitions available in a scope. Does not traverse inside classes/functions,
@@ -269,10 +380,13 @@ pub(crate) struct Definitions {
     /// Modules imported with `from ... import *` inside an `if` whose tests depend on the
     /// environment, so that every name they bring in is chosen by the environment.
     pub(crate) environment_import_all: SmallSet<ModuleName>,
+    /// What the suites this configuration rules out bind, collected only for a function body that
+    /// runs, and only if it has such a suite.
+    pub(crate) ruled_out: Option<Box<RuledOutNames>>,
     /// Special exports defined in this module
     pub(crate) special_exports: SmallMap<Name, SpecialExport>,
-    /// Names that are read (not just defined) in this scope.
-    /// Used to compute implicit captures when entering nested function scopes.
+    /// Names read by a function or method body, in first-read order. Other scans
+    /// have no implicit captures to compute and leave this set empty.
     pub(crate) name_reads: SmallSet<Name>,
     /// The last outermost statement containing a finally suite or an eager class scope.
     /// Nested function scopes are excluded.
@@ -377,11 +491,21 @@ impl DunderAllEntry {
     }
 }
 
+/// Which results the caller of the definitions walk needs.
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    /// `global` does nothing at module level.
+    is_module_scope: bool,
+    /// Only executable function bodies need the locals of unreachable suites.
+    collects_unreachable_names: bool,
+    /// Only functions and methods seed implicit captures.
+    collects_reads: bool,
+}
+
 struct DefinitionsBuilder {
     module_name: ModuleName,
     is_init: bool,
-    /// Whether the statements are in a module's top-level scope, where `global` does nothing.
-    is_module_scope: bool,
+    scan: Scan,
     sys_info: SysInfo,
     inner: Definitions,
     in_main_guard: bool,
@@ -392,6 +516,20 @@ struct DefinitionsBuilder {
     submodule_import_roots: SmallMap<Name, TextRange>,
     /// Names bound by `import foo as <alias>` in this scope, keyed by `foo`.
     module_aliases: SmallMap<Name, Vec<Name>>,
+}
+
+/// Whether `test` reads `TYPE_CHECKING`, which is true when type checking but false at runtime, so
+/// a suite that it rules out may still run.
+fn reads_type_checking(test: &Expr) -> bool {
+    match test {
+        Expr::Name(name) => SysInfo::is_type_checking_constant_name(name.id()),
+        Expr::Attribute(x) if SysInfo::is_type_checking_constant_name(x.attr.as_str()) => true,
+        _ => {
+            let mut reads = false;
+            test.recurse(&mut |x| reads |= reads_type_checking(x));
+            reads
+        }
+    }
 }
 
 fn is_private_name(name: &Name) -> bool {
@@ -452,11 +590,51 @@ impl Definitions {
         is_module_scope: bool,
         sys_info: SysInfo,
     ) -> Self {
+        Self::build(
+            x,
+            module_name,
+            is_init,
+            Scan {
+                is_module_scope,
+                ..Scan::default()
+            },
+            sys_info,
+        )
+    }
+
+    /// Collect implicit capture candidates even in stubs, which don't need `ruled_out`.
+    pub(crate) fn new_function_body(
+        x: &[Stmt],
+        module_name: ModuleName,
+        is_init: bool,
+        collects_unreachable_names: bool,
+        sys_info: SysInfo,
+    ) -> Self {
+        Self::build(
+            x,
+            module_name,
+            is_init,
+            Scan {
+                is_module_scope: false,
+                collects_unreachable_names,
+                collects_reads: true,
+            },
+            sys_info,
+        )
+    }
+
+    fn build(
+        x: &[Stmt],
+        module_name: ModuleName,
+        is_init: bool,
+        scan: Scan,
+        sys_info: SysInfo,
+    ) -> Self {
         let mut builder = DefinitionsBuilder {
             module_name,
             sys_info,
             is_init,
-            is_module_scope,
+            scan,
             inner: Definitions::default(),
             in_main_guard: false,
             in_environment_branch: false,
@@ -464,6 +642,15 @@ impl Definitions {
             module_aliases: SmallMap::new(),
         };
         builder.stmts(x);
+        // A suite that runs at runtime may bind a name that only a suite that never runs binds
+        // too.
+        if let Some(ruled_out) = &mut builder.inner.ruled_out {
+            let RuledOutNames {
+                unreachable_names,
+                runtime_names,
+            } = &mut **ruled_out;
+            unreachable_names.retain(|name, _| !runtime_names.contains_key(name));
+        }
         // An `import foo.bar` rebinds a name that is bound by `import foo as <alias>` at
         // that point in the same scope, so it is a definition site of the alias: reads from
         // an enclosed scope need an `Anywhere` to see the rebinding, and the import counts
@@ -501,6 +688,25 @@ impl Definitions {
                 },
             );
         }
+    }
+
+    /// The names that a function or class body anywhere in the module `x` declares `global` and
+    /// binds, with the range of the first such declaration of each, and whether only one body
+    /// binds the name. Running that body binds the name in the module.
+    pub(crate) fn nested_globals(
+        x: &[Stmt],
+        module_name: ModuleName,
+        is_init: bool,
+        sys_info: SysInfo,
+    ) -> SmallMap<Name, (TextRange, bool)> {
+        let mut walk = NestedGlobals {
+            module_name,
+            is_init,
+            sys_info,
+            found: SmallMap::new(),
+        };
+        walk.body(x, true);
+        walk.found
     }
 
     /// Ensure that `dunder_all` is populated, synthesising it if `__all__` isn't present
@@ -544,16 +750,6 @@ impl Definitions {
                     .push(DunderAllEntry::Name(def.range, name.clone(), None));
             }
         }
-    }
-
-    /// Names that are read but not locally defined in this scope.
-    /// These are implicit captures from enclosing scopes.
-    pub(crate) fn implicit_captures(&self) -> SmallSet<Name> {
-        self.name_reads
-            .iter()
-            .filter(|name| !self.definitions.contains_key(name.as_str()))
-            .cloned()
-            .collect()
     }
 
     /// Add these names to `dunder_all`, if they are defined in the module.
@@ -663,10 +859,12 @@ impl DefinitionsBuilder {
         style: DefinitionStyle,
         sites: DefinitionSites,
     ) {
-        if matches!(
-            style,
-            DefinitionStyle::Annotated(..) | DefinitionStyle::Unannotated(..)
-        ) && let Some(special_export) = SpecialExport::new(x)
+        if self.scan.is_module_scope
+            && matches!(
+                style,
+                DefinitionStyle::Annotated(..) | DefinitionStyle::Unannotated(..)
+            )
+            && let Some(special_export) = SpecialExport::new(x)
             && special_export.defined_in(self.module_name)
         {
             self.inner.special_exports.insert(x.clone(), special_export);
@@ -682,8 +880,15 @@ impl DefinitionsBuilder {
         &mut self,
         x: &Identifier,
         style: DefinitionStyle,
-        doc_ranges: DocRanges,
+        doc_ranges: impl FnOnce() -> DocRanges,
     ) {
+        // Only module exports read documentation here. Class fields and function bindings
+        // collect their own documentation when the binder reaches them.
+        let doc_ranges = if self.scan.is_module_scope {
+            doc_ranges()
+        } else {
+            DocRanges::default()
+        };
         let sites = DefinitionSites::of_style(&style);
         self.add_name_with_docs(&x.id, x.range, style, doc_ranges, sites);
     }
@@ -732,6 +937,90 @@ impl DefinitionsBuilder {
                     }
                 }
             }
+        }
+    }
+
+    /// Record what a suite that the configuration rules out defines, which the binder does not
+    /// bind. `chosen_by_environment` says whether a test of the environment rules the suite out,
+    /// so that another configuration may run it, and `runs_at_runtime` whether a test reading
+    /// `TYPE_CHECKING` does, so that it may run at runtime.
+    fn ruled_out_suite(
+        &mut self,
+        body: &[Stmt],
+        chosen_by_environment: bool,
+        runs_at_runtime: bool,
+    ) {
+        // At module scope, `global` does nothing, so only another configuration needs what the
+        // suite defines.
+        if self.scan.is_module_scope && !chosen_by_environment {
+            return;
+        }
+        let skipped = Definitions::build(
+            body,
+            self.module_name,
+            self.is_init,
+            Scan {
+                collects_reads: false,
+                ..self.scan
+            },
+            self.sys_info,
+        );
+        // Python applies a `global` or `nonlocal` declaration to the whole body, even in a suite
+        // that never runs, so the declarations of a function or class body include those of the
+        // suites it rules out, which the binder makes when it skips them. The scan rules out
+        // nested suites too, and its definitions include their declarations.
+        let declares = |definition: &Definition| {
+            matches!(definition.style, DefinitionStyle::MutableCapture(_))
+        };
+        if !self.scan.is_module_scope {
+            for (name, definition) in &skipped.definitions {
+                if declares(definition) {
+                    self.add_name(name, definition.range, definition.style.clone());
+                }
+            }
+        }
+        // The scan records what nested suites define. A suite inside one that never runs never
+        // runs either, whatever its test reads.
+        if self.scan.collects_unreachable_names {
+            let skipped_ruled_out = skipped.ruled_out.as_deref();
+            let ruled_out = self.inner.ruled_out.get_or_insert_default();
+            let defined = skipped
+                .definitions
+                .iter()
+                .filter(|(_, definition)| !declares(definition))
+                .map(|(name, definition)| (name, &definition.range))
+                .chain(skipped_ruled_out.into_iter().flat_map(|x| &x.runtime_names));
+            let names = if runs_at_runtime {
+                &mut ruled_out.runtime_names
+            } else {
+                &mut ruled_out.unreachable_names
+            };
+            for (name, range) in defined {
+                names.entry(name.clone()).or_insert(*range);
+            }
+            for (name, range) in skipped_ruled_out
+                .into_iter()
+                .flat_map(|x| &x.unreachable_names)
+            {
+                ruled_out
+                    .unreachable_names
+                    .entry(name.clone())
+                    .or_insert(*range);
+            }
+        }
+        if chosen_by_environment {
+            self.inner.environment_names.extend(
+                skipped
+                    .definitions
+                    .into_keys()
+                    .chain(skipped.environment_names),
+            );
+            self.inner.environment_import_all.extend(
+                skipped
+                    .import_all
+                    .into_keys()
+                    .chain(skipped.environment_import_all),
+            );
         }
     }
 
@@ -828,6 +1117,8 @@ impl DefinitionsBuilder {
                 class_def @ StmtClassDef {
                     name,
                     decorator_list,
+                    type_params,
+                    arguments,
                     ..
                 },
             ) => {
@@ -835,10 +1126,22 @@ impl DefinitionsBuilder {
                 let mut deprecated_decoration = None;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
-                    if deprecated_decoration.is_none() {
+                    if self.scan.is_module_scope && deprecated_decoration.is_none() {
                         deprecated_decoration = parse_deprecation(&d.expression, |func| {
                             self.is_deprecated_decorator(func)
                         });
+                    }
+                }
+                // The bases and keywords of a class without type parameters are evaluated here,
+                // before the class is defined.
+                if type_params.is_none()
+                    && let Some(arguments) = arguments
+                {
+                    for arg in &arguments.args {
+                        self.named_in_expr(arg);
+                    }
+                    for keyword in &arguments.keywords {
+                        self.named_in_expr(&keyword.value);
                     }
                 }
                 if let Some(decoration) = deprecated_decoration {
@@ -847,9 +1150,8 @@ impl DefinitionsBuilder {
                 self.add_identifier_with_docs(
                     name,
                     DefinitionStyle::Unannotated(SymbolKind::Class),
-                    class_doc_ranges(class_def),
+                    || class_doc_ranges(class_def),
                 );
-                return; // These things are inside a scope
             }
             Stmt::Nonlocal(x) => {
                 for name in &x.names {
@@ -862,7 +1164,7 @@ impl DefinitionsBuilder {
             }
             // `global` does nothing at module scope. Recording it would hide the real definitions
             // of its names, because a mutable capture is the lowest style.
-            Stmt::Global(_) if self.is_module_scope => {}
+            Stmt::Global(_) if self.scan.is_module_scope => {}
             Stmt::Global(x) => {
                 for name in &x.names {
                     self.add_name(
@@ -907,6 +1209,9 @@ impl DefinitionsBuilder {
                 }
             }
             Stmt::AnnAssign(x) => {
+                // The binder binds the annotation here, but it is not evaluated in a function, so
+                // only the names it assigns count.
+                self.expr::<false>(&x.annotation);
                 if let Some(value) = &x.value {
                     self.named_in_expr(value);
                 }
@@ -973,6 +1278,7 @@ impl DefinitionsBuilder {
                 }
             }
             Stmt::AugAssign(x) => {
+                self.named_in_expr(&x.target);
                 self.named_in_expr(&x.value);
                 if DunderAllEntry::is_all(&x.target) && x.op == Operator::Add {
                     match DunderAllEntry::as_list(&x.value) {
@@ -1104,6 +1410,7 @@ impl DefinitionsBuilder {
                 func_def @ StmtFunctionDef {
                     name,
                     decorator_list,
+                    parameters,
                     ..
                 },
             ) => {
@@ -1111,6 +1418,9 @@ impl DefinitionsBuilder {
                 let mut deprecated_decoration = None;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
+                    if !self.scan.is_module_scope {
+                        continue;
+                    }
                     is_overload = is_overload
                         || self.decorator_special_export(&d.expression)
                             == Some(SpecialExport::Overload);
@@ -1129,16 +1439,23 @@ impl DefinitionsBuilder {
                         .deprecated
                         .insert(name.id.clone(), deprecated_decoration);
                 }
+                // The defaults are evaluated here, before the function is defined. A walrus in an
+                // annotation assigns here only where annotations are evaluated eagerly, which this
+                // pass does not know, and the binder adds such a name when it binds it.
+                for default in parameter_defaults(parameters) {
+                    self.named_in_expr(default);
+                }
                 self.add_identifier_with_docs(
                     name,
                     DefinitionStyle::Unannotated(SymbolKind::Function),
-                    function_doc_ranges(func_def),
+                    || function_doc_ranges(func_def),
                 );
-                return; // don't recurse because a separate scope
             }
             Stmt::For(x) => {
                 self.named_in_expr(&x.iter);
-                self.expr_lvalue(&x.target)
+                self.expr_lvalue(&x.target);
+                self.stmts(&x.body);
+                self.stmts(&x.orelse);
             }
             Stmt::With(x) => {
                 for x in &x.items {
@@ -1147,11 +1464,18 @@ impl DefinitionsBuilder {
                         self.expr_lvalue(target);
                     }
                 }
+                self.stmts(&x.body);
             }
             Stmt::Match(x) => {
                 self.named_in_expr(&x.subject);
                 for x in &x.cases {
                     self.pattern(&x.pattern);
+                    if let Some(guard) = &x.guard {
+                        self.named_in_expr(guard);
+                    }
+                }
+                for case in &x.cases {
+                    self.stmts(&case.body);
                 }
             }
             Stmt::Try(x) => {
@@ -1173,10 +1497,36 @@ impl DefinitionsBuilder {
                         }
                     }
                 }
+                self.stmts(&x.body);
+                for ExceptHandler::ExceptHandler(handler) in &x.handlers {
+                    self.stmts(&handler.body);
+                }
+                self.stmts(&x.orelse);
+                self.stmts(&x.finalbody);
+            }
+            // A function body needs no export metadata. With no later clauses we can
+            // decide the suite while visiting the test, without walking the branches again.
+            Stmt::If(x) if self.scan.collects_reads && x.elif_else_clauses.is_empty() => {
+                self.named_in_expr(&x.test);
+                if self.sys_info.evaluate_bool(&x.test) == Some(false) {
+                    self.ruled_out_suite(&x.body, false, reads_type_checking(&x.test));
+                } else {
+                    self.stmts(&x.body);
+                }
             }
             Stmt::If(x) => {
-                self.named_in_expr(&x.test);
                 let sys_info = self.sys_info;
+                // The binder binds each test up to the first one that this configuration makes
+                // true, after which no clause is reached.
+                for (_, test, _) in Ast::if_branches(x) {
+                    let Some(test) = test else {
+                        break;
+                    };
+                    self.named_in_expr(test);
+                    if sys_info.evaluate_bool(test) == Some(true) {
+                        break;
+                    }
+                }
                 // Suites before the first test of the environment are chosen the same way under
                 // every configuration, so only that test's suite and later ones are chosen by it.
                 let environment_start = Ast::if_branches(x)
@@ -1186,9 +1536,14 @@ impl DefinitionsBuilder {
                     environment_start.is_some_and(|start| range.start() >= start)
                 };
                 let outer_environment = self.in_environment_branch;
-                let mut walked = SmallSet::new();
-                for (range, test, body) in sys_info.pruned_if_branches(x) {
-                    walked.insert(range);
+                let mut live = sys_info.pruned_if_branches(x).peekable();
+                let mut skipped = Vec::new();
+                for (range, _, body) in Ast::if_branches(x) {
+                    let Some((_, test, _)) = live.next_if(|(r, ..)| *r == range) else {
+                        // Process ruled-out declarations after all the reachable definitions.
+                        skipped.push((range, body));
+                        continue;
+                    };
                     self.in_environment_branch = outer_environment || chosen_by_environment(range);
                     let outer = self.in_main_guard;
                     self.in_main_guard = outer || test.is_some_and(Ast::is_main_guard);
@@ -1198,35 +1553,28 @@ impl DefinitionsBuilder {
                 self.in_environment_branch = outer_environment;
                 // Another configuration walks the suites this one rules out instead, so the names
                 // they define or star-import are chosen by the environment too.
-                for (range, _, body) in Ast::if_branches(x) {
-                    if !walked.contains(&range) && chosen_by_environment(range) {
-                        let skipped = Definitions::new(
-                            body,
-                            self.module_name,
-                            self.is_init,
-                            self.is_module_scope,
-                            sys_info,
-                        );
-                        // The scan rules out nested suites by the configuration too, and
-                        // records what they define.
-                        self.inner.environment_names.extend(
-                            skipped
-                                .definitions
-                                .into_keys()
-                                .chain(skipped.environment_names),
-                        );
-                        self.inner.environment_import_all.extend(
-                            skipped
-                                .import_all
-                                .into_keys()
-                                .chain(skipped.environment_import_all),
-                        );
-                    }
+                for (range, body) in skipped {
+                    // A suite that a test reading `TYPE_CHECKING` rules out may run at runtime,
+                    // and so may every later one.
+                    let runs_at_runtime = Ast::if_branches(x)
+                        .take_while(|(earlier, _, _)| earlier.start() <= range.start())
+                        .any(|(_, test, _)| test.is_some_and(reads_type_checking));
+                    self.ruled_out_suite(body, chosen_by_environment(range), runs_at_runtime);
                 }
-                return; // We went through the relevant branches already
             }
             Stmt::While(x) => {
                 self.named_in_expr(&x.test);
+                // The binder skips a body that the test rules out, as it does an `if` suite.
+                if self.sys_info.evaluate_bool(&x.test) == Some(false) {
+                    self.ruled_out_suite(
+                        &x.body,
+                        SysInfo::depends_on_sys_info(&x.test),
+                        reads_type_checking(&x.test),
+                    );
+                } else {
+                    self.stmts(&x.body);
+                }
+                self.stmts(&x.orelse);
             }
             Stmt::Assert(x) => {
                 self.named_in_expr(&x.test);
@@ -1249,40 +1597,94 @@ impl DefinitionsBuilder {
             }
             Stmt::Pass(..) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::IpyEscapeCommand(..) => {}
         }
-        x.recurse(&mut |xs| self.stmt(xs))
     }
 
     /// Accumulate names defined by walrus operators in an expression,
     /// and collect all name reads for implicit capture analysis.
     fn named_in_expr(&mut self, x: &Expr) {
+        if self.scan.collects_reads {
+            self.expr::<true>(x);
+        } else {
+            self.expr::<false>(x);
+        }
+    }
+
+    /// A walk that only needs definitions still visits expressions for walrus targets.
+    /// Keep the common expression shapes on a direct recursive path, in `Visit` order.
+    #[inline]
+    fn expr<const READS: bool>(&mut self, mut x: &Expr) {
+        while let Expr::Attribute(attr) = x {
+            x = &attr.value;
+        }
+        match x {
+            Expr::Name(name) => {
+                if READS {
+                    self.inner.name_reads.get_or_insert_owned(&name.id);
+                }
+            }
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_) => {}
+            _ => self.compound_expr::<READS>(x),
+        }
+    }
+
+    fn compound_expr<const READS: bool>(&mut self, x: &Expr) {
         match x {
             Expr::Named(expr_named) => {
                 self.expr_lvalue(&expr_named.target);
-                self.named_in_expr(&expr_named.value);
+                self.expr::<READS>(&expr_named.value);
             }
-            Expr::Name(name) => {
-                self.inner.name_reads.insert(name.id.clone());
+            Expr::Call(x) => {
+                self.expr::<READS>(&x.func);
+                for arg in &x.arguments.args {
+                    self.expr::<READS>(arg);
+                }
+                for keyword in &x.arguments.keywords {
+                    self.expr::<READS>(&keyword.value);
+                }
+            }
+            Expr::BinOp(x) => {
+                self.expr::<READS>(&x.left);
+                self.expr::<READS>(&x.right);
+            }
+            Expr::Subscript(x) => {
+                self.expr::<READS>(&x.value);
+                self.expr::<READS>(&x.slice);
             }
             // The binder skips a ternary branch that the environment rules out, so a
             // walrus in that branch has no binding and must not be defined.
             Expr::If(x) => {
-                self.named_in_expr(&x.test);
+                self.expr::<READS>(&x.test);
                 let sys_info = self.sys_info;
                 for branch in sys_info.pruned_ternary_branches(x) {
-                    self.named_in_expr(branch);
+                    self.expr::<READS>(branch);
                 }
             }
             // A lambda defines a separate scope: walrus operators inside it are scoped to the
-            // lambda, and it reads the names it does not bind from this scope.
-            Expr::Lambda(..) => self.nested_scope_reads(x, &SmallSet::new()),
+            // lambda, and it reads the names it does not bind from this scope. Its defaults are
+            // evaluated here, so a walrus in one of them assigns here.
+            Expr::Lambda(lambda) => {
+                for default in lambda_defaults(lambda) {
+                    self.expr::<false>(default);
+                }
+                if READS {
+                    self.nested_scope_reads(x, &SmallSet::new());
+                }
+            }
             // Per PEP 572, walrus operators inside comprehensions assign to the enclosing scope,
             // not the comprehension scope. A comprehension reads the names it does not bind from
             // this scope.
             Expr::SetComp(..) | Expr::DictComp(..) | Expr::ListComp(..) | Expr::Generator(..) => {
-                x.recurse(&mut |x| self.walrus_targets_in_expr(x));
-                self.nested_scope_reads(x, &SmallSet::new());
+                x.recurse(&mut |x| self.expr::<false>(x));
+                if READS {
+                    self.nested_scope_reads(x, &SmallSet::new());
+                }
             }
-            _ => x.recurse(&mut |x| self.named_in_expr(x)),
+            _ => x.recurse(&mut |x| self.expr::<READS>(x)),
         }
     }
 
@@ -1293,19 +1695,16 @@ impl DefinitionsBuilder {
         match x {
             Expr::Name(name) => {
                 if name.ctx == ExprContext::Load && !bound.contains(&name.id) {
-                    self.inner.name_reads.insert(name.id.clone());
+                    self.inner.name_reads.get_or_insert_owned(&name.id);
                 }
             }
             Expr::Lambda(lambda) => {
                 let mut inner = bound.clone();
+                // Defaults are evaluated where the lambda is.
+                for default in lambda_defaults(lambda) {
+                    self.nested_scope_reads(default, bound);
+                }
                 if let Some(parameters) = &lambda.parameters {
-                    // Defaults are evaluated where the lambda is.
-                    for default in parameters
-                        .iter_non_variadic_params()
-                        .filter_map(|param| param.default.as_deref())
-                    {
-                        self.nested_scope_reads(default, bound);
-                    }
                     inner.extend(parameters.iter().map(|param| param.name().id.clone()));
                 }
                 self.nested_scope_reads(&lambda.body, &inner);
@@ -1352,29 +1751,18 @@ impl DefinitionsBuilder {
             self.nested_scope_reads(elt, &inner);
         }
     }
+}
 
-    /// Find walrus operator targets inside comprehension bodies.
-    /// Only accumulates definitions (not name reads), since name reads inside
-    /// comprehensions belong to the comprehension's own scope.
-    fn walrus_targets_in_expr(&mut self, x: &Expr) {
-        match x {
-            Expr::Named(expr_named) => {
-                self.expr_lvalue(&expr_named.target);
-                self.walrus_targets_in_expr(&expr_named.value);
-            }
-            // Stop at lambdas — walrus inside lambda-in-comprehension is
-            // scoped to the lambda.
-            Expr::Lambda(..) => {}
-            Expr::If(x) => {
-                self.walrus_targets_in_expr(&x.test);
-                let sys_info = self.sys_info;
-                for branch in sys_info.pruned_ternary_branches(x) {
-                    self.walrus_targets_in_expr(branch);
-                }
-            }
-            _ => x.recurse(&mut |x| self.walrus_targets_in_expr(x)),
-        }
-    }
+/// The default values of parameters, which are evaluated where the function or the lambda is.
+fn parameter_defaults(parameters: &Parameters) -> impl Iterator<Item = &Expr> {
+    parameters
+        .iter_non_variadic_params()
+        .filter_map(|param| param.default.as_deref())
+}
+
+/// The default values of a lambda's parameters.
+fn lambda_defaults(lambda: &ExprLambda) -> impl Iterator<Item = &Expr> {
+    lambda.parameters.iter().flat_map(|p| parameter_defaults(p))
 }
 
 #[cfg(test)]
@@ -1479,9 +1867,98 @@ mod tests {
         );
     }
 
+    fn function_body(contents: &str) -> Definitions {
+        Definitions::new_function_body(
+            &Ast::parse(contents, PySourceType::Python).0.body,
+            ModuleName::from_str("main"),
+            false,
+            true,
+            SysInfo::default(),
+        )
+    }
+
+    #[test]
+    fn test_read_collection_is_independent_of_unreachable_locals() {
+        let (module, _, _) = Ast::parse(
+            r#"
+result = obj.method(seq[index] + other, kw=lambda p=default: p + free)
+if False:
+    hidden = unused
+    global declared
+"#,
+            PySourceType::Python,
+        );
+        for executable in [false, true] {
+            let defs = Definitions::new_function_body(
+                &module.body,
+                ModuleName::from_str("main"),
+                false,
+                executable,
+                SysInfo::default(),
+            );
+            assert_eq!(
+                defs.name_reads.iter().map(Name::as_str).collect::<Vec<_>>(),
+                ["obj", "seq", "index", "other", "default", "free"]
+            );
+            assert_definition_names(&defs, &["result", "declared"]);
+            assert_eq!(defs.ruled_out.is_some(), executable);
+        }
+    }
+
+    #[test]
+    fn test_name_reads_keep_first_read_order() {
+        let defs = function_body(
+            r#"
+local = b + a
+if flag:
+    other = local + a
+else:
+    other = c
+result = lambda x: x + b + other + d
+"#,
+        );
+        assert_eq!(
+            defs.name_reads.iter().map(Name::as_str).collect::<Vec<_>>(),
+            ["b", "a", "flag", "local", "c", "other", "d"],
+        );
+    }
+
+    #[test]
+    fn test_conditional_name_reads_and_definitions() {
+        let defs = function_body(
+            r#"
+if (flag := obj.a.b()):
+    value = obj.a.b(arg, kw=other.x)
+if not TYPE_CHECKING:
+    hidden = unused
+    nonlocal outer
+if False:
+    local = skipped
+if True:
+    result = lambda: other + value + tail
+"#,
+        );
+        assert_definition_names(&defs, &["flag", "value", "outer", "result"]);
+        assert_eq!(
+            defs.name_reads.iter().map(Name::as_str).collect::<Vec<_>>(),
+            [
+                "flag",
+                "obj",
+                "arg",
+                "other",
+                "TYPE_CHECKING",
+                "value",
+                "tail"
+            ]
+        );
+        let ruled_out = defs.ruled_out.unwrap();
+        assert!(ruled_out.runtime_names.contains_key("hidden"));
+        assert!(ruled_out.unreachable_names.contains_key("local"));
+    }
+
     #[test]
     fn test_name_reads_in_nested_scopes() {
-        let defs = calculate_unranged_definitions_with_defaults(
+        let defs = function_body(
             r#"
 f = lambda: a
 [b for x in xs]
@@ -1572,9 +2049,21 @@ assert (x9 := 42), (x10 := "oops")
 def foo(): pass
 @decorator(x13 := 42)
 class Foo: pass
-# Named expressions inside type aliases and lambdas should not appear in definitions.
+if y: pass
+elif (x14 := 42): pass
+match y:
+    case int() if (x15 := 42): pass
+y[(x16 := 42)] += 1
+w: (x17 := int) = 1
+lambda a=(x18 := 42), b=(lambda c=(x19 := 42): c): a
+def bar(a=(x20 := 42), *, b=(x21 := 42)): pass
+class Baz((x22 := object), metaclass=(x23 := type)): pass
+# Named expressions inside type aliases and lambdas should not appear in definitions, nor ones
+# in a function's annotations or in the header of a class with type parameters.
 type y = (x11 := int)
 lambda x: (z2 := 42)
+def qux(a: (z3 := int)) -> (z4 := int): pass
+class Quux[T]((z5 := object)): pass
 # PEP 572: Named expressions inside comprehensions DO assign to the enclosing scope.
 {z := "str" for _ in [1]}
 {(z := "str"):1 for _ in [1]}
@@ -1586,9 +2075,24 @@ lambda x: (z2 := 42)
             &defs,
             &[
                 "x0", "y", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x12",
-                "foo", "x13", "Foo", "z",
+                "foo", "x13", "Foo", "x14", "x15", "x16", "x17", "w", "x18", "x19", "x20", "x21",
+                "bar", "x22", "x23", "Baz", "qux", "Quux", "z",
             ],
         );
+    }
+
+    #[test]
+    fn test_walrus_in_test_after_one_always_true() {
+        // No clause after a test that is always true runs, so its test is never evaluated.
+        let defs = calculate_unranged_definitions_with_defaults(
+            r#"
+import sys
+if (x0 := sys.platform) == "linux": pass
+elif sys.version_info >= (3, 0): pass
+elif (x1 := 42): pass
+"#,
+        );
+        assert_definition_names(&defs, &["sys", "x0"]);
     }
 
     #[test]

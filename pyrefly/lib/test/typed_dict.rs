@@ -2055,6 +2055,35 @@ def test(xs: list[str]):
 );
 
 testcase!(
+    test_typed_dict_field_retains_nested_protocol_failure,
+    r#"
+from typing import Protocol, ReadOnly, TypedDict
+
+class Payload(Protocol):
+    def parse(self) -> int: ...
+
+class Expected(Protocol):
+    def payload(self) -> Payload: ...
+
+class Value:
+    def payload(self) -> object: ...
+
+class Got(TypedDict):
+    field: Value
+
+class MutableWant(TypedDict):
+    field: Expected
+
+class ReadOnlyWant(TypedDict):
+    field: ReadOnly[Expected]
+
+def check(got: Got):
+    mutable: MutableWant = got  # E: the type of `Expected.payload`\n  Protocol `Payload` requires attribute `parse`
+    readonly: ReadOnlyWant = got  # E: the type of `Expected.payload`\n  Protocol `Payload` requires attribute `parse`
+    "#,
+);
+
+testcase!(
     test_annotated_typeddict,
     r#"
 from typing import TypedDict

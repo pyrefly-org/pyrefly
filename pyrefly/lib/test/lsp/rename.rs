@@ -2642,7 +2642,7 @@ class C:
         def meth(self): pass
 class D:
     try:
-        pass
+        int()
     except ImportError:
         def meth(self): pass
 class E:
@@ -3433,19 +3433,18 @@ main.py:8: f(renamed=1)
     );
 }
 
-// Bug: the names in the `global` statements find no definition, and rename from `cache = {}`
-// renames only that assignment.
-/// Each function declares `global cache`, and the module has no definition of `cache`.
+/// Each function declares `global cache`, and the module has no definition of `cache`: the
+/// assignment in `init` binds it in the module, so rename from any occurrence renames all of them.
 #[test]
 fn test_rename_global_without_module_definition() {
     let source = "def init():\n    global cache\n    cache = {}\ndef get():\n    global cache\n    return cache\n";
     assert_eq!(
         rename_from_each_occurrence(&[("main.py", source)], "cache"),
-        r#"From main.py:2:12 (prepare rename refused), main.py:5:12 (prepare rename refused), main.py:6:12 (prepare rename refused):
-No definition
-
-From main.py:3:5:
+        r#"From main.py:2:12, main.py:3:5, main.py:5:12, main.py:6:12:
+main.py:2:     global renamed
 main.py:3:     renamed = {}
+main.py:5:     global renamed
+main.py:6:     return renamed
 "#,
     );
 }
@@ -3689,6 +3688,175 @@ site-packages/nn.py:2:     def renamed(self): pass
 From model.py:3:9 (prepare rename refused: Cannot rename `forward`: it overrides `Module.forward`, which is outside the project), main.py:2:9:
 main.py:2: Model().renamed()
 model.py:3:     def renamed(self): pass
+"#,
+    );
+}
+
+/// Every binding of a name in one function scope is the same variable, the parameter included, so
+/// rename from any of them renames all of them and every read.
+#[test]
+fn test_rename_reassigned_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar, c):\n    if c:\n        bar = 0\n    return bar\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:9, main.py:4:12:
+main.py:1: def foo(renamed, c):
+main.py:3:         renamed = 0
+main.py:4:     return renamed
+"#,
+    );
+}
+
+#[test]
+fn test_rename_reassigned_lambda_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "foo = lambda bar, c: [(bar := 0) if c else 1, bar]\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:14, main.py:1:24, main.py:1:47:
+main.py:1: foo = lambda renamed, c: [(renamed := 0) if c else 1, renamed]
+"#,
+    );
+}
+
+#[test]
+fn test_rename_parameter_only_read() {
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", "def foo(bar):\n    return bar\n")], "bar"),
+        r#"From main.py:1:9, main.py:2:12:
+main.py:1: def foo(renamed):
+main.py:2:     return renamed
+"#,
+    );
+}
+
+/// A nested function that reads a reassigned parameter reads the same variable.
+#[test]
+fn test_rename_reassigned_parameter_read_in_closure() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar, c):\n    if c:\n        bar = 0\n    def baz():\n        return bar\n    return baz\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:9, main.py:5:16:
+main.py:1: def foo(renamed, c):
+main.py:3:         renamed = 0
+main.py:5:         return renamed
+"#,
+    );
+}
+
+/// A `nonlocal` declaration of a parameter makes the nested function's assignment one variable
+/// with the parameter.
+#[test]
+fn test_rename_parameter_assigned_through_nonlocal() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar):\n    def baz():\n        nonlocal bar\n        bar = 1\n    baz()\n    return bar\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:18, main.py:4:9, main.py:6:12:
+main.py:1: def foo(renamed):
+main.py:3:         nonlocal renamed
+main.py:4:         renamed = 1
+main.py:6:     return renamed
+"#,
+    );
+}
+
+// A lambda's defaults are evaluated where the lambda is created, so their reads of a name are its
+// references there.
+#[test]
+fn test_rename_a_name_read_in_a_lambda_default() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[("main.py", "foo = 1\nf = lambda p=foo: p\nprint(foo)\n")],
+            "foo"
+        ),
+        r#"From main.py:1:1, main.py:2:14, main.py:3:7:
+main.py:1: renamed = 1
+main.py:2: f = lambda p=renamed: p
+main.py:3: print(renamed)
+"#,
+    );
+}
+
+// An attribute access in a lambda default is a reference of the attribute.
+#[test]
+fn test_rename_an_attribute_read_in_a_lambda_default() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "class C:\n    bar: int = 1\nfoo = C()\nf = lambda p=foo.bar: p\nprint(foo.bar)\n",
+            )],
+            "bar"
+        ),
+        r#"From main.py:2:5, main.py:4:18, main.py:5:11:
+main.py:2:     renamed: int = 1
+main.py:4: f = lambda p=foo.renamed: p
+main.py:5: print(foo.renamed)
+"#,
+    );
+}
+
+// A keyword argument of a call in a lambda default is a reference of the parameter.
+#[test]
+fn test_rename_a_parameter_passed_by_keyword_in_a_lambda_default() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar: int) -> int:\n    return bar\nf = lambda p=foo(bar=1): p\n",
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:2:12, main.py:3:18:
+main.py:1: def foo(renamed: int) -> int:
+main.py:2:     return renamed
+main.py:3: f = lambda p=foo(renamed=1): p
+"#,
+    );
+}
+
+// Bug: rename should refuse here. A read in a class body after an `if` that sets the name in the
+// class on one branch reads the class's binding or, where the `if` does not set it, the module's,
+// so renaming either binding alone leaves a path where the read raises `NameError`. Find-references
+// lists the read for both bindings, and rename leaves it to the class's binding, which
+// go-to-definition goes to: renaming the module's binding together with the read would make the
+// read find the module's binding where the class sets the name.
+#[test]
+fn test_rename_a_name_that_a_class_body_may_read_from_the_module() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def c() -> bool: ...\nfoo = 0\nclass C:\n    if c():\n        foo = 1\n    print(foo)\nprint(foo)\n",
+            )],
+            "foo"
+        ),
+        r#"From main.py:2:1, main.py:7:7:
+main.py:2: renamed = 0
+main.py:7: print(renamed)
+
+From main.py:5:9, main.py:6:11:
+main.py:5:         renamed = 1
+main.py:6:     print(renamed)
 "#,
     );
 }

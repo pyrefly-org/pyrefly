@@ -44,7 +44,7 @@ platform = sys.platform
 v = sys.version_info
 version = '{}.{}.{}'.format(v.major, v.minor, v.micro)
 stdlib_paths = [p for p in [sysconfig.get_path('stdlib')] if p is not None]
-site_package_path = [p for p in sys.path if p != '' and '.zip' not in p and not p.endswith('/lib-dynload') and p not in stdlib_paths]
+site_package_path = [p for p in sys.path if p != '' and ('.zip' not in p or os.path.isdir(p)) and not p.endswith('/lib-dynload') and p not in stdlib_paths]
 distribution_urls = []
 pyrefly_version = None
 for path in sys.path:
@@ -156,6 +156,13 @@ fn editable_paths_from_query(
             interpreter.display()
         )
     })?;
+    Ok(editable_paths(distribution_urls, interpreter_paths))
+}
+
+pub(super) fn editable_paths(
+    distribution_urls: &[Value],
+    interpreter_paths: &[PathBuf],
+) -> Vec<PathBuf> {
     let editable_roots: HashSet<PathBuf> = distribution_urls
         .iter()
         .filter(|distribution_url| {
@@ -172,14 +179,14 @@ fn editable_paths_from_query(
         .flat_map(|root| [root.clone(), root.join("src")])
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-    Ok(interpreter_paths
+    interpreter_paths
         .iter()
         .filter(|path| {
             path.canonicalize()
                 .is_ok_and(|canonical_path| editable_roots.contains(&canonical_path))
         })
         .cloned()
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -191,6 +198,7 @@ mod tests {
     use which::which;
 
     use super::*;
+    use crate::environment::environment::EnvironmentDiscovery;
 
     /// A working Python interpreter on `PATH`. Tests that run the query return early when
     /// there is none, since the test environment is not guaranteed to provide one.
@@ -278,8 +286,8 @@ mod tests {
             return;
         };
         let temp = tempdir().unwrap();
-        let venv = temp.path().join("venv");
-        let project = temp.path().join("project");
+        let venv = temp.path().join("venv.zipline");
+        let project = temp.path().join("project.zip-source");
         fs::create_dir(&project).unwrap();
         assert!(
             Command::new(&python)
@@ -350,6 +358,33 @@ mod tests {
         assert!(env.interpreter_site_package_path.contains(&site_packages));
         assert!(env.interpreter_site_package_path.contains(&project));
         assert_eq!(env.interpreter_editable_path, vec![project]);
+
+        // Python runs executable .pth lines before the query snapshots sys.path.
+        // A startup hook can put a path ahead of site-packages, not just append it.
+        let startup_path = site_packages.join("startup-imports");
+        fs::create_dir(&startup_path).unwrap();
+        fs::write(
+            site_packages.join("startup.pth"),
+            concat!(
+                "import os, sys; sys.path.insert(0, os.path.join(sitedir, 'startup-imports')); ",
+                "open(os.path.join(sitedir, 'startup-pids'), 'a').write(str(os.getpid()) + '\\n')\n",
+            ),
+        )
+        .unwrap();
+        for mode in [
+            EnvironmentDiscovery::PreferDisk,
+            EnvironmentDiscovery::QueryInterpreter,
+        ] {
+            let (env, error) = PythonEnvironment::get_interpreter_env(&interpreter, mode);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(
+                env.interpreter_site_package_path.first(),
+                Some(&startup_path)
+            );
+        }
+        let log = fs::read_to_string(site_packages.join("startup-pids")).unwrap();
+        // Python may process the same file twice within one startup.
+        assert_eq!(log.lines().collect::<HashSet<_>>().len(), 1);
     }
 
     #[test]

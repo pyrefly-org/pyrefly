@@ -656,6 +656,34 @@ def f(value: str) -> None:
 "#,
 );
 
+// Every enclosing constructor retries the failing child under each hint, which must reuse the
+// child's failed inference and report its error once.
+testcase!(
+    test_deeply_nested_constructor_failure_reported_once,
+    r#"
+class Node[T]:
+    def __init__(self, value: T, child: "Node[int] | Node[str] | None" = None) -> None: ...
+
+def f(good: int, bad: int | str) -> None:
+    root: Node[int] | Node[str] = Node(good, Node(good, Node(good, Node(good, Node(good, Node(good, Node(good, Node(bad))))))))  # E: Argument `Node[int | str]` is not assignable to parameter `child`
+"#,
+);
+
+// The enclosing constructors retry the failing child under each hint, reusing its inference,
+// which includes the contextual types of its lambdas' parameters.
+testcase!(
+    test_nested_constructor_lambdas_keep_their_context,
+    r#"
+from typing import Callable, assert_type
+
+class Node[T]:
+    def __init__(self, cb: Callable[[T], object], value: T, child: "Node[int] | Node[str] | None" = None) -> None: ...
+
+def f(good: int, bad: int | str) -> None:
+    root: Node[int] | Node[str] = Node(lambda a: assert_type(a, int), good, Node(lambda b: assert_type(b, int), good, Node(lambda c: assert_type(c, int), good, Node(lambda d: assert_type(d, int | str), bad))))  # E: Argument `Node[int | str]` is not assignable to parameter `child`
+"#,
+);
+
 testcase!(
     test_generic_decorator_on_dunder_new,
     r#"
@@ -794,7 +822,6 @@ class C[T1]:
         pass
 def test(c: C[int]):
     C[int](c)
-    # Even though T1 is bivariant in C, we follow mypy and pyright's lead in treating it as invariant.
     C[str](c)  # E: `C[int]` is not assignable to parameter `x` with type `C[str]`
     "#,
 );
@@ -917,6 +944,80 @@ class Meta(type):
 
 class Base(metaclass=Meta): ...
 class Child(Base, abstract=True): ...
+    "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5917
+testcase!(
+    test_init_subclass_metaclass_forwards_keywords,
+    r#"
+from abc import ABC, ABCMeta
+from typing import Any, Protocol, dataclass_transform
+
+class Foo(ABC):
+    def __init_subclass__(cls, asdf: int) -> None:
+        pass
+
+class Bar(Protocol):
+    def __init_subclass__(cls, asdf: int) -> None:
+        pass
+
+class Meta(type): ...
+
+class Baz(metaclass=Meta):
+    def __init_subclass__(cls, asdf: int) -> None:
+        pass
+
+class InitMeta(type):
+    def __init__(cls, name, bases, namespace) -> None:
+        super().__init__(name, bases, namespace)
+
+class Quux(metaclass=InitMeta):
+    def __init_subclass__(cls, asdf: int) -> None:
+        pass
+
+class A(Foo, asdfasdf=1): ...  # E: Missing argument `asdf`  # E: Unexpected keyword argument `asdfasdf`
+class B(Foo, asdf=""): ...  # E: Argument `Literal['']` is not assignable to parameter `asdf` with type `int`
+class C(Bar, asdfasdf=1): ...  # E: Missing argument `asdf`  # E: Unexpected keyword argument `asdfasdf`
+class D(Bar, asdf=""): ...  # E: Argument `Literal['']` is not assignable to parameter `asdf` with type `int`
+class E(Baz, asdf=""): ...  # E: Argument `Literal['']` is not assignable to parameter `asdf` with type `int`
+class F(Foo, asdf=1): ...
+class G(Quux, asdf=""): ...  # E: Argument `Literal['']` is not assignable to parameter `asdf` with type `int`
+
+class AbstractMeta(ABCMeta):
+    def __new__(cls, name, bases, namespace, abstract: bool = False):
+        return super().__new__(cls, name, bases, namespace)
+
+class Qux(metaclass=AbstractMeta):
+    def __init_subclass__(cls) -> None:
+        pass
+
+class H(Qux, abstract=True): ...
+
+class SubAbstractMeta(AbstractMeta): ...
+
+class Corge(metaclass=SubAbstractMeta):
+    def __init_subclass__(cls) -> None:
+        pass
+
+class I(Corge, abstract=True): ...
+
+@dataclass_transform()
+class TransformMeta(type): ...
+
+class Model(metaclass=TransformMeta):
+    def __init_subclass__(cls) -> None:
+        pass
+
+class J(Model, frozen=True): ...
+
+class AnyMeta(Any): ...
+
+class AnyBase(metaclass=AnyMeta):
+    def __init_subclass__(cls) -> None:
+        pass
+
+class K(AnyBase, foo=1): ...
     "#,
 );
 
@@ -2228,6 +2329,7 @@ testcase!(
     r#"
 from typing import Self
 class G[T]:
+    value: T
     def __new__(cls, xs: list[T]) -> Self: ...
     def __init__(self, xs: list[T]) -> None: ...
 class A: ...
@@ -2561,5 +2663,57 @@ def f():
     return C()
 
 assert_type(f(), C[Any])
+    "#,
+);
+
+// A constructor that no method checks still accepts any arguments, but they must be inferred.
+testcase!(
+    test_constructor_arguments_inferred_without_checked_constructor,
+    r#"
+from typing import Any, Callable
+
+Base: Any = object
+
+class Foo(Base):
+    pass
+
+class Meta(type):
+    def __call__(cls, *args, **kwargs): ...
+
+class Bar(Base, metaclass=Meta):
+    pass
+
+class Baz:
+    __init__: Callable[..., None]
+
+Foo(1 + "a")  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+Foo(x=1 + "a")  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+Foo(*1)  # E: Type `Literal[1]` is not iterable
+Foo(**1)  # E: Expected argument after ** to be a mapping, got: Literal[1]
+Bar(1 + "a")  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+Baz(1 + "a")  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+
+def f(cls: type[Foo]) -> None:
+    cls(1 + "a")  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+    "#,
+);
+
+// Like a call to `Any`, a constructor that no method checks accepts arguments of unknown type.
+testcase!(
+    test_unchecked_constructor_accepts_unknown_arguments,
+    TestEnv::new().enable_unknown_argument_type_error(),
+    r#"
+from typing import Any
+
+Base: Any = object
+
+class Foo(Base):
+    pass
+
+def untyped(x):
+    return x
+
+Foo(untyped(1))
+Foo(x=untyped(1))
     "#,
 );

@@ -31,6 +31,8 @@ use pyrefly_types::type_var::RestrictionKind;
 use pyrefly_types::types::AnyStyle;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::AtomicNodeIndex;
+use ruff_python_ast::BoolOp;
+use ruff_python_ast::Comprehension;
 use ruff_python_ast::ExceptHandler;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
@@ -43,6 +45,7 @@ use ruff_python_ast::ExprStarred;
 use ruff_python_ast::ExprTuple;
 use ruff_python_ast::ExprUnaryOp;
 use ruff_python_ast::Identifier;
+use ruff_python_ast::Parameters;
 use ruff_python_ast::Pattern;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtAssign;
@@ -53,7 +56,9 @@ use ruff_python_ast::StmtWhile;
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::Visitor;
+use ruff_python_ast::visitor::walk_except_handler;
 use ruff_python_ast::visitor::walk_expr;
+use ruff_python_ast::visitor::walk_pattern;
 use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -98,7 +103,6 @@ use crate::binding::binding::ModuleDiagnostic;
 use crate::binding::binding::NNModuleRegistrationKind;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::RaisedException;
-use crate::binding::binding::SuppressedException;
 use crate::binding::binding::TParamRestrictionSyntax;
 use crate::binding::binding::TypeAliasBinding;
 use crate::binding::binding::TypeAliasParams;
@@ -113,18 +117,101 @@ use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
 use crate::binding::polars::polars_column_mutation;
+use crate::binding::raises::Op;
+use crate::binding::raises::Raise;
+use crate::binding::raises::condition_raises;
+use crate::binding::raises::is_literal;
+use crate::binding::raises::iteration_cannot_raise;
+use crate::binding::raises::raise_flags;
 use crate::binding::scope::FinallyWrites;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::LoopExit;
+use crate::binding::scope::ModuleImport;
 use crate::binding::scope::Scope;
 use crate::binding::scope::SelfAttrAssignTarget;
 use crate::binding::scope::TerminationKind;
 use crate::binding::scope::TestPath;
-use crate::binding::target::Store;
 use crate::export::definitions::Definitions;
 use crate::export::definitions::MutableCaptureKind;
 use crate::export::special::SpecialExport;
 use crate::state::loader::FindingOrError;
+
+/// The exception classes that the `builtins` module defines, so that trying an `except` clause
+/// that names them cannot raise. Some exist only in some versions or on some platforms, which
+/// `Scopes::is_builtins_name` checks.
+const BUILTIN_EXCEPTIONS: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "WindowsError",
+    "ZeroDivisionError",
+];
 
 /// Special import function names. These are runtime functions that dynamically import
 /// thrift types or other Python modules. We recognize them so we can synthesize
@@ -222,42 +309,6 @@ fn is_directory_import(module_name: ModuleName) -> bool {
     s.ends_with(".__files__") || s.ends_with(".__recursefiles__")
 }
 
-/// Whether evaluating this expression could raise.
-///
-/// Reading a name or a literal cannot, while a call, attribute access, or subscript can. This is
-/// an approximation in both directions, because settling it needs types that binding does not
-/// have: an unbound name raises `NameError`, and testing the truthiness of any value invokes
-/// `__bool__`. Both of those are answered `false` here, so the approximation is not free — it can
-/// leave a suppressible exception unrecorded, and so report live code as unreachable. It is
-/// nonetheless the answer the surrounding tests pin, because recording every name read would make
-/// a plain `if flag: return` suppressible and cost the narrowing that callers depend on.
-fn expr_may_raise(x: &Expr) -> bool {
-    !matches!(
-        x,
-        Expr::Name(_)
-            | Expr::NumberLiteral(_)
-            | Expr::StringLiteral(_)
-            | Expr::BytesLiteral(_)
-            | Expr::BooleanLiteral(_)
-            | Expr::NoneLiteral(_)
-            | Expr::EllipsisLiteral(_)
-    )
-}
-
-/// Whether matching this pattern could raise.
-///
-/// A capture or wildcard binds without inspecting the subject, and a singleton pattern compares
-/// with `is`. Every other pattern can run user code — `__eq__` for a value, `isinstance` and
-/// attribute reads for a class pattern — and so can raise.
-fn pattern_may_raise(x: &Pattern) -> bool {
-    match x {
-        Pattern::MatchAs(x) => x.pattern.as_deref().is_some_and(pattern_may_raise),
-        Pattern::MatchSingleton(_) => false,
-        Pattern::MatchOr(x) => x.patterns.iter().any(pattern_may_raise),
-        _ => true,
-    }
-}
-
 /// The names each loop mentions anywhere in its code (its body and `else`, and for a `while`
 /// loop its test): the names it may use or change at its head (see
 /// `BindingsBuilder::setup_loop`). One walk of the outermost loop finds them for every loop it
@@ -270,32 +321,164 @@ fn pattern_may_raise(x: &Pattern) -> bool {
 /// comprehension targets, class-level names) are collected as well, which only gives a name of
 /// the enclosing scope with the same name an eager key that collapses to a `Forward`. A walrus
 /// target in a comprehension binds in the enclosing scope, so it is a real write.
-#[derive(Default)]
 pub(crate) struct LoopMentions {
+    sys_info: SysInfo,
     /// The names of the loops being walked, innermost last.
-    open: Vec<SmallSet<Name>>,
+    open: Vec<OpenLoop>,
     /// The names of the loops walked, by loop range.
-    walked: UnorderedMap<TextRange, SmallSet<Name>>,
+    walked: UnorderedMap<TextRange, LoopNames>,
+    /// How many function, class and lambda bodies the walk is in. A binding or a deletion binds or
+    /// unbinds a name of the innermost of them, so it counts only for the loops in that body.
+    nested_scopes: usize,
+    /// How many comprehensions the walk is in, in the innermost of those bodies or the loop's
+    /// own scope.
+    comprehensions: usize,
+    /// How many pieces of code that the binder skips because of the configuration the walk is in
+    /// (see `LoopNames::bound`), whose bindings and deletions do not count.
+    ruled_out: usize,
+}
+
+/// The names a loop mentions (see `LoopMentions`).
+#[derive(Default)]
+pub(crate) struct LoopNames {
+    pub(crate) mentioned: SmallSet<Name>,
+    /// The names that the loop's test or body binds in the loop's own scope: the targets of
+    /// assignments, `for` and `with` statements and walruses, and the names of definitions,
+    /// imports, `except` clauses and capture patterns, outside the code that never runs under the
+    /// configuration, which the binder skips or binds on paths that it does not reach: the suite
+    /// of an `if` clause whose test the configuration makes false, the clauses after one whose
+    /// test it makes true, the operands of a boolean operation after one whose value it makes
+    /// decide the operation, and the branch of a conditional expression that it rules out. The
+    /// test of a clause that it rules out still runs. Only such a name may be set on a back edge
+    /// to the loop's head, while the path entering the loop left it unset.
+    pub(crate) bound: SmallSet<Name>,
+    /// The names that the loop's test or body deletes in the loop's own scope, with `del` or as
+    /// the name of an `except` clause, which Python deletes when the clause ends, outside the code
+    /// that never runs under the configuration (see `bound`). A deletion may reach the loop's back
+    /// edge, so such a name may be unset at the loop's head.
+    pub(crate) deleted: SmallSet<Name>,
+}
+
+/// A loop being walked (see `LoopMentions`).
+struct OpenLoop {
+    names: LoopNames,
+    /// How many function, class and lambda bodies the loop is in.
+    nested_scopes: usize,
 }
 
 impl LoopMentions {
-    fn walk_loop(&mut self, range: TextRange, walk: impl FnOnce(&mut Self)) {
-        self.open.push(SmallSet::new());
-        walk(self);
-        let names = self.open.pop().unwrap();
-        if let Some(enclosing) = self.open.last_mut() {
-            enclosing.extend(names.iter().cloned());
+    pub(crate) fn new(sys_info: SysInfo) -> Self {
+        Self {
+            sys_info,
+            open: Vec::new(),
+            walked: UnorderedMap::new(),
+            nested_scopes: 0,
+            comprehensions: 0,
+            ruled_out: 0,
         }
+    }
+
+    /// Walk the code of a loop: `body` (its test and body), and then its `else` clause, which runs
+    /// once the loop is over, so what it binds does not reach the loop's head.
+    fn walk_loop(
+        &mut self,
+        range: TextRange,
+        body: impl FnOnce(&mut Self),
+        orelse: impl FnOnce(&mut Self),
+    ) {
+        let mut names = self.within(body);
+        names.mentioned.extend(self.within(orelse).mentioned);
         self.walked.insert(range, names);
+    }
+
+    /// The names that `walk` finds, which join those of the loop enclosing it: all the names it
+    /// mentions, and the names it binds and deletes if it is in the same scope.
+    fn within(&mut self, walk: impl FnOnce(&mut Self)) -> LoopNames {
+        self.open.push(OpenLoop {
+            names: LoopNames::default(),
+            nested_scopes: self.nested_scopes,
+        });
+        walk(self);
+        let open = self.open.pop().unwrap();
+        if let Some(enclosing) = self.open.last_mut() {
+            enclosing
+                .names
+                .mentioned
+                .extend(open.names.mentioned.iter().cloned());
+            if enclosing.nested_scopes == open.nested_scopes {
+                enclosing
+                    .names
+                    .bound
+                    .extend(open.names.bound.iter().cloned());
+                enclosing
+                    .names
+                    .deleted
+                    .extend(open.names.deleted.iter().cloned());
+            }
+        }
+        open.names
+    }
+
+    /// Record a binding of `name` in the scope that the walk is in. The loop mentions every name
+    /// that it binds, as it does every name that an expression in it names, also one bound by a
+    /// `def`, a `class`, an `import` or a match capture.
+    fn bind(&mut self, name: &Name) {
+        let Some(open) = self.open.last_mut() else {
+            return;
+        };
+        open.names.mentioned.insert(name.clone());
+        if self.ruled_out == 0 && open.nested_scopes == self.nested_scopes {
+            open.names.bound.insert(name.clone());
+        }
+    }
+
+    /// Record a deletion of `name` in the scope that the walk is in.
+    fn delete(&mut self, name: &Name) {
+        if self.ruled_out == 0
+            && let Some(open) = self.open.last_mut()
+            && open.nested_scopes == self.nested_scopes
+        {
+            open.names.deleted.insert(name.clone());
+        }
+    }
+
+    /// Walk code that the binder skips if `ruled_out` (see `LoopNames::bound`).
+    fn ruled_out_if(&mut self, ruled_out: bool, walk: impl FnOnce(&mut Self)) {
+        self.ruled_out += usize::from(ruled_out);
+        walk(self);
+        self.ruled_out -= usize::from(ruled_out);
+    }
+
+    /// Walk the body of a function, a class or a lambda, which is a scope of its own.
+    fn nested(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.nested_scopes += 1;
+        walk(self);
+        self.nested_scopes -= 1;
+    }
+
+    /// Walk a comprehension, whose first iterable the enclosing scope evaluates, and whose
+    /// targets, tests and other iterables are in its own scope, with its `elements`.
+    fn comprehension(&mut self, generators: &[Comprehension], elements: impl FnOnce(&mut Self)) {
+        if let Some(first) = generators.first() {
+            self.visit_expr(&first.iter);
+        }
+        self.comprehensions += 1;
+        for (i, generator) in generators.iter().enumerate() {
+            if i > 0 {
+                self.visit_expr(&generator.iter);
+            }
+            self.visit_expr(&generator.target);
+            for test in &generator.ifs {
+                self.visit_expr(test);
+            }
+        }
+        elements(self);
+        self.comprehensions -= 1;
     }
 
     /// The names the loop `range` mentions, walking `walk_loop` for it unless the walk of an
     /// enclosing loop already found them.
-    pub(crate) fn take(
-        &mut self,
-        range: TextRange,
-        walk: impl FnOnce(&mut Self),
-    ) -> SmallSet<Name> {
+    pub(crate) fn take(&mut self, range: TextRange, walk: impl FnOnce(&mut Self)) -> LoopNames {
         if let Some(names) = self.walked.remove(&range) {
             return names;
         }
@@ -314,18 +497,25 @@ impl LoopMentions {
         // out of its phis.
         self.visit_expr(&x.target);
         self.visit_expr(&x.iter);
-        self.walk_loop(x.range, |this| {
-            this.visit_body(&x.body);
-            this.visit_body(&x.orelse);
-        });
+        self.walk_loop(
+            x.range,
+            |this| this.visit_body(&x.body),
+            |this| this.visit_body(&x.orelse),
+        );
     }
 
     fn walk_while(&mut self, x: &StmtWhile) {
-        self.walk_loop(x.range, |this| {
-            this.visit_expr(&x.test);
-            this.visit_body(&x.body);
-            this.visit_body(&x.orelse);
-        });
+        // The binder skips the body of a loop whose test the configuration makes false, as it
+        // does the suite of such an `if` clause. The test and the `else` clause still run.
+        let ruled_out = self.sys_info.evaluate_bool(&x.test) == Some(false);
+        self.walk_loop(
+            x.range,
+            |this| {
+                this.visit_expr(&x.test);
+                this.ruled_out_if(ruled_out, |walk| walk.visit_body(&x.body));
+            },
+            |this| this.visit_body(&x.orelse),
+        );
     }
 }
 
@@ -334,45 +524,286 @@ impl<'a> Visitor<'a> for LoopMentions {
         match stmt {
             Stmt::For(x) => self.walk_for(x),
             Stmt::While(x) => self.walk_while(x),
+            Stmt::FunctionDef(x) => {
+                self.bind(&x.name.id);
+                for decorator in &x.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                if let Some(type_params) = &x.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_parameters(&x.parameters);
+                if let Some(returns) = &x.returns {
+                    self.visit_annotation(returns);
+                }
+                self.nested(|this| this.visit_body(&x.body));
+            }
+            Stmt::ClassDef(x) => {
+                self.bind(&x.name.id);
+                for decorator in &x.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                if let Some(type_params) = &x.type_params {
+                    self.visit_type_params(type_params);
+                }
+                if let Some(arguments) = &x.arguments {
+                    self.visit_arguments(arguments);
+                }
+                self.nested(|this| this.visit_body(&x.body));
+            }
+            // `import a.b` binds `a`.
+            Stmt::Import(x) => {
+                for alias in &x.names {
+                    match &alias.asname {
+                        Some(asname) => self.bind(&asname.id),
+                        None => self.bind(&Name::new(
+                            alias
+                                .name
+                                .split_once('.')
+                                .map_or(alias.name.as_str(), |(first, _)| first),
+                        )),
+                    }
+                }
+            }
+            // A star import binds names that the walk cannot see, and only at a module's top
+            // level.
+            Stmt::ImportFrom(x) => {
+                for alias in &x.names {
+                    if alias.name.as_str() != "*" {
+                        self.bind(&alias.asname.as_ref().unwrap_or(&alias.name).id);
+                    }
+                }
+            }
+            // A special import call binds the names that its arguments ask for, as the binder binds
+            // them (see `handle_special_import_call`). A wildcard binds names that the walk cannot
+            // see, as a star import does.
+            Stmt::Expr(x) => {
+                if let Expr::Call(ExprCall {
+                    func, arguments, ..
+                }) = &*x.value
+                    && let Expr::Name(func_name) = &**func
+                    && is_special_import_function(&func_name.id)
+                    && arguments.keywords.is_empty()
+                    && let Some(Expr::StringLiteral(_)) = arguments.args.first()
+                {
+                    match special_import_form(&arguments.args) {
+                        SpecialImportForm::Wildcard => {}
+                        SpecialImportForm::Alias(alias) => self.bind(&Name::new(alias)),
+                        SpecialImportForm::Symbols(symbols) => {
+                            for (symbol, _) in symbols {
+                                self.bind(&Name::new(symbol));
+                            }
+                        }
+                    }
+                }
+                walk_stmt(self, stmt);
+            }
+            // An annotation alone binds no value.
+            Stmt::AnnAssign(x) if x.value.is_none() => {
+                self.visit_annotation(&x.annotation);
+                match &*x.target {
+                    Expr::Name(name) => {
+                        if let Some(open) = self.open.last_mut() {
+                            open.names.mentioned.insert(name.id.clone());
+                        }
+                    }
+                    target => self.visit_expr(target),
+                }
+            }
+            Stmt::If(x) => {
+                // The binder binds each test up to the first one that this configuration makes
+                // true, after which no clause is reached, and the suite of each of those clauses
+                // whose test it does not make false.
+                let mut reached = true;
+                for (_, test, body) in Ast::if_branches(x) {
+                    let value = if reached {
+                        test.map_or(Some(true), |test| self.sys_info.evaluate_bool(test))
+                    } else {
+                        Some(false)
+                    };
+                    if let Some(test) = test {
+                        self.ruled_out_if(!reached, |walk| walk.visit_expr(test));
+                    }
+                    self.ruled_out_if(value == Some(false), |walk| walk.visit_body(body));
+                    reached &= value != Some(true);
+                }
+            }
             _ => walk_stmt(self, stmt),
         }
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if let Expr::Name(name) = expr
-            && let Some(names) = self.open.last_mut()
-        {
-            names.insert(name.id.clone());
+        match expr {
+            Expr::Name(name) => {
+                if let Some(open) = self.open.last_mut() {
+                    open.names.mentioned.insert(name.id.clone());
+                }
+                match name.ctx {
+                    ExprContext::Store if self.comprehensions == 0 => self.bind(&name.id),
+                    ExprContext::Del => self.delete(&name.id),
+                    _ => {}
+                }
+            }
+            // A walrus in a comprehension binds in the scope that contains the comprehension.
+            Expr::Named(x) => {
+                if let Expr::Name(target) = &*x.target {
+                    self.bind(&target.id);
+                }
+            }
+            Expr::Lambda(x) => {
+                if let Some(parameters) = &x.parameters {
+                    self.visit_parameters(parameters);
+                }
+                self.nested(|this| this.visit_expr(&x.body));
+                return;
+            }
+            Expr::ListComp(x) => {
+                self.comprehension(&x.generators, |this| this.visit_expr(&x.elt));
+                return;
+            }
+            Expr::SetComp(x) => {
+                self.comprehension(&x.generators, |this| this.visit_expr(&x.elt));
+                return;
+            }
+            Expr::Generator(x) => {
+                self.comprehension(&x.generators, |this| this.visit_expr(&x.elt));
+                return;
+            }
+            Expr::DictComp(x) => {
+                self.comprehension(&x.generators, |this| {
+                    if let Some(key) = &x.key {
+                        this.visit_expr(key);
+                    }
+                    this.visit_expr(&x.value);
+                });
+                return;
+            }
+            // The binder binds the operands after one whose value decides the operation on a path
+            // that it does not reach (see `bind_bool_op_operands`).
+            Expr::BoolOp(x) => {
+                let deciding = match x.op {
+                    BoolOp::And => Some(false),
+                    BoolOp::Or => Some(true),
+                };
+                let mut decided = false;
+                for value in &x.values {
+                    self.ruled_out_if(decided, |walk| walk.visit_expr(value));
+                    decided |= self.sys_info.evaluate_bool(value) == deciding;
+                }
+                return;
+            }
+            Expr::If(x) => {
+                self.visit_expr(&x.test);
+                let value = self.sys_info.evaluate_bool_with_sys_info(&x.test);
+                self.ruled_out_if(value == Some(false), |walk| walk.visit_expr(&x.body));
+                self.ruled_out_if(value == Some(true), |walk| walk.visit_expr(&x.orelse));
+                return;
+            }
+            _ => {}
         }
         walk_expr(self, expr);
     }
-}
 
-/// Attribute/subscript write targets exclude a root even on a discarded body path.
-/// An unidentified write root conservatively prevents narrow repair in this with.
-#[derive(Default)]
-struct WithFacetRoots {
-    names: SmallSet<Name>,
-    unknown: bool,
-}
-
-impl<'a> Visitor<'a> for WithFacetRoots {
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        let is_write = match expr {
-            Expr::Attribute(attr) => matches!(attr.ctx, ExprContext::Store | ExprContext::Del),
-            Expr::Subscript(subscript) => {
-                matches!(subscript.ctx, ExprContext::Store | ExprContext::Del)
+    fn visit_except_handler(&mut self, handler: &'a ExceptHandler) {
+        let ExceptHandler::ExceptHandler(x) = handler;
+        if let Some(name) = &x.name {
+            if let Some(open) = self.open.last_mut() {
+                open.names.mentioned.insert(name.id.clone());
             }
-            _ => false,
-        };
-        if is_write {
-            if let Some((root, _)) = identifier_and_chain_prefix_for_expr(expr) {
-                self.names.insert(root.id);
-            } else {
-                self.unknown = true;
+            // Python deletes the name when the clause ends.
+            self.bind(&name.id);
+            self.delete(&name.id);
+        }
+        walk_except_handler(self, handler);
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a Pattern) {
+        if let Some(name) = pattern.capture_name() {
+            self.bind(&name.id);
+        }
+        walk_pattern(self, pattern);
+    }
+}
+
+/// The names that walrus operators in a block bind in its scope, in every position where an
+/// expression is evaluated, a test that runs on some paths only included. The body of a nested
+/// function, class or lambda binds them in its own scope, but its decorators, defaults and bases
+/// are evaluated in the block's, and so are its annotations when the module evaluates them eagerly.
+struct WalrusTargets {
+    names: SmallSet<Name>,
+    eager_annotations: bool,
+}
+
+impl WalrusTargets {
+    fn new(eager_annotations: bool) -> Self {
+        Self {
+            names: SmallSet::new(),
+            eager_annotations,
+        }
+    }
+
+    fn visit_annotation(&mut self, annotation: &Expr) {
+        if self.eager_annotations {
+            self.visit_expr(annotation);
+        }
+    }
+
+    fn visit_parameters(&mut self, parameters: &Parameters) {
+        for param in parameters.iter_non_variadic_params() {
+            if let Some(default) = &param.default {
+                self.visit_expr(default);
             }
         }
-        walk_expr(self, expr);
+        for annotation in parameters.iter().filter_map(|param| param.annotation()) {
+            self.visit_annotation(annotation);
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for WalrusTargets {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(x) => {
+                for decorator in &x.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                self.visit_parameters(&x.parameters);
+                if let Some(returns) = &x.returns {
+                    self.visit_annotation(returns);
+                }
+            }
+            Stmt::ClassDef(x) => {
+                for decorator in &x.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                if let Some(arguments) = &x.arguments {
+                    self.visit_arguments(arguments);
+                }
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    for default in parameters
+                        .iter_non_variadic_params()
+                        .filter_map(|param| param.default.as_deref())
+                    {
+                        self.visit_expr(default);
+                    }
+                }
+            }
+            Expr::Named(named) => {
+                if let Expr::Name(name) = &*named.target {
+                    self.names.insert(name.id.clone());
+                }
+                walk_expr(self, expr);
+            }
+            _ => walk_expr(self, expr),
+        }
     }
 }
 
@@ -404,6 +835,15 @@ impl<'a> Visitor<'a> for FacetWrites {
         }
         walk_expr(self, expr);
     }
+}
+
+/// The message of an assertion, by when it is evaluated.
+enum AssertMessage {
+    /// `assert test, msg`: only where the test is false.
+    OnFailure(Expr),
+    /// `prod_assert(test, msg)`: an argument of the call, evaluated before the call whatever the
+    /// test found.
+    Always(Expr),
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -443,31 +883,66 @@ impl<'a> BindingsBuilder<'a> {
         self.insert_binding_current(link, Binding::UsageLink(LinkedKey::Expect(idx)));
     }
 
-    fn assert(&mut self, assert_range: TextRange, mut test: Expr, msg: Option<Expr>) {
+    fn assert(&mut self, assert_range: TextRange, mut test: Expr, msg: Option<AssertMessage>) {
         let test_link = self.declare_current_idx(Key::UsageLink(test.range()));
         let bound = self.bind_test(&mut test, &mut Usage::Condition(test_link.idx()));
         let static_test = self.sys_info.evaluate_bool(&test);
+        if let Some(false) = static_test {
+            // Cleanup sees the exceptional exit, not the narrowing from a successful assert.
+            self.scopes.record_try_exit(true);
+        }
         let idx = self.insert_binding(KeyExpect::Bool(test.range()), BindingExpect::Assert(test));
         self.insert_binding_current(test_link, Binding::UsageLink(LinkedKey::Expect(idx)));
-        // The message is evaluated on the path on which the test is false, and the assertion
-        // continues on the one on which it is true.
-        if let Some(mut msg_expr) = msg {
-            let checkpoint = self.scopes.checkpoint();
-            self.write_test_path(bound.false_path, NarrowUseLocation::Span(msg_expr.range()));
-            let mut msg = self.declare_current_idx(Key::UsageLink(msg_expr.range()));
-            self.ensure_expr(&mut msg_expr, msg.usage());
-            let idx = self.insert_binding(
-                KeyExpect::TypeCheckExpr(msg_expr.range()),
-                BindingExpect::TypeCheckExpr(msg_expr),
-            );
-            self.insert_binding_current(msg, Binding::UsageLink(LinkedKey::Expect(idx)));
-            self.scopes.restore(checkpoint);
+        // A message that is an argument of the call is evaluated after the test whatever it
+        // found, before the call checks it, so what the message assigns holds on both paths.
+        let (bound, msg_on_failure) = match msg {
+            Some(AssertMessage::OnFailure(msg_expr)) => (bound, Some(msg_expr)),
+            Some(AssertMessage::Always(msg_expr)) => {
+                self.write_test_paths_merged(&bound, assert_range);
+                let msg_start = self.scopes.checkpoint();
+                self.bind_assert_message(msg_expr);
+                let assigned = self.scopes.assigned_since(msg_start);
+                (self.scopes.without_assigned(bound, &assigned), None)
+            }
+            None => (bound, None),
         };
+        // A message evaluated only on failure is evaluated on the path on which the test is
+        // false, and a failing assertion raises there after it, unless the test is statically
+        // true. The assertion continues on the path on which the test is true.
+        let checkpoint = self.scopes.checkpoint();
+        let on_false_path = match msg_on_failure {
+            Some(msg_expr) => {
+                self.write_test_path(bound.false_path, NarrowUseLocation::Span(msg_expr.range()));
+                self.bind_assert_message(msg_expr);
+                true
+            }
+            // Without such a message, the path on which the test is false is written only for
+            // the raise point, inside a `try` statement.
+            None if static_test != Some(true) && self.scopes.in_raise_region() => {
+                self.write_test_path(bound.false_path, NarrowUseLocation::End(assert_range));
+                true
+            }
+            None => false,
+        };
+        if on_false_path && static_test != Some(true) {
+            self.scopes.raise_point(Op::FailingAssert);
+        }
+        self.scopes.restore(checkpoint);
         self.write_test_path(bound.true_path, NarrowUseLocation::Span(assert_range));
         if let Some(false) = static_test {
             self.scopes
                 .mark_flow_termination(TerminationKind::StaticTest);
         }
+    }
+
+    fn bind_assert_message(&mut self, mut msg_expr: Expr) {
+        let mut msg = self.declare_current_idx(Key::UsageLink(msg_expr.range()));
+        self.ensure_expr(&mut msg_expr, msg.usage());
+        let idx = self.insert_binding(
+            KeyExpect::TypeCheckExpr(msg_expr.range()),
+            BindingExpect::TypeCheckExpr(msg_expr),
+        );
+        self.insert_binding_current(msg, Binding::UsageLink(LinkedKey::Expect(idx)));
     }
 
     /// Handle a special import function call by synthesizing equivalent import bindings.
@@ -502,13 +977,7 @@ impl<'a> BindingsBuilder<'a> {
                     for name in wildcards.iter_hashed() {
                         let key = Key::Import(Box::new((name.into_key().clone(), func_name_range)));
                         let val = if self.lookup.export_exists(m, &name) {
-                            Binding::Import(Box::new(ImportBinding {
-                                module: m,
-                                name: name.into_key().clone(),
-                                alias: ImportAlias::NoAlias,
-                                check_deprecated: None,
-                                fallback: None,
-                            }))
+                            Binding::synthetic_import(m, name.into_key().clone())
                         } else {
                             Binding::Any(AnyStyle::Error)
                         };
@@ -616,16 +1085,16 @@ impl<'a> BindingsBuilder<'a> {
     /// `Key::Anon` range).
     fn bind_multi_target_named_tuple(
         &mut self,
-        targets: &mut [Expr],
+        targets: Vec<Expr>,
         call: &mut ExprCall,
         kind: SpecialExport,
     ) {
         let Some(rhs_idx) = self.bind_inline_functional_named_tuple(call, kind) else {
             return;
         };
-        for target in targets.iter_mut() {
+        for target in targets {
             let range = target.range();
-            self.bind_target_no_expr(target, &|ann| {
+            self.bind_owned_target(target, &|ann| {
                 Binding::MultiTargetAssign(ann, rhs_idx, range, None)
             });
         }
@@ -1195,42 +1664,7 @@ impl<'a> BindingsBuilder<'a> {
     /// Evaluate the statements and update the bindings.
     /// Every statement should end up in the bindings, perhaps with a location that is never used.
     pub(crate) fn stmt(&mut self, x: Stmt, parent: &NestingContext) {
-        // A statement header is evaluated before any branch can jump, so it may raise even when
-        // every branch terminates the flow and the postlude below is therefore ignored. A bare
-        // `return`/`break`/`continue` evaluates nothing, which is what keeps it unsuppressible.
-        let header_may_raise = match &x {
-            Stmt::Return(x) => x.value.is_some(),
-            // An `elif` test lives in `elif_else_clauses` rather than in `test`, and each one is
-            // evaluated before its own branch runs.
-            Stmt::If(x) => {
-                expr_may_raise(&x.test)
-                    || x.elif_else_clauses
-                        .iter()
-                        .any(|clause| clause.test.as_ref().is_some_and(expr_may_raise))
-            }
-            Stmt::Match(x) => {
-                expr_may_raise(&x.subject)
-                    || x.cases.iter().any(|case| {
-                        pattern_may_raise(&case.pattern)
-                            || case.guard.as_deref().is_some_and(expr_may_raise)
-                    })
-            }
-            _ => false,
-        };
-        if header_may_raise {
-            self.scopes.record_may_raise_in_with();
-        }
-        let may_raise_if_completed = !matches!(
-            &x,
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pass(_) | Stmt::Return(_)
-        );
         self.stmt_impl(x, parent);
-        // Recorded here rather than at the end of `stmt_impl`, which returns early on a
-        // dozen paths. `record_may_raise_in_with` ignores a flow that has already
-        // terminated, so a statement that was dead to begin with is not counted.
-        if may_raise_if_completed {
-            self.scopes.record_may_raise_in_with();
-        }
     }
 
     fn stmt_impl(&mut self, x: Stmt, parent: &NestingContext) {
@@ -1309,15 +1743,7 @@ impl<'a> BindingsBuilder<'a> {
                 // assignments "as if" they were imports of the aliased name.
                 //
                 // For example, we treat `typing.List` as if it were an import of `builtins.list`.
-                self.bind_static_assignment(name, |_| {
-                    Binding::Import(Box::new(ImportBinding {
-                        module,
-                        name: forward,
-                        alias: ImportAlias::NoAlias,
-                        check_deprecated: None,
-                        fallback: None,
-                    }))
-                })
+                self.bind_static_assignment(name, |_| Binding::synthetic_import(module, forward))
             }
             Stmt::Assign(mut x) => {
                 if let [Expr::Name(name)] = x.targets.as_slice() {
@@ -1325,6 +1751,12 @@ impl<'a> BindingsBuilder<'a> {
                         && let Some(special) = self.as_special_export(&call.func)
                     {
                         self.infer_special_export_callee(&call.func);
+                        // A special form's own binder binds its call, whose arguments are literals
+                        // and types, so the call raises in the state before them.
+                        self.scopes.raise_point(Op::SpecialFormCall);
+                        let Expr::Call(call) = &mut *x.value else {
+                            unreachable!("the value is the call matched above")
+                        };
                         if let Some(kind) = special_type_var_kind(special) {
                             self.assign_type_var(name, call, kind);
                             return;
@@ -1466,9 +1898,9 @@ impl<'a> BindingsBuilder<'a> {
                         | SpecialExport::CollectionsNamedTuple),
                     ) = self.as_special_export(&call.func)
                 {
-                    self.bind_multi_target_named_tuple(&mut x.targets, call, special);
+                    self.bind_multi_target_named_tuple(x.targets, call, special);
                 } else {
-                    self.bind_targets_with_value(&mut x.targets, &mut x.value);
+                    self.bind_targets_with_value(x.targets, x.value);
                 }
             }
             Stmt::AnnAssign(mut x) => match *x.target {
@@ -1491,6 +1923,18 @@ impl<'a> BindingsBuilder<'a> {
                         && let Some(special) = self.as_special_export(&call.func)
                     {
                         self.infer_special_export_callee(&call.func);
+                        match special {
+                            SpecialExport::TypeVar
+                            | SpecialExport::IntVar
+                            | SpecialExport::ParamSpec
+                            | SpecialExport::TypeVarTuple
+                            | SpecialExport::Sentinel
+                            | SpecialExport::BuiltinsSentinel => {
+                                // See the matching comment for an assignment without annotation.
+                                self.scopes.raise_point(Op::SpecialFormCall);
+                            }
+                            _ => {}
+                        }
                         match special {
                             SpecialExport::TypeVar
                             | SpecialExport::IntVar
@@ -1569,24 +2013,31 @@ impl<'a> BindingsBuilder<'a> {
                             Some((&x.annotation, ann_idx)),
                             true,
                         ),
-                        None => self.bind_definition(
-                            &name,
-                            Binding::AnnotatedType(
-                                ann_idx,
-                                Box::new(Binding::Any(AnyStyle::Implicit)),
-                            ),
-                            if self.scopes.in_class_body() {
-                                FlowStyle::ClassField {
-                                    initial_value: maybe_ellipses,
-                                }
-                            } else {
-                                // A flow style might be already set for the name, e.g. if it was defined
-                                // already. Otherwise it is uninitialized.
-                                self.scopes
-                                    .current_flow_style(&name.id)
-                                    .unwrap_or(FlowStyle::Uninitialized)
-                            },
-                        ),
+                        None => {
+                            let not_bound_yet = self.scopes.is_not_bound_yet(&name.id);
+                            let canonical_ann_idx = self.bind_definition(
+                                &name,
+                                Binding::AnnotatedType(
+                                    ann_idx,
+                                    Box::new(Binding::Any(AnyStyle::Implicit)),
+                                ),
+                                if self.scopes.in_class_body() {
+                                    FlowStyle::ClassField {
+                                        initial_value: maybe_ellipses.map(Box::new),
+                                    }
+                                } else {
+                                    // A flow style might be already set for the name, e.g. if it was defined
+                                    // already. Otherwise it is uninitialized.
+                                    self.scopes
+                                        .current_flow_style(&name.id)
+                                        .unwrap_or(FlowStyle::Uninitialized)
+                                },
+                            );
+                            if not_bound_yet {
+                                self.scopes.record_declaration(&name.id);
+                            }
+                            canonical_ann_idx
+                        }
                     };
                     // This assignment gets checked with the provided annotation. But if there exists a prior
                     // annotation, we might be invalidating it unless the annotations are the same. Insert a
@@ -1603,50 +2054,20 @@ impl<'a> BindingsBuilder<'a> {
                     }
                 }
                 Expr::Attribute(attr) => {
-                    let mut attr = attr;
-                    let attr_name = attr.attr.id.clone();
                     self.ensure_type(&mut x.annotation, self.annotation_evaluation());
                     self.check_final_in_loop(&x.annotation);
                     let ann_key = self.insert_binding(
                         KeyAnnotation::AttrAnnotation(x.annotation.range()),
                         BindingAnnotation::AnnotateExpr(
-                            AnnotationTarget::AttrAssign(attr_name.clone()),
+                            AnnotationTarget::AttrAssign(attr.attr.id.clone()),
                             *x.annotation,
                             None,
                             None,
                         ),
                     );
-                    let has_value = x.value.is_some();
-                    let value = match x.value {
-                        Some(mut assigned) => self.bind_attr_assign(
-                            attr.clone(),
-                            &mut assigned,
-                            |_attr, value, _| ExprOrBinding::Expr(value.clone()),
-                            Store::Plain,
-                        ),
-                        _ => {
-                            self.ensure_expr(&mut attr.value, &mut Usage::Unchecked);
-                            ExprOrBinding::Binding(Binding::Any(AnyStyle::Implicit))
-                        }
-                    };
-                    if !self.scopes.record_self_attr_assign(
-                        &attr,
-                        value.clone(),
-                        Some(ann_key),
-                        has_value,
-                    ) {
-                        self.error(
-                            x.range,
-                            ErrorKind::BadAssignment,
-                            format!(
-                                "Cannot annotate non-self attribute `{}.{}`",
-                                self.module_info.display(&attr.value),
-                                attr_name,
-                            ),
-                        );
-                    }
+                    self.bind_annotated_attr(attr, x.value, ann_key, x.range);
                 }
-                mut target => {
+                target => {
                     if matches!(&target, Expr::Subscript(..)) {
                         // Note that for Expr::Subscript Python won't fail at runtime,
                         // but Mypy and Pyright both error here, so let's do the same.
@@ -1668,59 +2089,33 @@ impl<'a> BindingsBuilder<'a> {
                             parent,
                         ),
                         None => {
-                            self.bind_target_no_expr(&mut target, &|_| {
-                                Binding::Any(AnyStyle::Error)
-                            });
+                            self.bind_owned_target(target, &|_| Binding::Any(AnyStyle::Error));
                         }
                     }
                 }
             },
             Stmt::AugAssign(mut x) => {
-                match x.target.as_ref() {
+                match x.target.as_mut() {
                     Expr::Name(name) => {
                         let mut assigned = self
                             .declare_current_idx(Key::Definition(ShortIdentifier::expr_name(name)));
                         // Make sure the name is already initialized - it's current value is part of AugAssign semantics.
                         self.ensure_expr_name(name, assigned.usage());
                         self.ensure_expr(&mut x.value, assigned.usage());
+                        // The operator runs once the value is evaluated.
+                        self.scopes.raise_point(Op::AugmentedOperator);
                         let ann = self.bind_current(&name.id, &assigned, FlowStyle::Other);
-                        let binding = Binding::AugAssign(ann, Box::new(x.clone()));
+                        let binding = Binding::AugAssign(ann, Box::new(x));
                         self.insert_binding_current(assigned, binding);
                     }
-                    Expr::Attribute(attr) => {
-                        let mut x_cloned = x.clone();
-                        self.bind_attr_assign(
-                            attr.clone(),
-                            &mut x.value,
-                            move |attr, value, ann| {
-                                *x_cloned.target = Expr::Attribute(attr.clone());
-                                *x_cloned.value = value.clone();
-                                ExprOrBinding::Binding(Binding::AugAssign(ann, Box::new(x_cloned)))
-                            },
-                            Store::Augmented,
-                        );
-                    }
-                    Expr::Subscript(subscr) => {
-                        let mut x_cloned = x.clone();
-                        self.bind_subscript_assign(
-                            subscr.clone(),
-                            &mut x.value,
-                            move |subscr, value, ann| {
-                                *x_cloned.target = Expr::Subscript(subscr.clone());
-                                *x_cloned.value = value.clone();
-                                ExprOrBinding::Binding(Binding::AugAssign(ann, Box::new(x_cloned)))
-                            },
-                            Store::Augmented,
-                        );
-                    }
+                    Expr::Attribute(_) | Expr::Subscript(_) => self.bind_augmented_facet(x),
                     illegal_target => {
                         // Most structurally invalid targets become errors in the parser, which we propagate so there
                         // is no need for duplicate errors. But we do want to catch unbound names (which the parser
                         // will not catch)
                         //
                         // We don't track first-usage in this context, since we won't analyze the usage anyway.
-                        let mut e = illegal_target.clone();
-                        self.ensure_expr(&mut e, &mut Usage::Unchecked);
+                        self.ensure_expr(illegal_target, &mut Usage::Unchecked);
                         // Even though the assignment target is invalid, we still need to analyze the RHS so errors
                         // (like invalid walrus targets) are reported.
                         self.ensure_expr(&mut x.value, &mut Usage::Unchecked);
@@ -1785,7 +2180,7 @@ impl<'a> BindingsBuilder<'a> {
                     );
                 }
             }
-            Stmt::For(mut x) => {
+            Stmt::For(x) => {
                 let mut loop_header_targets = SmallSet::new();
                 Ast::expr_lvalue(&x.target, &mut |name| {
                     loop_header_targets.insert(name.id.clone());
@@ -1793,33 +2188,48 @@ impl<'a> BindingsBuilder<'a> {
                 // Check if the iterable is definitely non-empty before binding
                 // (must be done before x.iter is moved)
                 let loop_definitely_runs = self.is_definitely_nonempty_iterable(&x.iter);
-                let is_unpacking = matches!(&*x.target, Expr::Tuple(_) | Expr::List(_));
-                let in_class_body = self.scopes.in_class_body();
-                self.bind_target_with_expr(&mut x.target, &mut x.iter, &|expr, ann| {
-                    Binding::IterableValueLoop(
-                        ann,
-                        Box::new(expr.clone()),
-                        IsAsync::new(x.is_async),
-                        is_unpacking,
-                        in_class_body,
-                    )
-                });
+                // Fetching an item may raise before the target is stored, the first time and on
+                // every path back to the loop's head, and so may storing it.
+                let iteration_may_raise = !iteration_cannot_raise(x.is_async, &x.iter);
+                let store_may_raise = raise_flags(&x.target).operation != Raise::Never;
+                // Collect mentions while the header is still available. Only the body
+                // and the `else` suite contribute names to this loop.
+                let names = self
+                    .loop_mentions
+                    .take(x.range, |mentions| mentions.walk_for(&x));
+                self.bind_loop_target(
+                    *x.target,
+                    x.iter,
+                    IsAsync::new(x.is_async),
+                    iteration_may_raise,
+                );
                 // Note that we set up the loop *after* the header is fully bound, because the
                 // loop iterator is only evaluated once before the loop begins. But the loop header
                 // targets - which get re-bound each iteration - are excluded from the loop Phi logic.
-                let mentioned = self
-                    .loop_mentions
-                    .take(x.range, |mentions| mentions.walk_for(&x));
-                self.setup_loop(x.range, &loop_header_targets, &mentioned);
+                self.setup_loop(
+                    x.range,
+                    &loop_header_targets,
+                    &names,
+                    iteration_may_raise || store_may_raise,
+                );
                 self.stmts(x.body, parent);
                 self.teardown_loop(x.range, x.orelse, parent, false, loop_definitely_runs);
             }
             Stmt::While(mut x) => {
                 let was_unreachable = self.scopes.is_definitely_unreachable();
-                let mentioned = self
+                let static_test = self.sys_info.evaluate_bool(&x.test);
+                let test_is_environment_independent = !SysInfo::depends_on_sys_info(&x.test);
+                // A body that the test rules out is skipped like an `if` suite that its test
+                // rules out. It is skipped before the loop starts, so that its declarations hold
+                // on the path past the loop.
+                if static_test == Some(false) {
+                    self.skip_suite(&x.body, test_is_environment_independent);
+                }
+                let names = self
                     .loop_mentions
                     .take(x.range, |mentions| mentions.walk_while(&x));
-                self.setup_loop(x.range, &SmallSet::new(), &mentioned);
+                // The test is evaluated again after each pass through the body.
+                self.setup_loop(x.range, &SmallSet::new(), &names, condition_raises(&x.test));
                 // Note that it is important we ensure *after* we set up the loop, so that both the
                 // narrowing and type checking are aware that the test might be impacted by changes
                 // made in the loop (e.g. if we reassign the test variable).
@@ -1832,30 +2242,9 @@ impl<'a> BindingsBuilder<'a> {
                 let bound = self.bind_test(&mut x.test, &mut Usage::Condition(test_link.idx()));
                 let checked = self.pop_checked_reads();
                 self.scopes.record_loop_test(bound.false_path, checked);
-                let static_test = self.sys_info.evaluate_bool(&x.test);
-                let test_is_environment_independent = !SysInfo::depends_on_sys_info(&x.test);
                 let is_while_true = static_test == Some(true);
                 self.insert_bool_condition(test_link, *x.test);
-                // An environment-dependent condition is false only under the configuration
-                // being checked, so its body stays ordinary live code: binding it as dead
-                // would silence real diagnostics in it, such as an undefined name.
-                if static_test == Some(false) && test_is_environment_independent {
-                    // Both termination flags must be restored, not just one:
-                    // `is_unreachable_from_static_test` is defined in terms of the pair, and
-                    // a body ending in `return` leaves `has_terminated` set behind it.
-                    let termination = self.scopes.save_termination();
-                    self.scopes.set_definitely_unreachable(true);
-                    let owns_unreachable_suite = !self.in_unreachable_suite;
-                    if owns_unreachable_suite {
-                        self.report_unreachable_body(&x.body);
-                        self.in_unreachable_suite = true;
-                    }
-                    self.stmts(x.body, parent);
-                    if owns_unreachable_suite {
-                        self.in_unreachable_suite = false;
-                    }
-                    self.scopes.restore_termination(termination);
-                } else {
+                if static_test != Some(false) {
                     self.write_test_path(bound.true_path, NarrowUseLocation::Span(x.range));
                     self.stmts(x.body, parent);
                 }
@@ -1893,6 +2282,7 @@ impl<'a> BindingsBuilder<'a> {
                 // continues on.
                 let mut latest_false_path = TestPath::default();
                 let mut branch_suites = Vec::new();
+                let mut skipped_tests = Vec::new();
                 // The `BranchTest` of the latest clause bound so far, which decides whether
                 // control reaches the next clause.
                 let mut previous_test = None;
@@ -1964,21 +2354,15 @@ impl<'a> BindingsBuilder<'a> {
                     // yet the following `else` branch must still be treated as type-checking-only.
                     following_runtime_only_branch |= later_branches_are_type_checking;
                     let paths = if this_branch_chosen == Some(false) {
-                        if test_is_environment_independent {
-                            self.report_unreachable_body(&body);
-                        } else {
-                            self.report_inactive_body(&body);
-                            self.record_environment_names(&body);
-                        }
                         // Skip the body in this case - it typically means a check (e.g. a sys version,
                         // platform, or TYPE_CHECKING check) where the body is not statically analyzable.
-                        // However, we still need to check for `yield`/`yield from` in the skipped
-                        // body, because Python determines generator status syntactically at compile
-                        // time, regardless of reachability.
-                        if Ast::body_contains_yield(&body) {
-                            self.scopes.mark_has_yield_in_dead_code();
-                        }
+                        // The test itself still runs, so it is checked with the others, and control
+                        // continues past it on the path on which it is false, which keeps what it
+                        // assigned, and the declarations of the skipped body.
+                        skipped_tests.push(test.expect("an `else` clause is always chosen"));
+                        latest_false_path = bound.unwrap_or_default().false_path;
                         self.abandon_branch();
+                        self.skip_suite(&body, test_is_environment_independent);
                         continue;
                     } else {
                         bound.unwrap_or_default()
@@ -2082,13 +2466,14 @@ impl<'a> BindingsBuilder<'a> {
                                 .guarded_initializations_for_current_branch(guard_ops),
                         );
                     }
-                    self.finish_branch();
                     if this_branch_chosen == Some(true) {
                         // Choosing an environment-independent branch kills every later suite
                         // in every environment. Choosing an environment-dependent one only
-                        // kills those we can rule out without consulting the environment.
+                        // kills those we can rule out without consulting the environment. They
+                        // are skipped on this suite's path, the only one past the statement, so
+                        // that their declarations hold there.
                         let mut report_all_remaining = test_is_environment_independent;
-                        for (_, remaining_test, body) in branches {
+                        for (_, remaining_test, body) in branches.by_ref() {
                             // `Some(false)`: this suite is dead everywhere. `Some(true)`: this
                             // branch is taken wherever it is reached, so every suite after it
                             // is dead everywhere, even though this one is live where the
@@ -2100,24 +2485,25 @@ impl<'a> BindingsBuilder<'a> {
                                     self.sys_info.evaluate_bool(test)
                                 }
                             });
-                            if report_all_remaining || unconditional == Some(false) {
-                                self.report_unreachable_body(&body);
-                            } else {
-                                self.report_inactive_body(&body);
-                                self.record_environment_names(&body);
-                            }
+                            self.skip_suite(
+                                &body,
+                                report_all_remaining || unconditional == Some(false),
+                            );
                             report_all_remaining |= unconditional == Some(true);
-                            if Ast::body_contains_yield(&body) {
-                                self.scopes.mark_has_yield_in_dead_code();
-                            }
                         }
+                    }
+                    self.finish_branch();
+                    if this_branch_chosen == Some(true) {
                         exhaustive = true;
                         break; // We definitely picked this branch if we got here, nothing below is reachable.
                     }
                 }
                 self.insert_binding_idx(
                     reachability_idx,
-                    BindingExpect::BranchSuiteReachability(branch_suites.into_boxed_slice()),
+                    BindingExpect::BranchSuiteReachability {
+                        suites: branch_suites.into_boxed_slice(),
+                        skipped_tests: skipped_tests.into_boxed_slice(),
+                    },
                 );
                 self.insert_binding_current(
                     tests_link,
@@ -2162,8 +2548,7 @@ impl<'a> BindingsBuilder<'a> {
                     };
                     self.finish_non_exhaustive_fork(&NarrowOps::new(), fall_through_key);
                 }
-                self.scopes
-                    .add_guarded_initializations(guarded_initializations);
+                self.add_guarded_initializations(guarded_initializations);
                 // Preserve the configured-environment termination without treating it as
                 // universally unreachable. This keeps later bindings out of a dead branch
                 // while suppressing diagnostics that only apply to code live in this config.
@@ -2176,6 +2561,9 @@ impl<'a> BindingsBuilder<'a> {
                     self.scopes.set_definitely_unreachable(false);
                 }
             }
+            // A `with` statement that the parser recovered without a context manager, such as
+            // `with :`, runs its body alone.
+            Stmt::With(x) if x.items.is_empty() => self.stmts(x.body, parent),
             Stmt::With(x) => {
                 let kind = IsAsync::new(x.is_async);
                 let with_range = x.range();
@@ -2183,32 +2571,39 @@ impl<'a> BindingsBuilder<'a> {
                 // visiting the body: a terminator in the body marks the flow dead, and
                 // we must not resurrect a flow that was already dead beforehand.
                 let reachable = !self.scopes.is_definitely_unreachable();
-                let mut facet_roots = WithFacetRoots::default();
-                facet_roots.visit_body(&x.body);
-                for item in &x.items {
-                    facet_roots.visit_expr(&item.context_expr);
-                    if let Some(target) = &item.optional_vars {
-                        facet_roots.visit_expr(target);
-                    }
-                }
                 let mut entry = None;
-                let mut contexts = Vec::with_capacity(x.items.len());
+                let mut context_ranges = Vec::with_capacity(x.items.len());
+                let mut item_ranges = Vec::with_capacity(x.items.len());
                 let in_class_body = self.scopes.in_class_body();
                 for mut item in x.items {
                     let item_range = item.range();
                     let expr_range = item.context_expr.range();
+                    context_ranges.push(expr_range);
                     let mut context = self.declare_current_idx(Key::ContextExpr(expr_range));
                     self.ensure_expr(&mut item.context_expr, context.usage());
                     let context_idx = self.insert_binding_current(
                         context,
                         Binding::Expr(None, Box::new(item.context_expr)),
                     );
-                    contexts.push(context_idx);
-                    if let Some(mut opts) = item.optional_vars {
+                    // Entering the manager may raise before its target is bound.
+                    self.scopes.raise_point(Op::WithEnter);
+                    // A manager cannot suppress its own failed entry, but it may suppress what
+                    // assigning its target raises: that, evaluating, entering and assigning the
+                    // later managers, and the body run inside its extent, so it starts a region of
+                    // the statement's raise points once it is entered.
+                    match &entry {
+                        Some(entry) => self.scopes.enter_with_raise_region(entry),
+                        None => {
+                            let checkpoint = self.scopes.checkpoint();
+                            self.scopes.enter_with_raise_region(&checkpoint);
+                            entry = Some(checkpoint);
+                        }
+                    }
+                    if let Some(opts) = item.optional_vars {
                         let make_binding = |ann| {
                             Binding::ContextValue(ann, context_idx, expr_range, kind, in_class_body)
                         };
-                        self.bind_target_no_expr(&mut opts, &make_binding);
+                        self.bind_owned_target(*opts, &make_binding);
                     } else {
                         self.insert_binding(
                             Key::ContextValue(item_range),
@@ -2221,90 +2616,55 @@ impl<'a> BindingsBuilder<'a> {
                             ),
                         );
                     }
-                    if entry.is_none() {
-                        // This manager cannot suppress its own failed entry; its as target
-                        // exists on every continuation that this with can resume.
-                        entry = Some(self.scopes.checkpoint());
-                    }
+                    item_ranges.push(item_range);
                 }
-                // Evaluating and entering these managers happens inside the extent of any
-                // enclosing `with`, so an exception here is suppressible by those — which is
-                // what makes the code after `with A(): with B(): return` reachable. Recorded
-                // before pushing this statement's own frame, which cannot suppress its own
-                // entry.
-                self.scopes.record_may_raise_in_with();
-                self.scopes.enter_with();
+                let entry = entry.expect("a `with` statement has a context manager");
+                let managers = context_ranges.len();
+                self.scopes.enter_with(managers);
                 self.stmts(x.body, parent);
-                let body_may_raise = self.scopes.exit_with();
-                if body_may_raise || contexts.len() > 1 {
+                self.scopes.exit_with();
+                let raises = self.scopes.exit_with_raise_regions(managers);
+                // `is_definitely_unreachable` is set by a definite exit only, not by one taken
+                // under a static test, such as a `sys.version_info` guard, which stays
+                // reportable as live by design.
+                let definitely_terminated = self.scopes.is_definitely_unreachable();
+                // Where the later managers or the body raise, the code after the statement runs
+                // if a manager suppresses the exception, which depends on the type of
+                // `__exit__`: the join leaves that to solving. A `return`, `break` or `continue`
+                // raises no exception, so no manager cancels it.
+                // The `k`-th region's points are those of assigning the `k`-th manager's target, of
+                // evaluating, entering and exiting the next manager, and, for the last, of the
+                // body: the managers up to the `k`-th may suppress them.
+                let raises = raises
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, raises)| {
+                        let key_range = if k + 1 < managers {
+                            item_ranges[k + 1]
+                        } else {
+                            with_range
+                        };
+                        (raises, key_range)
+                    })
+                    .collect();
+                if reachable
+                    && let Some(exits) = self.join_suppressed_raises(
+                        &entry,
+                        raises,
+                        &context_ranges,
+                        kind,
+                        with_range,
+                    )
+                {
                     // Suppression can bypass guards after an earlier write or exception.
                     self.scopes.clear_relational_facts();
-                }
-                // An exception raised in the body may be suppressed by the context
-                // manager, in which case control flow resumes after the `with`. That
-                // depends on the type of `__exit__`, so defer the decision to solving.
-                // A `return`/`break`/`continue` itself cannot be suppressed, but an
-                // earlier exception may prevent the jump from executing.
-                let terminated = self.scopes.has_terminated();
-                // `has_terminated` also covers an exit taken under a static test, such as a
-                // `sys.version_info` guard, which stays reportable-as-live by design. Only a
-                // definite exit can make the code after this `with` dead, so the diagnostic
-                // below uses the stronger flag. Read it before `resume_after_with` clears it.
-                let definitely_terminated = self.scopes.is_definitely_unreachable();
-                // A body that did not terminate syntactically may still end in a `Never`
-                // expression, e.g. a `NoReturn` call, which raises or diverges.
-                let body = if terminated {
-                    None
-                } else {
-                    self.scopes.last_stmt_expr()
-                };
-                // `with A(), B():` enters B inside A's dynamic extent, so an exception from
-                // evaluating or entering any manager after the first can be suppressed by an
-                // earlier one, leaving the body — and its jump — unexecuted.
-                let entering_may_raise = contexts.len() > 1;
-                let suppressible = if terminated {
-                    self.scopes.terminated_by_raise() || body_may_raise || entering_may_raise
-                } else {
-                    body.is_some()
-                };
-                if let Some(entry) = entry {
-                    if reachable
-                        && (self.scopes.terminated_by_raise()
-                            || body_may_raise
-                            || entering_may_raise)
-                        && !facet_roots.unknown
-                    {
-                        self.merge_with_narrows(
-                            &entry,
-                            &facet_roots.names,
-                            with_range,
-                            SuppressedException {
-                                contexts: contexts.clone().into_boxed_slice(),
-                                kind,
-                                body: None,
-                            },
-                        );
-                    }
-                    self.scopes.release(entry);
-                }
-                if reachable && suppressible {
-                    let contexts = contexts.into_boxed_slice();
-                    let key = self.insert_binding(
-                        Key::SuppressedException(with_range),
-                        Binding::SuppressedException(Box::new(SuppressedException {
-                            contexts: contexts.clone(),
-                            kind,
-                            body,
-                        })),
-                    );
-                    self.scopes.resume_after_with(key);
                     if definitely_terminated {
                         // The flow is now live again, but only conditionally. Let `stmts()`
                         // ask the solver whether the code that follows can really run.
-                        self.pending_gate =
-                            Some(GateCondition::ManagerSuppresses { contexts, kind });
+                        self.pending_gate = Some(GateCondition::ManagerSuppresses { exits });
                     }
                 }
+                self.scopes.release(entry);
             }
             Stmt::Match(x) => {
                 self.stmt_match(x, parent);
@@ -2330,6 +2690,7 @@ impl<'a> BindingsBuilder<'a> {
                 } else {
                     // If there's no exception raised, don't bother checking the cause.
                 }
+                self.scopes.raise_point(Op::Raise);
                 self.scopes.record_try_exit(true);
                 self.scopes.mark_flow_termination(TerminationKind::Raise);
             }
@@ -2345,6 +2706,34 @@ impl<'a> BindingsBuilder<'a> {
                     self.scopes.enter_try_with_finally();
                 }
                 self.start_fork_and_branch(x.range);
+                // A bare `except:` clause handles every exception that the body raises, and so
+                // does one for the builtin `BaseException`. `except Exception:` lets through what
+                // is not an `Exception`, such as the `SystemExit` that `sys.exit()` raises, so it
+                // handles only some, and so, here, does a tuple. The clauses are tried in order,
+                // and trying one raises where evaluating its expression raises or gives something
+                // other than exception classes, which leaves the statement before the later
+                // clauses are tried. So a clause handles every exception only after clauses that
+                // name builtin exception classes, alone or in tuples.
+                let is_builtin_exception = |ty: &Expr| {
+                    matches!(ty, Expr::Name(name) if BUILTIN_EXCEPTIONS.contains(&name.id.as_str())
+                        && self.scopes.is_builtins_name(&name.id, self.lookup, self.module_info.name()))
+                };
+                let catches_all = !x.is_star
+                    && x.handlers
+                        .iter()
+                        .map(|ExceptHandler::ExceptHandler(handler)| handler.type_.as_deref())
+                        .take_while(|ty| {
+                            ty.is_none_or(|ty| match ty {
+                                Expr::Tuple(tuple) => tuple.elts.iter().all(is_builtin_exception),
+                                _ => is_builtin_exception(ty),
+                            })
+                        })
+                        .any(|ty| {
+                            ty.is_none_or(
+                                |ty| matches!(ty, Expr::Name(name) if name.id == "BaseException"),
+                            )
+                        });
+                self.scopes.enter_raise_region(has_finally, catches_all);
 
                 // We branch before the body, conservatively assuming that any statement can fail
                 // entry -> try -> else -> finally
@@ -2377,18 +2766,49 @@ impl<'a> BindingsBuilder<'a> {
                 if let Some(fallbacks) = fallbacks {
                     self.scopes.enter_try_body(fallbacks);
                 }
+                // No recorded raise points alone is not proof: e.g. a global lookup or a
+                // store into a custom class namespace can still fail. For simple local
+                // loads, name lookup records a point whenever the name may be unset.
+                let simple_load = |e: &Expr| {
+                    is_literal(e)
+                        || matches!(e, Expr::Name(n) if self.scopes.is_local_without_captured_writes(&n.id))
+                };
+                let only_loads = has_handlers
+                    && x.body.iter().all(|stmt| match stmt {
+                        Stmt::Pass(_) => true,
+                        Stmt::Expr(x) => simple_load(&x.value),
+                        Stmt::Return(x) => x.value.as_deref().is_none_or(simple_load),
+                        Stmt::Assign(x) => {
+                            !self.scopes.in_class_body()
+                                && x.targets
+                                    .iter()
+                                    .all(|target| matches!(target, Expr::Name(_)))
+                                && simple_load(&x.value)
+                        }
+                        _ => false,
+                    });
                 self.stmts(x.body, parent);
+                self.scopes.finish_raise_region_body();
                 if has_handlers {
                     self.scopes.exit_try_body();
                 }
                 self.stmts(x.orelse, parent);
                 self.finish_branch();
+                // The `except` clauses see the states where the body may raise.
+                let handler_start = x.handlers.first().and_then(|first| {
+                    self.join_raise_points_for_handlers(TextRange::empty(first.start()))
+                });
 
                 // The exception classes of the clauses seen so far, which decide whether a
                 // later clause can still be reached.
                 let mut preceding: Vec<Idx<Key>> = Vec::new();
                 for h in x.handlers {
                     self.start_branch();
+                    if let Some(start) = &handler_start {
+                        self.scopes.start_handler(start);
+                    } else if only_loads {
+                        self.scopes.mark_flow_termination(TerminationKind::Jump);
+                    }
                     let range = h.range();
                     let h = h.except_handler().unwrap(); // Only one variant for now
                     let catches = match (&h.name, h.type_) {
@@ -2470,9 +2890,13 @@ impl<'a> BindingsBuilder<'a> {
 
                     self.finish_branch();
                 }
+                // The `finally` body also sees the states where the body, the `else` clause or an
+                // `except` clause may raise.
+                let raises = has_finally.then(|| self.scopes.finally_raise_paths());
+                self.scopes.exit_raise_region();
 
-                let finally_start = if has_finally {
-                    self.finish_try_fork_with_finally()
+                let finally_start = if let Some(raises) = raises {
+                    self.finish_try_fork_with_finally(raises)
                 } else {
                     self.finish_exhaustive_fork();
                     None
@@ -2481,6 +2905,11 @@ impl<'a> BindingsBuilder<'a> {
                 let finally_writes = finally_start.as_ref().map(|_| {
                     let mut facets = FacetWrites::default();
                     facets.visit_body(&x.finalbody);
+                    let mut walrus_targets = WalrusTargets::new(matches!(
+                        self.annotation_evaluation(),
+                        Evaluation::Eager
+                    ));
+                    walrus_targets.visit_body(&x.finalbody);
                     FinallyWrites {
                         names: Definitions::new(
                             &x.finalbody,
@@ -2491,6 +2920,7 @@ impl<'a> BindingsBuilder<'a> {
                         )
                         .definitions
                         .into_keys()
+                        .chain(walrus_targets.names)
                         .collect(),
                         facets: facets.0,
                     }
@@ -2526,10 +2956,16 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.exit_try();
             }
             Stmt::Assert(x) => {
-                self.assert(x.range(), *x.test, x.msg.map(|m| *m));
+                self.assert(
+                    x.range(),
+                    *x.test,
+                    x.msg.map(|m| AssertMessage::OnFailure(*m)),
+                );
             }
             Stmt::Import(x) => {
                 for x in x.names {
+                    // Each module is imported after the names before it are bound.
+                    self.scopes.raise_point(Op::Import);
                     let m = ModuleName::from_name(&x.name.id);
                     let bound_name = x
                         .asname
@@ -2545,13 +2981,6 @@ impl<'a> BindingsBuilder<'a> {
 
                     match x.asname {
                         Some(asname) => {
-                            // `import X as X` is an explicit re-export per Python typing spec.
-                            // Don't flag it as unused.
-                            if asname.id == x.name.id {
-                                self.scopes.register_reexport_import(&asname);
-                            } else {
-                                self.scopes.register_import(&asname);
-                            }
                             // `import foo as f` also sees the submodules already imported
                             // through the name `foo`. A dotted `import foo.bar as fb` binds
                             // `foo.bar` itself, so it has nothing to inherit.
@@ -2562,16 +2991,28 @@ impl<'a> BindingsBuilder<'a> {
                                     .existing_module_import_at(&m.first_component())
                                     .map(|idx| self.flow_idx_key(&m.first_component(), idx))
                             };
-                            self.bind_definition(
-                                &asname,
+                            let key = self.insert_binding(
+                                Key::Definition(ShortIdentifier::new(&asname)),
                                 Binding::Module(Box::new((
                                     m,
                                     m.components().into_boxed_slice(),
                                     module_key,
                                     diagnostic,
                                 ))),
-                                FlowStyle::ImportAs(m),
                             );
+                            // `import X as X` is an explicit re-export per Python typing spec.
+                            // Don't flag it as unused.
+                            self.scopes.register_module_import(
+                                &asname,
+                                ModuleImport {
+                                    module: m,
+                                    alias: true,
+                                    environment_suite: self.environment_suite,
+                                },
+                                key,
+                                asname.id == x.name.id,
+                            );
+                            self.bind_name(&asname.id, key, FlowStyle::ImportAs(m));
                         }
                         None => {
                             let first = m.first_component();
@@ -2581,12 +3022,13 @@ impl<'a> BindingsBuilder<'a> {
                             if m.as_str().contains('.') {
                                 for (alias, alias_key) in self.scopes.module_aliases_at(root) {
                                     let alias_key = self.flow_idx_key(&alias, alias_key);
+                                    let link = self.past_same_imports(m, Some(alias_key));
                                     let key = self.insert_binding(
                                         Key::ModuleAlias(Box::new((alias.clone(), x.name.range))),
                                         Binding::Module(Box::new((
                                             m,
                                             Box::new([first.clone()]),
-                                            Some(alias_key),
+                                            link,
                                             None,
                                         ))),
                                     );
@@ -2597,6 +3039,7 @@ impl<'a> BindingsBuilder<'a> {
                                 .scopes
                                 .existing_module_import_at(&first)
                                 .map(|idx| self.flow_idx_key(&first, idx));
+                            let module_key = self.past_same_imports(m, module_key);
                             let key = self.insert_binding(
                                 Key::Import(Box::new((first.clone(), x.name.range))),
                                 Binding::Module(Box::new((
@@ -2608,17 +3051,27 @@ impl<'a> BindingsBuilder<'a> {
                             );
                             // Register the import using the first component (e.g., "os" from "os.path")
                             // since that's the name that gets bound and used in code
-                            self.scopes.register_import(&Identifier {
-                                node_index: x.name.node_index.clone(),
-                                id: first.clone(),
-                                range: x.name.range,
-                            });
+                            self.scopes.register_module_import(
+                                &Identifier {
+                                    node_index: x.name.node_index.clone(),
+                                    id: first.clone(),
+                                    range: x.name.range,
+                                },
+                                ModuleImport {
+                                    module: m,
+                                    alias: false,
+                                    environment_suite: self.environment_suite,
+                                },
+                                key,
+                                false,
+                            );
                             self.bind_name(&first, key, FlowStyle::MergeableImport(m));
                         }
                     }
                 }
             }
             Stmt::ImportFrom(x) => {
+                self.scopes.raise_point(Op::Import);
                 if let Some(m) = self.module_info.name().new_maybe_relative(
                     self.module_info.path().is_init(),
                     x.level,
@@ -2696,7 +3149,7 @@ impl<'a> BindingsBuilder<'a> {
                     unreachable!("args.len() can only be 1 or 2")
                 };
                 self.insert_binding(Key::StmtExpr(expr_range), Binding::None);
-                self.assert(call_range, test, msg);
+                self.assert(call_range, test, msg.map(AssertMessage::Always));
             }
             Stmt::Expr(mut x) => {
                 let mut current = self.declare_current_idx(Key::StmtExpr(x.value.range()));
@@ -2789,7 +3242,7 @@ impl<'a> BindingsBuilder<'a> {
                                 name: &name,
                                 instance_only: is_object_setattr,
                             },
-                            ExprOrBinding::Expr(value.clone()),
+                            || ExprOrBinding::Expr(value.clone()),
                             None,
                             true,
                         ) && let Some(literals) = &mut self.setattr_name_literals
@@ -2864,7 +3317,7 @@ impl<'a> BindingsBuilder<'a> {
         is_optional_import: bool,
         is_relative_import: bool,
     ) -> Option<ModuleDiagnostic> {
-        if is_directory_import(module_name) || self.scopes.is_unreachable_from_static_test() {
+        if is_directory_import(module_name) {
             None
         } else {
             Some(ModuleDiagnostic {
@@ -2889,7 +3342,6 @@ impl<'a> BindingsBuilder<'a> {
                 is_in_type_checking_block: self.type_checking_depth > 0,
                 is_relative_import,
             },
-            is_unreachable: self.scopes.is_unreachable_from_static_test(),
         }
     }
 
@@ -2919,7 +3371,12 @@ impl<'a> BindingsBuilder<'a> {
                 self.module_diagnostic(m, module_range, is_optional_import, is_relative_import),
             ))),
         );
-        for x in x.names {
+        for (i, x) in x.names.into_iter().enumerate() {
+            // The module is imported before any name is bound, and each name after the ones
+            // before it.
+            if i > 0 {
+                self.scopes.raise_point(Op::FromImportName);
+            }
             if &x.name == "*" {
                 let Some(wildcards) = self.lookup.get_wildcard(m) else {
                     continue;
@@ -2927,13 +3384,7 @@ impl<'a> BindingsBuilder<'a> {
                 for name in wildcards.iter_hashed() {
                     let key = Key::Import(Box::new((name.into_key().clone(), x.range)));
                     let val = if self.lookup.export_exists(m, &name) {
-                        Binding::Import(Box::new(ImportBinding {
-                            module: m,
-                            name: name.into_key().clone(),
-                            alias: ImportAlias::NoAlias,
-                            check_deprecated: None,
-                            fallback: None,
-                        }))
+                        Binding::synthetic_import(m, name.into_key().clone())
                     } else {
                         if !self.scopes.is_unreachable_from_static_test() {
                             self.error(
@@ -2989,69 +3440,5 @@ impl<'a> BindingsBuilder<'a> {
                 self.bind_definition(&asname, val, FlowStyle::Import(m, x.name.id));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ruff_python_ast::PySourceType;
-
-    use super::*;
-
-    #[test]
-    fn with_facet_roots_track_targets_not_reads() {
-        let (ast, errors, _) = Ast::parse(
-            "print(obj.value, factory().value, table[0], [1][0])\ndef read():\n    print(factory().value)\n",
-            PySourceType::Python,
-        );
-        assert!(errors.is_empty());
-        let mut roots = WithFacetRoots::default();
-        roots.visit_body(&ast.body);
-        assert!(roots.names.is_empty());
-        assert!(
-            !roots.unknown,
-            "unknown load roots do not block narrow repair"
-        );
-
-        for source in [
-            "obj.value = 1",
-            "obj.value: int = 1",
-            "obj.value += 1",
-            "del obj.value",
-            "for obj.value in [1]:\n    pass",
-            "with manager() as obj.value:\n    pass",
-            "(obj.value, local) = (1, 2)",
-            "[1 for obj.value in [1]]",
-            "def write():\n    obj.value = 1",
-        ] {
-            let (ast, errors, _) = Ast::parse(source, PySourceType::Python);
-            assert!(errors.is_empty(), "{source}");
-            let mut roots = WithFacetRoots::default();
-            roots.visit_body(&ast.body);
-            assert_eq!(roots.names.len(), 1, "{source}");
-            assert!(roots.names.contains(&Name::new_static("obj")), "{source}");
-            assert!(!roots.unknown, "{source}");
-        }
-        for source in [
-            "table[0] = 1",
-            "table[0] += 1",
-            "del table[0]",
-            "with manager() as table[0]:\n    pass",
-        ] {
-            let (ast, errors, _) = Ast::parse(source, PySourceType::Python);
-            assert!(errors.is_empty(), "{source}");
-            let mut roots = WithFacetRoots::default();
-            roots.visit_body(&ast.body);
-            assert!(roots.names.contains(&Name::new_static("table")), "{source}");
-            assert!(!roots.unknown, "{source}");
-        }
-        let (ast, errors, _) = Ast::parse("factory().value = 1", PySourceType::Python);
-        assert!(errors.is_empty());
-        let mut roots = WithFacetRoots::default();
-        roots.visit_body(&ast.body);
-        assert!(
-            roots.unknown,
-            "unknown write roots conservatively block narrow repair"
-        );
     }
 }

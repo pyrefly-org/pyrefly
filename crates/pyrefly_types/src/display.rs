@@ -1231,6 +1231,17 @@ impl<'a> TypeDisplayContext<'a> {
                     c.fmt_with_type(output, &|t, o| self.fmt_helper_generic(t, false, o))
                 }
             }
+            Type::TypeLookupApplication(lookup) => {
+                output.write_qname(lookup.class.qname(self.env))?;
+                output.write_str("[")?;
+                for (index, arg) in lookup.args.iter().enumerate() {
+                    if index != 0 {
+                        output.write_str(", ")?;
+                    }
+                    self.fmt_helper_generic(arg, false, output)?;
+                }
+                output.write_str("]")
+            }
             Type::TypeLevelDslCall(call)
                 if let TypeLevelDslFunction::MapIntTuples(map) = &call.function =>
             {
@@ -1807,6 +1818,7 @@ impl<'a> TypeDisplayContext<'a> {
             Type::Ellipsis => output.write_str("..."),
             Type::Falsy => output.write_str("Falsy"),
             Type::Truthy => output.write_str("Truthy"),
+            Type::HasAttr(name) => write!(output, "HasAttr[\"{name}\"]"),
             Type::Any(style) => match style {
                 AnyStyle::Explicit => self.maybe_fmt_with_module("typing", "Any", output),
                 AnyStyle::Implicit | AnyStyle::Error | AnyStyle::MissingImport
@@ -2004,12 +2016,27 @@ impl Type {
 
     /// Render an annotation while preserving semantic module references.
     pub fn get_annotation_parts(&self, env: &dyn TypeEnv) -> Vec<AnnotationPart> {
+        self.format_annotation_parts(env, false)
+            .expect("unrestricted annotation output accepts all qualified names")
+    }
+
+    /// Like `get_annotation_parts`, but decline to emit function-local qualified
+    /// names, which do not identify importable module members.
+    pub fn get_annotation_parts_for_edit(&self, env: &dyn TypeEnv) -> Option<Vec<AnnotationPart>> {
+        self.format_annotation_parts(env, true).ok()
+    }
+
+    fn format_annotation_parts(
+        &self,
+        env: &dyn TypeEnv,
+        reject_function_local_qnames: bool,
+    ) -> Result<Vec<AnnotationPart>, fmt::Error> {
         let mut ctx = annotation_context(env, self);
         ctx.render_source_annotation = true;
         ctx.always_display_module_name_except_builtins();
-        let mut output = AnnotationOutput::new(&ctx);
-        ctx.fmt_helper_generic(self, false, &mut output).unwrap();
-        output.into_parts()
+        let mut output = AnnotationOutput::new(&ctx, reject_function_local_qnames);
+        ctx.fmt_helper_generic(self, false, &mut output)?;
+        Ok(output.into_parts())
     }
 }
 

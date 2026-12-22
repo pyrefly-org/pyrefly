@@ -19,6 +19,8 @@ use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
 use pyrefly_types::types::Var;
+use pyrefly_util::visit::Visit;
+use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 
@@ -179,6 +181,22 @@ pub(crate) trait Solve<Ans: LookupAnswer>: Keyed {
 
     /// Called after the current solve has computed the answer for `idx`, before recording it.
     fn before_record(_answers: &AnswersSolver<Ans>, _idx: Idx<Self>) {}
+
+    /// Visit the types in `answer` whose type variables need sanitizing: all of them, unless the
+    /// answer shares some with answers that were sanitized already.
+    fn visit_unsanitized<'a>(answer: &'a Self::Answer, f: &mut dyn FnMut(&'a Type)) {
+        answer.visit(f);
+    }
+
+    /// Record that the types of `answer` have been processed, before recording it.
+    fn seal(_answer: &mut Self::Answer) {}
+
+    /// Deep-force the types of `answer` with `force`, which replaces every `Var`, and record that
+    /// they have been processed, before recording it.
+    fn force_and_seal(answer: &mut Self::Answer, force: &mut dyn FnMut(&mut Type)) {
+        answer.visit_mut(force);
+        Self::seal(answer);
+    }
 }
 
 impl<Ans: LookupAnswer> Solve<Ans> for Key {
@@ -249,9 +267,12 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
                 let ty = answers.resolve_map_int_tuples_mapper_parameter(parameter);
                 Some(TypeInfo::of_ty(ty))
             }
-            Binding::Forward(_)
-            | Binding::Narrow(..)
-            | Binding::Phi(JoinStyle::NarrowOf(_), ..) => {
+            // A promoted read is solved as one, even of a narrowed lambda parameter.
+            Binding::PromoteForward(_) => None,
+            Binding::Narrow(..) | Binding::Phi(JoinStyle::NarrowOf(_), ..) => {
+                answers.lambda_binding_answer(idx, binding)
+            }
+            binding if binding.forward_target().is_some() => {
                 answers.lambda_binding_answer(idx, binding)
             }
             _ => None,
@@ -260,6 +281,18 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
 
     fn before_record(answers: &AnswersSolver<Ans>, idx: Idx<Self>) {
         answers.publish_owned_lambda_param_types(idx);
+    }
+
+    fn visit_unsanitized<'a>(answer: &'a TypeInfo, f: &mut dyn FnMut(&'a Type)) {
+        answer.visit_fresh(f);
+    }
+
+    fn seal(answer: &mut TypeInfo) {
+        answer.seal();
+    }
+
+    fn force_and_seal(answer: &mut TypeInfo, force: &mut dyn FnMut(&mut Type)) {
+        answer.force_and_seal(force);
     }
 }
 

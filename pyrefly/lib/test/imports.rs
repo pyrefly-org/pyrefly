@@ -425,6 +425,35 @@ assert_type(y, X)
 "#,
 );
 
+// A module exports a name that a walrus in a later test of an `if` statement, or in a `case`
+// guard, assigns.
+testcase!(
+    test_import_walrus_target_of_elif_test_and_case_guard,
+    TestEnv::one(
+        "foo",
+        r#"
+def flag() -> bool: ...
+def count() -> int: ...
+def label() -> str: ...
+if flag():
+    pass
+elif (x := count()):
+    pass
+match flag():
+    case True if (y := label()):
+        pass
+    case _:
+        pass
+"#,
+    ),
+    r#"
+from typing import assert_type
+from foo import x, y
+assert_type(x, int)
+assert_type(y, str)
+"#,
+);
+
 testcase!(
     test_imports_star_dunder,
     TestEnv::one("foo", "def __derp__() -> int: ..."),
@@ -4031,3 +4060,29 @@ y: int = [b, a]
         "`list[TypeVar[main.f.T@4:5-6] | TypeVar[main.g.T@7:5-6]]` is not assignable to `int`";
     assert_eq!(errors, [expected, expected]);
 }
+
+// A special import call in a loop binds its names on the loop's back edge, as an `import`
+// statement does, so a read before the call may find them set on a later pass.
+testcase!(
+    test_special_import_in_loop_binds_on_back_edge,
+    TestEnv::one("foo", "value: int"),
+    r#"
+def alias_form() -> None:
+    for i in (0, 1):
+        if i == 1:
+            print(alias)  # E: `alias` may be uninitialized
+        import_python("foo", "alias")
+
+def list_form() -> None:
+    for i in (0, 1):
+        if i == 1:
+            print(value)  # E: `value` may be uninitialized
+        import_python("foo", ["value"])
+
+def import_statement() -> None:
+    for i in (0, 1):
+        if i == 1:
+            print(bar)  # E: `bar` may be uninitialized
+        import foo as bar
+"#,
+);

@@ -8,11 +8,15 @@
 use pretty_assertions::assert_eq;
 use pyrefly_build::handle::Handle;
 use pyrefly_util::display::DisplayWithCtx;
+use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
+use crate::state::require::Require;
 use crate::state::state::State;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
+use crate::test::util::mk_multi_file_state_assert_no_errors;
 
 fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String {
     let transaction = state.transaction();
@@ -24,6 +28,31 @@ fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String
     } else {
         "Hover Result: None".to_owned()
     }
+}
+
+#[test]
+fn statically_false_if_test_hover() {
+    let code = r#"
+import sys
+if sys.platform == "win32":
+#       ^           ^
+    pass
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+3 | if sys.platform == "win32":
+            ^
+Hover Result: `LiteralString`
+
+3 | if sys.platform == "win32":
+                        ^
+Hover Result: `Literal['win32']`
+"#
+        .trim(),
+        report.trim(),
+    );
 }
 
 #[test]
@@ -802,7 +831,7 @@ Hover Result: `int`
 fn exception_handler_hover() {
     let code = r#"
 try:
-    pass
+    int("1")
 except ValueError as e:
 #                    ^
     pass
@@ -841,6 +870,116 @@ Hover Result: `list[int]`
 2 | xs = []
           ^
 Hover Result: `list[int]`
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn lambda_body_records_its_type() {
+    // The body of a lambda records its type like any other expression.
+    let code = "def foo() -> int: ...\nf = lambda: foo()\n";
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let start = TextSize::new(code.rfind("foo()").unwrap() as u32);
+    let body = transaction
+        .get_type_trace(handle, TextRange::at(start, TextSize::new(5)))
+        .map(|t| t.display_with(&transaction.type_env(handle)).to_string());
+    assert_eq!(body.as_deref(), Some("int"));
+}
+
+/// The types recorded for each occurrence of `needle` in `code`, in order.
+fn traced_types(code: &'static str, needle: &str) -> Vec<Option<String>> {
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    code.match_indices(needle)
+        .map(|(start, _)| {
+            let range = TextRange::at(
+                TextSize::new(start as u32),
+                TextSize::new(needle.len() as u32),
+            );
+            transaction
+                .get_type_trace(handle, range)
+                .map(|t| t.display_with(&transaction.type_env(handle)).to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn narrowed_literal_index_records_its_type() {
+    // A narrowed facet answers without the index, which still records its type.
+    let code = r#"
+def f(d: dict[str, int | None], t: tuple[object, ...]) -> None:
+    if d["k"] is not None:
+        d["k"]
+    if isinstance(t[-1], int):
+        t[-1]
+"#;
+    assert_eq!(
+        traced_types(code, "\"k\""),
+        vec![Some("Literal['k']".to_owned()); 2]
+    );
+    assert_eq!(
+        traced_types(code, "-1"),
+        vec![Some("Literal[-1]".to_owned()); 2]
+    );
+}
+
+#[test]
+fn getattr_literal_name_records_its_type() {
+    let code = r#"
+def f(o: object) -> None:
+    getattr(o, "name", None)
+"#;
+    assert_eq!(
+        traced_types(code, "\"name\""),
+        vec![Some("Literal['name']".to_owned())]
+    );
+}
+
+#[test]
+fn hover_type_after_long_narrow_chain() {
+    // The narrows of `x.a0`, the first attribute narrowed, and of `x.a149`, the last, hold past
+    // the checkpoints.
+    let code =
+        code_after_long_narrow_chain("    x.a0\n#     ^\n    x.a149\n#     ^\n    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(
+        report.matches("Hover Result: `int`").count(),
+        2,
+        "got: {report}"
+    );
+    assert!(report.contains("Hover Result: `C`"), "got: {report}");
+}
+
+// A call in a lambda default shows the chosen overload, as it does elsewhere.
+#[test]
+fn overloaded_function_in_lambda_default_test() {
+    let code = r#"
+from typing import overload
+
+@overload
+def over(a: int) -> int: ...
+@overload
+def over(a: str) -> str: ...
+def over(a: int | str) -> int | str:
+    return a
+
+g = lambda p=over(1): p
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 | g = lambda p=over(1): p
+                   ^
+Hover Result: `(a: int) -> int`
 "#
         .trim(),
         report.trim(),

@@ -11,7 +11,6 @@ use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::keywords::is_valid_identifier;
-use pyrefly_types::function::FuncDefIndex;
 use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedAnchor;
@@ -166,7 +165,6 @@ pub(crate) struct BoundShapeComment {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ShapeDeclarations {
     scopes: Vec<(TextRange, Arc<ShapeDeclaration>)>,
-    classes: Vec<(TextRange, Idx<KeyClass>)>,
     pub(crate) comment_targets: SmallMap<TextRange, BoundShapeComment>,
     /// The range of each bound comment, with the range of the annotation that it belongs to,
     /// sorted by start. Comments never overlap.
@@ -180,9 +178,6 @@ pub(crate) struct ShapeDeclarations {
 
 impl ShapeDeclarations {
     pub(crate) fn finish(mut self) -> Self {
-        if self.scopes.is_empty() {
-            self.classes.clear();
-        }
         self.comment_annotations
             .sort_by_key(|(comment, _)| comment.start());
         self
@@ -202,28 +197,24 @@ impl ShapeDeclarations {
         }
     }
 
-    pub(crate) fn push_class(&mut self, range: TextRange, class: Idx<KeyClass>) {
-        self.classes.push((range, class));
-    }
-
     fn push_scope(&mut self, range: TextRange, scope: ShapeDeclaration) {
         self.scopes.push((range, Arc::new(scope)));
     }
 
-    fn enclosing_class(&self, range: TextRange) -> Option<Idx<KeyClass>> {
-        // These ranges cover whole class statements, unlike `Bindings::body_scopes`,
-        // because annotations in bases and type parameters are evaluated in the
-        // enclosing scope but may refer to the class's own declaration.
-        self.classes
-            .iter()
-            .rev()
-            .find(|(class_range, _)| class_range.contains_range(range))
-            .map(|(_, class)| *class)
-    }
-
-    /// The declarations in scope at `range`, innermost first.
-    fn enclosing(&self, range: TextRange) -> impl Iterator<Item = &ShapeDeclaration> {
-        let enclosing_class = self.enclosing_class(range);
+    /// The declarations in scope at `range`, innermost first. `enclosing_class` finds the innermost
+    /// class whose statement contains `range`, unlike `Bindings::body_scopes`, because annotations
+    /// in bases and type parameters are evaluated in the enclosing scope but may refer to the
+    /// class's own declaration.
+    fn enclosing(
+        &self,
+        range: TextRange,
+        enclosing_class: impl FnOnce() -> Option<Idx<KeyClass>>,
+    ) -> impl Iterator<Item = &ShapeDeclaration> {
+        let enclosing_class = if self.scopes.is_empty() {
+            None
+        } else {
+            enclosing_class()
+        };
         self.scopes
             .iter()
             .rev()
@@ -237,8 +228,14 @@ impl ShapeDeclarations {
             })
     }
 
-    pub(crate) fn contains(&self, range: TextRange, kind: ShapeDeclarationKind) -> bool {
-        self.enclosing(range).any(|scope| scope.kind == kind)
+    pub(crate) fn contains(
+        &self,
+        range: TextRange,
+        kind: ShapeDeclarationKind,
+        enclosing_class: impl FnOnce() -> Option<Idx<KeyClass>>,
+    ) -> bool {
+        self.enclosing(range, enclosing_class)
+            .any(|scope| scope.kind == kind)
     }
 
     pub(crate) fn resolve(
@@ -246,8 +243,9 @@ impl ShapeDeclarations {
         range: TextRange,
         kind: ShapeDeclarationKind,
         name: &Name,
+        enclosing_class: impl FnOnce() -> Option<Idx<KeyClass>>,
     ) -> Option<&Quantified> {
-        self.enclosing(range)
+        self.enclosing(range, enclosing_class)
             .filter(|scope| scope.kind == kind)
             .find_map(|scope| scope.dim(name))
     }
@@ -271,10 +269,6 @@ impl ShapeDeclarations {
     pub(crate) fn shaped_annotation_metadata(&self, range: TextRange) -> Option<&str> {
         self.shaped_annotations.get(&range).map(Box::as_ref)
     }
-}
-
-pub(crate) struct ShapeFunctionMetadata {
-    pub(crate) type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
 }
 
 impl BindingsBuilder<'_> {
@@ -480,7 +474,9 @@ impl BindingsBuilder<'_> {
     ) -> bool {
         if !self
             .shape_declarations
-            .contains(annotation, ShapeDeclarationKind::ShapeVars)
+            .contains(annotation, ShapeDeclarationKind::ShapeVars, || {
+                self.scopes.enclosing_class_statement(annotation)
+            })
         {
             return false;
         }
@@ -516,6 +512,9 @@ impl BindingsBuilder<'_> {
             );
             return false;
         };
+        if !Ast::is_exact_type_literal(shape, self.module_info.contents()) {
+            self.inexact_string_ranges.push(shape.range());
+        }
         arguments.elts[1] = parsed;
         self.shape_declarations
             .shaped_annotations
@@ -534,12 +533,11 @@ impl BindingsBuilder<'_> {
     /// The `@shape_vars` declaration of `name`, if it is a bare name inside a
     /// `Shaped` shape string.
     pub(crate) fn shape_var(&self, name: &Name) -> Option<Quantified> {
+        let annotation = self.shape_string_annotation?;
         self.shape_declarations
-            .resolve(
-                self.shape_string_annotation?,
-                ShapeDeclarationKind::ShapeVars,
-                name,
-            )
+            .resolve(annotation, ShapeDeclarationKind::ShapeVars, name, || {
+                self.scopes.enclosing_class_statement(annotation)
+            })
             .cloned()
     }
 
@@ -584,44 +582,23 @@ impl BindingsBuilder<'_> {
         )
     }
 
-    /// Bind shape-specific function decorators before ordinary decorator processing consumes them.
-    pub(crate) fn record_shape_function_metadata(
-        &mut self,
+    /// Parse a shape transform before binding consumes its decorators and body.
+    pub(crate) fn parse_type_shape_dsl_function(
+        &self,
         function: &StmtFunctionDef,
         is_top_level: bool,
-        enclosing_class: Option<Idx<KeyClass>>,
-        def_index: FuncDefIndex,
-    ) -> ShapeFunctionMetadata {
-        let is_type_shape_dsl = function.decorator_list.iter().any(|decorator| {
-            self.as_special_export(&decorator.expression)
-                == Some(SpecialExport::TypeShapeDslFunction)
-        });
-
-        let type_shape_dsl_def = if is_type_shape_dsl {
-            match ParsedTypeShapeDslFunction::try_new(function.clone(), is_top_level) {
-                Ok(definition) => Some(Arc::new(definition)),
-                Err(error) => {
-                    self.error(
-                        error.range,
-                        ErrorKind::InvalidArgument,
-                        format!("@shape_transform {}", error.message),
-                    );
-                    None
-                }
+    ) -> Option<Arc<ParsedTypeShapeDslFunction>> {
+        match ParsedTypeShapeDslFunction::try_new(function.clone(), is_top_level) {
+            Ok(definition) => Some(Arc::new(definition)),
+            Err(error) => {
+                self.error(
+                    error.range,
+                    ErrorKind::InvalidArgument,
+                    format!("@shape_transform {}", error.message),
+                );
+                None
             }
-        } else {
-            None
-        };
-
-        self.record_shape_declaration(
-            &function.decorator_list,
-            &function.name,
-            function.range().end(),
-            ShapeDeclarationOwner::Function(enclosing_class),
-            QuantifiedAnchor::Function(def_index),
-        );
-
-        ShapeFunctionMetadata { type_shape_dsl_def }
+        }
     }
 
     /// Record a shape declaration against the range its names are in scope for,
@@ -677,7 +654,9 @@ impl BindingsBuilder<'_> {
             // variables in one scope would print identically.
             if let Some(outer) = self
                 .shape_declarations
-                .enclosing(name.range())
+                .enclosing(name.range(), || {
+                    self.scopes.enclosing_class_statement(name.range())
+                })
                 .find(|outer| outer.dim(dim.name()).is_some())
             {
                 self.error(

@@ -81,6 +81,9 @@ def check(c: ClsSetattr) -> None:
 "#,
 );
 
+// A class body's assignment on some paths may leave the class attribute unset, whatever the methods
+// assign. A declaration without a value initializes nothing on any path, so the methods that assign
+// a declared attribute initialize it, as they do one declared on every path.
 testcase!(
     test_class_body_initialization_is_independent_of_methods,
     TestEnv::new().enable_possibly_uninitialized_attribute_error(),
@@ -90,7 +93,7 @@ def cond() -> bool: ...
 class Constructor:
     if cond():
         x = 1  # E: Attribute `x` may be uninitialized
-        y: int  # E: Attribute `y` may be uninitialized
+        y: int
 
     def __init__(self) -> None:
         self.x = 2
@@ -102,6 +105,81 @@ class Helper:
 
     def initialize(self) -> None:
         self.x = 2
+"#,
+);
+
+// A declaration without a value initializes nothing, so a class attribute that the class body
+// declares and then sets on some paths may be uninitialized, as one that it only sets on some paths
+// is. One that it sets on every path is initialized.
+testcase!(
+    test_class_body_declared_attribute_set_on_some_paths,
+    TestEnv::new().enable_possibly_uninitialized_attribute_error(),
+    r#"
+def cond() -> bool: ...
+
+class SetOnOnePath:
+    x: int  # E: Attribute `x` may be uninitialized
+    if cond():
+        x = 1
+
+class SetOnEveryPath:
+    x: int
+    if cond():
+        x = 1
+    else:
+        x = 2
+"#,
+);
+
+// A declaration that no path follows with a value, under a condition that is always true or in a
+// loop, declares the attribute as one on every path does, and `__init__` initializes it.
+testcase!(
+    test_class_body_declaration_under_condition_that_always_holds,
+    TestEnv::new().enable_possibly_uninitialized_attribute_error(),
+    r#"
+SYNC = False
+
+class Reader:
+    if not SYNC:
+        closed: bool
+
+    def __init__(self) -> None:
+        if not SYNC:
+            self.closed = False
+
+class Counter:
+    for _ in range(3):
+        count: int
+
+    def __init__(self) -> None:
+        self.count = 0
+"#,
+);
+
+fn uninitialized_attribute_env() -> TestEnv {
+    TestEnv::new()
+        .enable_uninitialized_instance_variable_error()
+        .enable_possibly_uninitialized_attribute_error()
+}
+
+// A declaration that no method initializes leaves the attribute declared but never initialized,
+// whether it is under a condition, in a loop or neither.
+testcase!(
+    test_class_body_declaration_without_initialization,
+    uninitialized_attribute_env(),
+    r#"
+def cond() -> bool: ...
+
+class Conditional:
+    if cond():
+        y: int  # E: Instance attribute `y` is declared but never initialized
+
+class Repeated:
+    for _ in range(3):
+        y: int  # E: Instance attribute `y` is declared but never initialized
+
+class Unconditional:
+    y: int  # E: Instance attribute `y` is declared but never initialized
 "#,
 );
 
@@ -408,7 +486,6 @@ assert_type(ClassLoop.value, int)
 );
 
 testcase!(
-    bug = "Suppressed exceptions do not merge attribute initialization",
     test_attribute_initialization_suppressed_exception,
     TestEnv::new().enable_possibly_uninitialized_attribute_error(),
     r#"
@@ -417,7 +494,7 @@ from contextlib import suppress
 class C:
     def __init__(self, raw: str) -> None:
         with suppress(ValueError):
-            self.value = int(raw)
+            self.value = int(raw)  # E: Attribute `value` may be uninitialized
 "#,
 );
 
@@ -2210,6 +2287,31 @@ callbacks.append(lambda: None)
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6019
+testcase!(
+    test_reassign_inherited_instance_callbacks,
+    r#"
+def first(left: object, right: int) -> int:
+    return right
+
+class Parent:
+    def __init__(self) -> None:
+        self.function_callback = first
+        self.lambda_callback = lambda left, right: right
+
+class Child(Parent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.function_callback = first
+        self.lambda_callback = first
+
+Parent().function_callback(1, 2)
+Parent().lambda_callback(1, 2)
+Child().function_callback(1, 2)
+Child().lambda_callback(1, 2)
+"#,
+);
+
 // Make sure we treat `callable_attr` as a bare instance attribute, not a bound method.
 testcase!(
     test_callable_instance_only_attribute,
@@ -2673,6 +2775,44 @@ def test(foo: Foo, attr_name: str) -> None:
     assert_type(getattr(foo, "y", None), Any | None)
     assert_type(getattr(foo, attr_name), Any)
     assert_type(getattr(foo, attr_name, None), Any | None)
+    "#,
+);
+
+testcase!(
+    test_builtin_getattr_literal_typed_attribute_name,
+    r#"
+from typing import Any, Final, Literal, assert_type
+
+X: Final = "x"
+MANGLED: Final = "__x"
+
+class Foo:
+    x: int
+    y: str
+    __x: int
+
+    def __init__(self) -> None:
+        pass
+
+def test(foo: Foo, x: Literal["x"], x_or_y: Literal["x", "y"]) -> None:
+    assert_type(getattr(foo, X), int)
+    assert_type(getattr(foo, x, None), int | None)
+    assert_type(getattr(foo, x_or_y), Any)
+    assert_type(getattr(foo, MANGLED), Any)
+    "#,
+);
+
+testcase!(
+    test_builtin_getattr_unrefined_default_is_plain_argument,
+    TestEnv::new().enable_partially_unknown_type_error(),
+    r#"
+from typing import Collection
+
+class Foo:
+    pass
+
+def test(foo: Foo, name: str) -> None:
+    x: Collection = getattr(foo, name, [])
     "#,
 );
 
@@ -3340,16 +3480,14 @@ def f():
 testcase!(
     test_class_nested_inside_generic_class,
     r#"
-from typing import Any, assert_type
+from typing import assert_type, reveal_type
 class Outer[T]:
     class Inner:
-        x: T | None = None  # E: not in scope
+        x: T | None = None
 assert_type(Outer[int].Inner, type[Outer.Inner])
 assert_type(Outer.Inner, type[Outer.Inner])
-assert_type(Outer[int].Inner.x, Any | None)
-assert_type(Outer.Inner.x, Any | None)
-assert_type(Outer[int].Inner().x, Any | None)
-assert_type(Outer.Inner().x, Any | None)
+reveal_type(Outer[int].Inner.x)  # E: revealed type: T | None
+reveal_type(Outer.Inner().x)  # E: revealed type: T | None
    "#,
 );
 
@@ -3415,6 +3553,7 @@ class A:
 class B:
     x: str
 try:
+    int()
     C = A
 except:
     C = B
@@ -6555,7 +6694,7 @@ class AnnotationOnly:
     def __init__(self) -> None:
         class Local:
             self: Other
-            self.x = 1
+            self.x = 1  # E: Could not find name `self`
         self.x = 2  # E: Cannot set field `x`
 
 assert_type(C().x, int)
@@ -6773,4 +6912,25 @@ class NoFallback:
         if coin():
             self.value = 1  # E: Attribute `value` may be uninitialized
 "#,
+);
+
+// Special forms that typeshed declares as `_SpecialForm` instances get their attributes from
+// that class.
+testcase!(
+    test_special_form_instance_attributes,
+    r#"
+from typing import Annotated, ClassVar, Final, Literal, Optional, Self, TypeAlias, Union
+from typing_extensions import Required, TypeIs
+Annotated.__getitem__
+Optional.__or__
+Annotated._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+ClassVar._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+Final._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+Literal._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+Self._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+TypeAlias._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+Union._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+Required._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+TypeIs._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
+    "#,
 );

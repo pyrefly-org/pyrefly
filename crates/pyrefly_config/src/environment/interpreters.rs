@@ -11,7 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
@@ -25,6 +25,7 @@ use which::which_in;
 
 use crate::environment::active_environment::ActiveEnvironment;
 use crate::environment::conda;
+use crate::environment::environment::EnvironmentDiscovery;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::environment::environment::PythonEnvironment;
 use crate::environment::pixi;
@@ -93,6 +94,10 @@ pub struct Interpreters {
     /// Should we do any querying of an interpreter?
     #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
     pub skip_interpreter_query: bool,
+
+    /// Query Python even if the environment can be read from disk.
+    #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
+    pub run_python_for_environment: bool,
 }
 
 impl Display for Interpreters {
@@ -141,6 +146,21 @@ impl Display for Interpreters {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InterpreterSelection {
+    pub(crate) path: ConfigOrigin<PathBuf>,
+    pub(crate) from_path_fallback: bool,
+}
+
+impl From<ConfigOrigin<PathBuf>> for InterpreterSelection {
+    fn from(path: ConfigOrigin<PathBuf>) -> Self {
+        Self {
+            path,
+            from_path_fallback: false,
+        }
+    }
+}
+
 impl Interpreters {
     const DEFAULT_INTERPRETERS: &[&str] = &["python3", "python"];
 
@@ -165,8 +185,18 @@ impl Interpreters {
     pub fn select_python_interpreter(&mut self, interpreter: PathBuf) {
         *self = Self {
             python_interpreter_path: Some(ConfigOrigin::auto(interpreter)),
+            run_python_for_environment: self.run_python_for_environment,
             ..Self::default()
         };
+    }
+
+    /// Selects how to inspect an interpreter after resolving its path.
+    pub fn environment_discovery(&self) -> EnvironmentDiscovery {
+        if self.run_python_for_environment {
+            EnvironmentDiscovery::QueryInterpreter
+        } else {
+            EnvironmentDiscovery::PreferDisk
+        }
     }
 
     /// Finds interpreters by searching in prioritized locations for the given project
@@ -184,25 +214,26 @@ impl Interpreters {
     pub(crate) fn find_interpreter(
         &self,
         path: Option<&Path>,
-    ) -> anyhow::Result<ConfigOrigin<PathBuf>> {
+    ) -> anyhow::Result<InterpreterSelection> {
         let python_interpreter = self.interpreter_path_or_cmd()?;
         if let Some(interpreter @ ConfigOrigin::CommandLine(_)) = python_interpreter {
-            return Ok(interpreter);
+            return Ok(interpreter.into());
         }
         if let Some(conda_env @ ConfigOrigin::CommandLine(_)) = &self.conda_environment {
             return conda_env
                 .as_deref()
                 .map(conda::find_interpreter_from_env)
-                .transpose_err();
+                .transpose_err()
+                .map(InterpreterSelection::from);
         }
 
         if let Some(interpreter @ ConfigOrigin::ConfigFile(_)) = python_interpreter {
-            return Ok(interpreter);
+            return Ok(interpreter.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(command) = self.python_interpreter_find_command.as_ref() {
             let interpreter = Self::find_interpreter_from_command(command, path)?;
-            return Ok(ConfigOrigin::auto(interpreter));
+            return Ok(ConfigOrigin::auto(interpreter).into());
         }
         #[cfg(target_arch = "wasm32")]
         if self.python_interpreter_find_command.is_some() {
@@ -214,37 +245,42 @@ impl Interpreters {
             return conda_env
                 .as_deref()
                 .map(conda::find_interpreter_from_env)
-                .transpose_err();
+                .transpose_err()
+                .map(InterpreterSelection::from);
         }
 
         if let Some(interpreter @ ConfigOrigin::Lsp(_)) = python_interpreter {
-            return Ok(interpreter);
+            return Ok(interpreter.into());
         }
 
         // fallback, just in case an 'auto' interpreter or conda env is set, though
         // it shouldn't be (except in tests below)
         if let Some(interpreter) = python_interpreter {
-            return Ok(interpreter);
+            return Ok(interpreter.into());
         }
         if let Some(conda_env) = &self.conda_environment {
             return conda_env
                 .as_deref()
                 .map(conda::find_interpreter_from_env)
-                .transpose_err();
+                .transpose_err()
+                .map(InterpreterSelection::from);
         }
 
         if let Some(active_env) = ActiveEnvironment::find() {
-            return Ok(ConfigOrigin::auto(active_env));
+            return Ok(ConfigOrigin::auto(active_env).into());
         }
 
         if let Some(start_path) = path
             && let Some(interpreter) = Self::find_project_interpreter(start_path)
         {
-            return Ok(ConfigOrigin::auto(interpreter));
+            return Ok(ConfigOrigin::auto(interpreter).into());
         }
 
-        if let Some(interpreter) = Self::get_default_interpreter() {
-            return Ok(ConfigOrigin::auto(interpreter.to_path_buf()));
+        if let Some(interpreter) = Self::get_default_interpreter(self.environment_discovery()) {
+            return Ok(InterpreterSelection {
+                path: ConfigOrigin::auto(interpreter.to_path_buf()),
+                from_path_fallback: true,
+            });
         }
 
         Err(anyhow::anyhow!(
@@ -341,21 +377,27 @@ impl Interpreters {
     ///
     /// Query the interpreter environment as the validation step. The result is cached, so the
     /// caller's environment lookup does not spawn the same interpreter a second time.
-    pub(crate) fn get_default_interpreter() -> Option<&'static Path> {
-        static SYSTEM_INTERP: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-            // disable query with `which` on wasm
-            #[cfg(not(target_arch = "wasm32"))]
-            for binary_name in Interpreters::DEFAULT_INTERPRETERS {
-                if let Ok(binary_path) = which(binary_name) {
-                    let (_, error) = PythonEnvironment::get_interpreter_env(&binary_path);
-                    if error.is_none() {
-                        return Some(binary_path);
+    pub(crate) fn get_default_interpreter(mode: EnvironmentDiscovery) -> Option<&'static Path> {
+        static PREFER_DISK: OnceLock<Option<PathBuf>> = OnceLock::new();
+        static QUERY_INTERPRETER: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let cache = match mode {
+            EnvironmentDiscovery::PreferDisk => &PREFER_DISK,
+            EnvironmentDiscovery::QueryInterpreter => &QUERY_INTERPRETER,
+        };
+        cache
+            .get_or_init(|| {
+                #[cfg(not(target_arch = "wasm32"))]
+                for binary_name in Interpreters::DEFAULT_INTERPRETERS {
+                    if let Ok(binary_path) = which(binary_name) {
+                        let (_, error) = PythonEnvironment::get_interpreter_env(&binary_path, mode);
+                        if error.is_none() {
+                            return Some(binary_path);
+                        }
                     }
                 }
-            }
-            None
-        });
-        SYSTEM_INTERP.as_deref()
+                None
+            })
+            .as_deref()
     }
 }
 
@@ -431,7 +473,10 @@ mod test {
         };
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             python_interpreter
         );
 
@@ -463,7 +508,10 @@ mod test {
         };
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             python_interpreter
         );
 
@@ -473,7 +521,10 @@ mod test {
             ..Default::default()
         };
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             python_interpreter
         );
 
@@ -505,7 +556,10 @@ mod test {
         };
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             python_interpreter
         );
 
@@ -536,7 +590,10 @@ mod test {
         }
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             ConfigOrigin::auto(
                 tempdir
                     .path()
@@ -569,7 +626,10 @@ mod test {
         let expected = tempdir.path().join("venv\\Scripts\\python.exe");
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             ConfigOrigin::auto(expected)
         );
     }
@@ -588,7 +648,10 @@ mod test {
             python_interpreter_find_command: Some(command),
             ..Default::default()
         };
-        let interpreter = interpreters.find_interpreter(Some(tempdir.path())).unwrap();
+        let interpreter = interpreters
+            .find_interpreter(Some(tempdir.path()))
+            .unwrap()
+            .path;
 
         assert_eq!(
             interpreter.as_path().canonicalize().unwrap(),
@@ -614,7 +677,10 @@ mod test {
         };
 
         assert_eq!(
-            interpreters.find_interpreter(Some(tempdir.path())).unwrap(),
+            interpreters
+                .find_interpreter(Some(tempdir.path()))
+                .unwrap()
+                .path,
             ConfigOrigin::auto(tempdir.path().join("venv\\Scripts\\python.exe")),
         );
     }

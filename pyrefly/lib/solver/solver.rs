@@ -959,6 +959,12 @@ impl Solver {
         )
     }
 
+    /// Snapshot the current state of the variables in an existing snapshot.
+    pub(crate) fn snapshot_current_vars(&self, snapshot: &VarSnapshot) -> VarSnapshot {
+        let vars = snapshot.0.iter().map(|(var, _)| *var).collect::<Vec<_>>();
+        self.snapshot_exact_vars(&vars)
+    }
+
     /// Snapshots pre-existing variable state that ordinary inference may mutate while processing
     /// `types`, for rollback after a speculative inference attempt.
     ///
@@ -3018,9 +3024,7 @@ impl Solver {
         for (range, label) in tcc.annotations {
             builder = builder.with_annotation(range, label);
         }
-        if let Some(detail) = subset_error.to_error_msg(env) {
-            builder = builder.with_detail(detail);
-        }
+        builder = builder.with_details(subset_error.to_error_details(env));
         if let Some(detail) = tcc.detail {
             builder = builder.with_detail(detail);
         }
@@ -3386,6 +3390,7 @@ pub(crate) enum TypedDictSubsetError {
         want: Name,
         want_field_ty: Type,
         field: Name,
+        cause: SubsetError,
     },
     /// TypedDict covariant field type mismatch (readonly field type in `got` is not a subtype of `want`)
     CovariantFieldMismatch {
@@ -3394,12 +3399,13 @@ pub(crate) enum TypedDictSubsetError {
         want: Name,
         want_field_ty: Type,
         field: Name,
+        cause: SubsetError,
     },
 }
 
 impl TypedDictSubsetError {
-    fn to_error_msg(self, env: &dyn TypeEnv) -> String {
-        match self {
+    fn into_detail_and_cause(self, env: &dyn TypeEnv) -> (String, Option<SubsetError>) {
+        let detail = match self {
             TypedDictSubsetError::MissingField { got, want, field } => {
                 format!("Field `{field}` is present in `{want}` and absent in `{got}`")
             }
@@ -3420,23 +3426,36 @@ impl TypedDictSubsetError {
                 want,
                 want_field_ty,
                 field,
-            } => format!(
-                "Field `{field}` in `{got}` has type `{}`, which is not consistent with `{}` in `{want}` (read-write fields must have the same type)",
-                got_field_ty.deterministic_printing().display_with(env),
-                want_field_ty.deterministic_printing().display_with(env)
-            ),
+                cause,
+            } => {
+                return (
+                    format!(
+                        "Field `{field}` in `{got}` has type `{}`, which is not consistent with `{}` in `{want}` (read-write fields must have the same type)",
+                        got_field_ty.deterministic_printing().display_with(env),
+                        want_field_ty.deterministic_printing().display_with(env),
+                    ),
+                    Some(cause),
+                );
+            }
             TypedDictSubsetError::CovariantFieldMismatch {
                 got,
                 got_field_ty,
                 want,
                 want_field_ty,
                 field,
-            } => format!(
-                "Field `{field}` in `{got}` has type `{}`, which is not assignable to `{}`, the type of `{want}.{field}` (read-only fields are covariant)",
-                got_field_ty.deterministic_printing().display_with(env),
-                want_field_ty.deterministic_printing().display_with(env)
-            ),
-        }
+                cause,
+            } => {
+                return (
+                    format!(
+                        "Field `{field}` in `{got}` has type `{}`, which is not assignable to `{}`, the type of `{want}.{field}` (read-only fields are covariant)",
+                        got_field_ty.deterministic_printing().display_with(env),
+                        want_field_ty.deterministic_printing().display_with(env),
+                    ),
+                    Some(cause),
+                );
+            }
+        };
+        (detail, None)
     }
 }
 
@@ -3527,6 +3546,52 @@ impl ParamsSubsetError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum AdditionalKeywordSource {
+    OpenTypedDict(Name),
+    TypedDictWithExtraItems(Name),
+    Variadic,
+}
+
+impl AdditionalKeywordSource {
+    fn describe(&self) -> String {
+        match self {
+            Self::OpenTypedDict(name) => {
+                format!("`{name}` is an open TypedDict and may supply undeclared keywords")
+            }
+            Self::TypedDictWithExtraItems(name) => {
+                format!("`{name}` has `extra_items` and may supply undeclared keywords")
+            }
+            Self::Variadic => {
+                "The expected signature allows additional keyword arguments".to_owned()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct KeywordAlreadyPositionalError {
+    pub(crate) keyword: Name,
+    pub(crate) additional_keyword_source: Option<AdditionalKeywordSource>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AdditionalKeywordsError {
+    pub(crate) source: AdditionalKeywordSource,
+    pub(crate) closed_typed_dict: Option<Name>,
+}
+
+/// A keyword from a TypedDict's extra items can bind to a narrower named parameter.
+#[derive(Debug, Clone)]
+pub(crate) struct TypedDictKeywordBindingError {
+    pub(crate) typed_dict: Name,
+    pub(crate) implicitly_open: bool,
+    pub(crate) keyword: Name,
+    pub(crate) value_type: Type,
+    pub(crate) parameter_type: Type,
+    pub(crate) cause: SubsetError,
+}
+
 /// If a got <: want check fails, the failure reason
 #[derive(Debug, Clone)]
 pub(crate) enum SubsetError {
@@ -3554,9 +3619,15 @@ pub(crate) enum SubsetError {
     TypeOfProtocolNeedsConcreteClass(Name),
     /// A `type` cannot accept special forms like `Callable`
     TypeCannotAcceptSpecialForms(SpecialForm),
-    /// A function without **kwargs is not assignable to a function with Unpack-ed TypedDict **kwargs
-    /// unless the TypedDict is closed.
-    OpenTypedDictKwargs(Name),
+    /// An expected call may pass this name, but the callable has no parameter that accepts it.
+    CallableUnexpectedKeyword(Name),
+    /// The callable requires a keyword that the expected signature lets callers omit.
+    CallableRequiredNamedParameter(Name),
+    /// An expected call can supply a keyword that the callable has already bound positionally.
+    CallableKeywordAlreadyPositional(Box<KeywordAlreadyPositionalError>),
+    /// The expected signature accepts additional keywords that the callable does not.
+    CallableAdditionalKeywords(Box<AdditionalKeywordsError>),
+    TypedDictKeywordBinding(Box<TypedDictKeywordBindingError>),
     /// The closed tuple alias comparison could not finish within its work limit.
     TypeAliasComparisonLimit,
     // TODO(rechen): replace this with specific reasons
@@ -3574,6 +3645,7 @@ impl SubsetError {
                 CallableSubsetError::Params(ParamsSubsetError { error, .. })
                 | CallableSubsetError::Return(error) => error.cause(),
             },
+            SubsetError::TypedDictKeywordBinding(err) => err.cause.cause(),
             _ => self,
         }
     }
@@ -3593,11 +3665,19 @@ impl SubsetError {
         }
     }
 
-    pub(crate) fn to_error_msg(self, env: &dyn TypeEnv) -> Option<String> {
-        match self {
+    pub(crate) fn to_error_details(self, env: &dyn TypeEnv) -> Vec<String> {
+        let mut details = Vec::new();
+        self.append_error_details(env, &mut details);
+        details
+    }
+
+    fn append_error_details(self, env: &dyn TypeEnv, details: &mut Vec<String>) {
+        let detail = match self {
             SubsetError::Callable(err) => match *err {
                 CallableSubsetError::Params(ParamsSubsetError { error, .. })
-                | CallableSubsetError::Return(error) => error.to_error_msg(env),
+                | CallableSubsetError::Return(error) => {
+                    return error.append_error_details(env, details);
+                }
             },
             SubsetError::PosParamName(got, want) => Some(format!(
                 "Positional parameter name mismatch: got `{got}`, want `{want}`"
@@ -3632,15 +3712,30 @@ impl SubsetError {
                 "Protocol `{protocol}` requires attribute `{attribute}`"
             )),
             SubsetError::IncompatibleAttribute(inner) => {
-                let (protocol, got, attribute, err) = &*inner;
-                Some(err.to_error_msg(
+                let (protocol, got, attribute, err) = *inner;
+                details.push(err.to_error_msg(
                     env,
                     &Name::new(got.display_with(env).to_string()),
-                    protocol,
-                    attribute,
-                ))
+                    &protocol,
+                    &attribute,
+                ));
+                match err {
+                    AttrSubsetError::Covariant { subset_error, .. }
+                    | AttrSubsetError::Invariant { subset_error, .. }
+                    | AttrSubsetError::Contravariant { subset_error, .. } => {
+                        return subset_error.append_error_details(env, details);
+                    }
+                    _ => None,
+                }
             }
-            SubsetError::TypedDict(err) => Some(err.to_error_msg(env)),
+            SubsetError::TypedDict(err) => {
+                let (detail, cause) = err.into_detail_and_cause(env);
+                details.push(detail);
+                if let Some(cause) = cause {
+                    cause.append_error_details(env, details);
+                }
+                return;
+            }
             SubsetError::OpenTypedDict(err) => Some(err.to_error_msg(env)),
             SubsetError::Shape(err) => Some(err.display_with(env).to_string()),
             SubsetError::TypeOfProtocolNeedsConcreteClass(want) => Some(format!(
@@ -3650,14 +3745,61 @@ impl SubsetError {
                 "`type` cannot accept special form `{}` as an argument",
                 form
             )),
-            SubsetError::OpenTypedDictKwargs(td) => Some(format!(
-                "Callable without `**kwargs` cannot be assigned to callable with `**kwargs: Unpack[{td}]`, because `{td}` is not closed and may have additional unknown keys"
+            SubsetError::CallableUnexpectedKeyword(keyword) => {
+                Some(format!("The callable does not accept keyword `{keyword}`"))
+            }
+            SubsetError::CallableRequiredNamedParameter(name) => Some(format!(
+                "Parameter `{name}` is required, but callers of the expected signature can omit it"
             )),
+            SubsetError::CallableKeywordAlreadyPositional(error) => {
+                let KeywordAlreadyPositionalError {
+                    keyword,
+                    additional_keyword_source,
+                } = *error;
+                let conflict = format!(
+                    "Keyword `{keyword}` would bind to a parameter already supplied positionally"
+                );
+                Some(match additional_keyword_source {
+                    Some(source) => format!("{}. {conflict}", source.describe()),
+                    None => conflict,
+                })
+            }
+            SubsetError::CallableAdditionalKeywords(error) => {
+                let source = error.source.describe();
+                Some(match error.closed_typed_dict {
+                    Some(closed) => format!(
+                        "{source}, but `{closed}` is a closed TypedDict and cannot accept them"
+                    ),
+                    None => format!("{source}, but the callable does not accept them"),
+                })
+            }
+            SubsetError::TypedDictKeywordBinding(err) => {
+                let TypedDictKeywordBindingError {
+                    typed_dict,
+                    implicitly_open,
+                    keyword,
+                    value_type,
+                    parameter_type,
+                    cause,
+                } = *err;
+                let extra_items = if implicitly_open {
+                    "is an open TypedDict"
+                } else {
+                    "allows extra items"
+                };
+                details.push(format!(
+                    "`{typed_dict}` {extra_items}, so an undeclared keyword `{keyword}` can bind to parameter `{keyword}`, but its value type `{}` is not assignable to `{}`",
+                    value_type.deterministic_printing().display_with(env),
+                    parameter_type.deterministic_printing().display_with(env),
+                ));
+                return cause.append_error_details(env, details);
+            }
             SubsetError::TypeAliasComparisonLimit => {
                 Some(Self::TYPE_ALIAS_COMPARISON_LIMIT_MESSAGE.to_owned())
             }
             SubsetError::Other => None,
-        }
+        };
+        details.extend(detail);
     }
 }
 

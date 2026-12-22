@@ -56,6 +56,9 @@ pub struct Stdlib {
     bytearray: StdlibResult<ClassType>,
     float: StdlibResult<ClassType>,
     complex: StdlibResult<ClassType>,
+    supports_index: Option<ClassType>,
+    supports_float: Option<ClassType>,
+    supports_complex: Option<ClassType>,
     decimal: StdlibResult<ClassType>,
     date: StdlibResult<ClassType>,
     datetime: StdlibResult<ClassType>,
@@ -119,10 +122,14 @@ pub struct Stdlib {
     /// Moved from `_typeshed` to `types` in 3.10.
     none_type: StdlibResult<ClassType>,
     function_type: StdlibResult<ClassType>,
+    /// The class of the values that `typing.NewType` returns.
+    new_type: StdlibResult<ClassType>,
     method_type: StdlibResult<ClassType>,
     module_type: StdlibResult<ClassType>,
     enum_meta: StdlibResult<ClassType>,
     protocol_meta: StdlibResult<ClassType>,
+    /// The class that typeshed gives most special forms, like `Annotated: _SpecialForm`.
+    special_form: StdlibResult<ClassType>,
     enum_flag: StdlibResult<ClassType>,
     enum_class: StdlibResult<ClassType>,
     /// A fallback class that contains attributes that all NamedTuple subclasses share. Note that
@@ -189,11 +196,11 @@ impl Stdlib {
                 ),
             }
         };
-        let lookup_concrete = |module: ModuleName, name: &'static str| match lookup_class(
+        let find_concrete = |module: ModuleName, name: &'static str| match lookup_class(
             module,
             &Name::new_static(name),
         ) {
-            Some((cls, None)) => Ok(ClassType::new(cls, TArgs::default())),
+            Some((cls, None)) => Some(ClassType::new(cls, TArgs::default())),
             // Some typeshed versions define MethodType with defaulted type parameters.
             Some((cls, Some(tparams)))
                 if let Some(env) = env
@@ -203,10 +210,14 @@ impl Stdlib {
                     .iter()
                     .map(|param| param.as_gradual_type(env))
                     .collect();
-                Ok(ClassType::new(cls, TArgs::new(tparams, args)))
+                Some(ClassType::new(cls, TArgs::new(tparams, args)))
             }
-            _ if bootstrapping => Err(StdlibError { name }),
-            _ => panic!("Stdlib class `{module}.{name}` is missing or generic"),
+            _ => None,
+        };
+        let lookup_concrete = |module, name| match find_concrete(module, name) {
+            Some(cls) => Ok(cls),
+            None if bootstrapping => Err(StdlibError { name }),
+            None => panic!("Stdlib class `{module}.{name}` is missing or generic"),
         };
 
         let none_location = if version.at_least(3, 10) {
@@ -245,6 +256,9 @@ impl Stdlib {
             bytearray: lookup_concrete(builtins, "bytearray"),
             float: lookup_concrete(builtins, "float"),
             complex: lookup_concrete(builtins, "complex"),
+            supports_index: find_concrete(typing, "SupportsIndex"),
+            supports_float: find_concrete(typing, "SupportsFloat"),
+            supports_complex: find_concrete(typing, "SupportsComplex"),
             decimal: lookup_concrete(ModuleName::from_str("decimal"), "Decimal"),
             date: lookup_concrete(ModuleName::from_str("datetime"), "date"),
             datetime: lookup_concrete(ModuleName::from_str("datetime"), "datetime"),
@@ -298,11 +312,13 @@ impl Stdlib {
             },
             traceback_type: lookup_concrete(types, "TracebackType"),
             function_type: lookup_concrete(types, "FunctionType"),
+            new_type: lookup_concrete(typing, "NewType"),
             method_type: lookup_concrete(types, "MethodType"),
             module_type: lookup_concrete(types, "ModuleType"),
             mapping: lookup_generic(typing, "Mapping", 2),
             enum_meta: lookup_concrete(enum_, "EnumMeta"),
             protocol_meta: lookup_concrete(typing, "_ProtocolMeta"),
+            special_form: lookup_concrete(typing, "_SpecialForm"),
             enum_flag: lookup_concrete(enum_, "Flag"),
             enum_class: lookup_concrete(enum_, "Enum"),
             named_tuple_fallback: lookup_concrete(type_checker_internals, "NamedTupleFallback"),
@@ -370,6 +386,10 @@ impl Stdlib {
         Self::primitive(&self.protocol_meta)
     }
 
+    pub fn special_form(&self) -> &ClassType {
+        Self::primitive(&self.special_form)
+    }
+
     pub fn enum_flag(&self) -> &ClassType {
         Self::primitive(&self.enum_flag)
     }
@@ -404,6 +424,18 @@ impl Stdlib {
 
     pub fn complex(&self) -> &ClassType {
         Self::primitive(&self.complex)
+    }
+
+    pub fn supports_index(&self) -> Option<&ClassType> {
+        self.supports_index.as_ref()
+    }
+
+    pub fn supports_float(&self) -> Option<&ClassType> {
+        self.supports_float.as_ref()
+    }
+
+    pub fn supports_complex(&self) -> Option<&ClassType> {
+        self.supports_complex.as_ref()
     }
 
     pub fn decimal(&self) -> &ClassType {
@@ -569,6 +601,10 @@ impl Stdlib {
         Self::apply(&self.sequence, vec![x])
     }
 
+    pub fn sequence_object(&self) -> &Class {
+        &Self::unwrap(&self.sequence).0
+    }
+
     pub fn generator(&self, yield_ty: Type, send_ty: Type, return_ty: Type) -> ClassType {
         Self::apply(&self.generator, vec![yield_ty, send_ty, return_ty])
     }
@@ -655,6 +691,10 @@ impl Stdlib {
 
     pub fn function_type(&self) -> &ClassType {
         Self::primitive(&self.function_type)
+    }
+
+    pub fn new_type(&self) -> &ClassType {
+        Self::primitive(&self.new_type)
     }
 
     pub fn method_type(&self) -> &ClassType {

@@ -916,15 +916,32 @@ pub(crate) enum Key {
     ModuleAlias(Box<(Name, TextRange)>),
     /// I am an implicit module-level global variable like `__file__` or `__doc__`.
     ImplicitGlobal(Box<Name>),
+    /// In the module beneath a partial shape-stub file, I am the partial file's definition of a name
+    /// that this module also defines at this location. Reads of the name in this module see me, but
+    /// the module still exports its own definition.
+    OverlayImport(Box<(Name, TextRange)>),
+    /// In a partial shape-stub file, I am a name that the file exports only because the module
+    /// beneath it does. Reads of the name in the file don't see me.
+    UpstreamExport(Box<Name>),
     /// I am defined in this module at this location.
     Definition(ShortIdentifier),
     /// I am a mutable capture (`global` or `nonlocal`) declared at this location.
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
-    /// I am a name after the `finally` body of the `try` statement at this location, which
-    /// assigned some of its attributes or items.
-    FinallyFacets(Box<(Name, TextRange)>),
+    /// A checked attribute write, independent of the other fields its receiver carries.
+    AttributeEffect(ShortIdentifier),
+    /// I am a name on a path out of the `finally` body of the `try` statement at this location,
+    /// which assigned some of its attributes or items: the path that reached the end of the
+    /// statement, or the n-th that left it early.
+    FinallyFacets(Box<(Name, TextRange, u32)>),
+    /// I am the merge of a name at the first location without the phi at the head of the loop at
+    /// the second location, which is what the loop's back edge carries to the phi (see
+    /// `back_edge_without_head`).
+    LoopBackEdge(Box<(Name, TextRange, TextRange)>),
+    /// The value of the names that the path entering the loop at this range left unset, which
+    /// solves to `Never`.
+    LoopUnset(TextRange),
     /// The type at a specific return point.
     ReturnExplicit(TextRange),
     /// The implicit return type of a function, either Type::None or Type::Never.
@@ -951,10 +968,18 @@ pub(crate) enum Key {
     ContextExpr(TextRange),
     /// I am the context manager value for a `with` item without an assignment target.
     ContextValue(TextRange),
+    /// I am what the `__exit__` of the context manager at this range, a `with` item's context
+    /// expression, returns for an exception, which decides whether the manager may suppress it.
+    ContextExit(TextRange),
     /// I am the subject value of a `match` statement.
     MatchSubject(TextRange),
     /// I am the result of joining several branches.
     Phi(Box<(Name, TextRange)>),
+    /// I am a checkpoint of a long chain of narrows and merges of a name, after the narrow with
+    /// this key and at its range (see `Binding::FlowCheckpoint`).
+    FlowCheckpoint(Box<(Idx<Key>, TextRange)>),
+    /// The assignments to a class slot when the read at the same join also sees a global.
+    ClassSlot(Box<(Name, TextRange)>),
     /// I am the result of narrowing a type. The two ranges are the range at which the operation is
     /// defined and the one at which it is used. For example, in:
     ///   if x is None:
@@ -983,13 +1008,27 @@ pub(crate) enum Key {
     Delete(TextRange),
     /// Match statement or if/elif chain that needs type-based exhaustiveness checking
     Exhaustive(ExhaustivenessKind, TextRange),
-    /// A `with` statement whose body terminated, which needs type-based reachability checking
+    /// Whether a context manager of the `with` statement at this range may suppress an
+    /// exception, which decides whether the code after it runs where its body raised.
     SuppressedException(TextRange),
-    /// A suppression-only query for a narrow view, separate from normal with completion.
-    SuppressionNarrow(TextRange),
+    /// Whether the end of the body of the `with` statement at this range reaches the code after
+    /// it, when the end may be dead: where the end is live, or where no context manager may
+    /// suppress an exception, so that the code after the statement is dead and keeps the end's
+    /// values.
+    WithEnd(TextRange),
+    /// Whether the code after the `with` statement at this range runs, when its body may end
+    /// dead: where a manager may suppress an exception or the end is live.
+    AfterWith(TextRange),
+    /// The value, the second key, of a path that the join of the statement at this range takes
+    /// only where the path's key, the first, is not `Never` (see `Binding::Gated`).
+    Gated(Box<(Idx<Key>, Idx<Key>, TextRange)>),
     /// The termination of a merged flow whose live branches each ended in a statement that
     /// may have type `Never`. Solves to `Never` only if every branch does.
     FlowTermination(TextRange),
+    /// The termination of the paths through the body of the loop at this range that delete this
+    /// name and go on to the loop's next iteration. Solves to `Never` only if every such path
+    /// ends in a statement of type `Never`.
+    LoopDeletion(Box<(Name, TextRange)>),
     /// One syntactic exception-class expression from an `except` clause. A clause
     /// listing a tuple of classes has one of these per element.
     ExceptionClass(TextRange),
@@ -1007,28 +1046,33 @@ impl Ranged for Key {
         match self {
             Self::Import(x) => x.1,
             Self::ModuleAlias(x) => x.1,
-            // ImplicitGlobals (e.g. __file__, __name__) are synthesized and have no
-            // source text. TextRange::default() (0..0) points to the start of the
-            // file, which is a valid byte position and can be targeted by suppression
-            // comments. Do not copy this pattern for other keys — nearly all keys
-            // should carry a real source range.
-            Self::ImplicitGlobal(_) => TextRange::default(),
+            // ImplicitGlobals (e.g. __file__, __name__) and a partial shape-stub file's names
+            // from the module beneath it are synthesized and have no source text.
+            // TextRange::default() (0..0) points to the start of the file, which is a valid
+            // byte position and can be targeted by suppression comments. Do not copy this
+            // pattern for other keys — nearly all keys should carry a real source range.
+            Self::ImplicitGlobal(_) | Self::UpstreamExport(_) => TextRange::default(),
+            Self::OverlayImport(x) => x.1,
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
-            Self::FacetAssign(x) => x.range(),
+            Self::FacetAssign(x) | Self::AttributeEffect(x) => x.range(),
             Self::FinallyFacets(x) => x.1,
+            Self::LoopBackEdge(x) => x.1,
+            Self::LoopUnset(x) => *x,
             Self::ReturnExplicit(r) => *r,
             Self::ReturnImplicit(x) => x.range(),
             Self::ReturnType(x) => x.range(),
             Self::ComputedRead(x) => x.range(),
             Self::PromotedRead(x) => x.1,
+            Self::FlowCheckpoint(x) => x.1,
             Self::Anon(r) => *r,
             Self::InvalidTarget(r) => *r,
             Self::StmtExpr(r) => *r,
             Self::ContextExpr(r) => *r,
             Self::ContextValue(r) => *r,
+            Self::ContextExit(r) => *r,
             Self::MatchSubject(r) => *r,
-            Self::Phi(x) => x.1,
+            Self::Phi(x) | Self::ClassSlot(x) => x.1,
             Self::Narrow(x) => x.1,
             Self::Anywhere(x) => x.1,
             Self::SuperInstance(r) => *r,
@@ -1038,8 +1082,10 @@ impl Ranged for Key {
             Self::Delete(r) => *r,
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
-            Self::SuppressedException(r) | Self::SuppressionNarrow(r) => *r,
+            Self::SuppressedException(r) | Self::WithEnd(r) | Self::AfterWith(r) => *r,
+            Self::Gated(x) => x.2,
             Self::FlowTermination(r) => *r,
+            Self::LoopDeletion(x) => x.1,
             Self::ExceptionClass(r) => *r,
             Self::BranchTest(r) => *r,
             Self::BranchEnd(r) | Self::FunctoolsWrapperMutation(r) => *r,
@@ -1057,24 +1103,48 @@ impl DisplayWith<Module> for Key {
         match self {
             Self::Import(x) => write!(f, "Key::Import({} {})", x.0, ctx.display(&x.1)),
             Self::ModuleAlias(x) => write!(f, "Key::ModuleAlias({} {})", x.0, ctx.display(&x.1)),
+            Self::OverlayImport(x) => {
+                write!(f, "Key::OverlayImport({} {})", x.0, ctx.display(&x.1))
+            }
             Self::ImplicitGlobal(n) => write!(f, "Key::Global({n})"),
+            Self::UpstreamExport(n) => write!(f, "Key::UpstreamExport({n})"),
             Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
+            Self::AttributeEffect(x) => write!(f, "Key::AttributeEffect({})", short(ctx, *x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
+            Self::LoopUnset(x) => write!(f, "Key::LoopUnset({})", ctx.display(x)),
             Self::FinallyFacets(x) => {
-                write!(f, "Key::FinallyFacets({} {})", x.0, ctx.display(&x.1))
+                write!(
+                    f,
+                    "Key::FinallyFacets({} {} {})",
+                    x.0,
+                    ctx.display(&x.1),
+                    x.2
+                )
             }
+            Self::LoopBackEdge(x) => write!(
+                f,
+                "Key::LoopBackEdge({} {} {})",
+                x.0,
+                ctx.display(&x.1),
+                ctx.display(&x.2)
+            ),
             Self::ComputedRead(x) => write!(f, "Key::ComputedRead({})", short(ctx, *x)),
             Self::PromotedRead(x) => {
                 write!(f, "Key::PromotedRead({:?} {})", x.0, ctx.display(&x.1))
+            }
+            Self::FlowCheckpoint(x) => {
+                write!(f, "Key::FlowCheckpoint({:?} {})", x.0, ctx.display(&x.1))
             }
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
             Self::StmtExpr(r) => write!(f, "Key::StmtExpr({})", ctx.display(r)),
             Self::ContextExpr(r) => write!(f, "Key::ContextExpr({})", ctx.display(r)),
             Self::ContextValue(r) => write!(f, "Key::ContextValue({})", ctx.display(r)),
+            Self::ContextExit(r) => write!(f, "Key::ContextExit({})", ctx.display(r)),
             Self::MatchSubject(r) => write!(f, "Key::MatchSubject({})", ctx.display(r)),
             Self::Phi(x) => write!(f, "Key::Phi({} {})", x.0, ctx.display(&x.1)),
+            Self::ClassSlot(x) => write!(f, "Key::ClassSlot({} {})", x.0, ctx.display(&x.1)),
             Self::Narrow(x) => {
                 write!(
                     f,
@@ -1100,8 +1170,15 @@ impl DisplayWith<Module> for Key {
             Self::SuppressedException(r) => {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
             }
-            Self::SuppressionNarrow(r) => write!(f, "Key::SuppressionNarrow({})", ctx.display(r)),
+            Self::WithEnd(r) => {
+                write!(f, "Key::WithEnd({})", ctx.display(r))
+            }
+            Self::AfterWith(r) => write!(f, "Key::AfterWith({})", ctx.display(r)),
+            Self::Gated(x) => write!(f, "Key::Gated({:?} {:?} {})", x.0, x.1, ctx.display(&x.2)),
             Self::FlowTermination(r) => write!(f, "Key::FlowTermination({})", ctx.display(r)),
+            Self::LoopDeletion(x) => {
+                write!(f, "Key::LoopDeletion({} {})", x.0, ctx.display(&x.1))
+            }
             Self::ExceptionClass(r) => write!(f, "Key::ExceptionClass({})", ctx.display(r)),
             Self::BranchTest(r) => write!(f, "Key::BranchTest({})", ctx.display(r)),
             Self::BranchEnd(r) => write!(f, "Key::BranchEnd({})", ctx.display(r)),
@@ -1431,6 +1508,35 @@ pub(crate) struct MatchCaseNegations {
     pub(crate) declared_subject_idx: Idx<Key>,
 }
 
+/// A checkpoint of a long chain of narrows and merges of a name (see `Binding::FlowCheckpoint`).
+#[derive(Clone, Debug)]
+pub(crate) struct FlowCheckpoint {
+    /// The chain's newest narrow, whose answer the checkpoint has.
+    pub(crate) target: Idx<Key>,
+    /// The checkpoints that the paths back from `target` reach first.
+    pub(crate) previous: Box<[Idx<Key>]>,
+    /// How far the walk to the binding that a read starts from before narrowing gets from
+    /// `target` with the bindings that existed when the binder made the checkpoint (see
+    /// `Binding::before_narrowing_step`), which spares walking the chain on every read.
+    pub(crate) before_narrowing: Idx<Key>,
+}
+
+/// A class body's read of a name that the class binds, where the class may have left the name
+/// unset: the class's value, joined with the module's or the builtins' binding of the name, which
+/// the read finds where the class has not set it (`LOAD_NAME`). Where termination keys decide
+/// whether the paths that leave the name unset reach the read, the module's binding joins only if
+/// one of them does.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassFallback {
+    /// The class's value of the name.
+    pub(crate) class: Idx<Key>,
+    /// The module's or the builtins' binding of the name.
+    pub(crate) module: Idx<Key>,
+    /// The paths that leave the name unset in the class, where termination keys decide whether
+    /// they reach the read, or `None` where some of them do.
+    pub(crate) unset_nodes: Option<Box<[UnsetNodeId]>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum BindingExpect {
     /// An expression where we need to check for type errors, but don't need the result type.
@@ -1512,7 +1618,15 @@ pub(crate) enum BindingExpect {
     /// Narrowing never makes a suite dead. `if x is None:` on a `str` narrows to `Never` too, but
     /// reporting that would condemn a defensive check that a wrong annotation makes real, and such
     /// checks are everywhere.
-    BranchSuiteReachability(Box<[BranchSuite]>),
+    ///
+    /// This binding also checks every test that control reaches, including those of the clauses
+    /// whose suites binding skips because the configuration decides their tests are false: such a
+    /// test still runs, though its suite does not.
+    BranchSuiteReachability {
+        suites: Box<[BranchSuite]>,
+        /// The tests of the clauses whose suites binding skips, which are not in `suites`.
+        skipped_tests: Box<[Expr]>,
+    },
     /// An `except` clause that earlier clauses in the same `try` statement may already
     /// catch everything for. Only emitted when there is at least one earlier clause.
     ExceptClauseReachability {
@@ -1690,8 +1804,16 @@ impl DisplayWith<Bindings> for BindingExpect {
                     ))
                 )
             }
-            Self::BranchSuiteReachability(branches) => {
-                write!(f, "BranchSuiteReachability({})", branches.len())
+            Self::BranchSuiteReachability {
+                suites,
+                skipped_tests,
+            } => {
+                write!(
+                    f,
+                    "BranchSuiteReachability({}, {})",
+                    suites.len(),
+                    skipped_tests.len()
+                )
             }
             Self::ExceptClauseReachability {
                 catches,
@@ -1855,11 +1977,36 @@ pub(crate) enum ReadKind {
     Computed,
 }
 
-/// The entry of a read in the read table: the key whose answer is the read's type.
+/// Whether a read's name is set where it is read, as the binder decided it for a read that
+/// checks it (see `InitializationStatus`). For `Deferred`, the read's
+/// `KeyExpect::UninitializedCheck` holds the paths on which it is unset, which the solver
+/// decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadInitialization {
+    NotChecked,
+    Set,
+    PossiblyUnset,
+    Unset,
+    Deferred,
+}
+
+/// The entry of a read in the read table: the key whose answer is the read's type, and whether
+/// its name is set there.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadEntry {
     pub(crate) target: Idx<Key>,
+    /// Promote the expression result even if the read itself needs a different
+    /// binding, e.g. a forward to the first use of a partial type.
+    pub(crate) promote: bool,
     pub(crate) kind: ReadKind,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The use-def queries have no consumer outside their tests yet."
+        )
+    )]
+    pub(crate) initialization: ReadInitialization,
 }
 
 impl DisplayWith<Bindings> for ReadEntry {
@@ -2476,11 +2623,12 @@ pub(crate) enum ReturnTypeKind {
         /// The returns from the function.
         returns: Box<[Idx<Key>]>,
         implicit_return: Idx<Key>,
-        /// The `yield`s and `yield from`s. If either of these are nonempty, this is a generator function.
-        /// We don't need to store `is_generator` flag in this case, as we can deduce that info by checking
-        /// whether these two fields are empty or not.
+        /// The `yield`s and `yield from`s that are bound.
         yields: Box<[Idx<KeyYield>]>,
         yield_froms: Box<[Idx<KeyYieldFrom>]>,
+        /// Whether the function is a generator. Python decides this from the syntax, so a
+        /// `yield` in a suite that the binder skips makes it one even with no `yields` bound.
+        is_generator: bool,
     },
 }
 
@@ -2598,6 +2746,8 @@ pub(crate) enum FirstUse {
 /// A phi node for a name defined above a loop that the loop may reassign.
 #[derive(Clone, Debug)]
 pub(crate) struct LoopPhi {
+    /// On a back edge consisting solely of direct attribute stores, the last write to each field.
+    pub(crate) effects: Option<Box<[(Name, Idx<Key>)]>>,
     /// The type from above the loop.
     pub(crate) prior: Idx<Key>,
     /// The value entering the loop, one of `branches`, which the solver starts from when the
@@ -2742,6 +2892,8 @@ pub(crate) struct TypeAliasRefBinding {
 /// Data for assigning to an attribute.
 #[derive(Clone, Debug)]
 pub(crate) struct AssignToAttribute {
+    /// When the write contributes independently to a loop head, share its check with the head.
+    pub(crate) effect: Option<Idx<Key>>,
     pub(crate) attr: ExprAttribute,
     pub(crate) value: Box<ExprOrBinding>,
     /// `Final` fields may be assigned inside `__init__`
@@ -2782,10 +2934,7 @@ pub(crate) enum GateCondition {
     /// A `with` whose body ended in a jump. Control continues past it only if one of these
     /// managers suppresses the exception that reached it, so the code after is dead when every
     /// one of them is known not to.
-    ManagerSuppresses {
-        contexts: Box<[Idx<Key>]>,
-        kind: IsAsync,
-    },
+    ManagerSuppresses { exits: ManagerExits },
     /// An expression statement. Control continues past it only if evaluating it returned, so
     /// the code after is dead when its type is `Never`.
     ExpressionReturns { result: Idx<Key> },
@@ -2795,18 +2944,52 @@ pub(crate) enum GateCondition {
     SomePathReturns { last_exprs: Box<[Box<[LastPath]>]> },
 }
 
-/// Data for the reachability of the code following a `with` statement whose body
-/// raised, or may have raised before executing a terminating jump.
+/// The `Key::ContextExit` of the context managers of a `with` statement that may suppress what a
+/// gate asks about, the first `len` of the statement's managers, outermost first. The gates of one
+/// statement share the list of its managers' exits.
+#[derive(Clone, Debug)]
+pub(crate) struct ManagerExits {
+    exits: Arc<[Idx<Key>]>,
+    len: usize,
+}
+
+impl ManagerExits {
+    pub(crate) fn new(exits: Box<[Idx<Key>]>) -> Self {
+        let len = exits.len();
+        Self {
+            exits: exits.into(),
+            len,
+        }
+    }
+
+    /// The exits of the first `len` of these managers.
+    pub(crate) fn prefix(&self, len: usize) -> Self {
+        debug_assert!(len <= self.len, "a prefix of the managers");
+        Self {
+            exits: self.exits.dupe(),
+            len,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Idx<Key>> + '_ {
+        self.exits[..self.len].iter().copied()
+    }
+}
+
+/// Whether the code after a `with` statement sees the states where its body may raise, or the end
+/// of its body. With `when_suppressed`, this solves to `Never` unless a manager may suppress an
+/// exception or `end` is live: the code after the statement runs. Without it, this solves to
+/// `Never` unless `end` is live or no manager may suppress an exception: the end's values reach
+/// the code after the statement, which is dead in the second case and keeps them.
 #[derive(Clone, Debug)]
 pub(crate) struct SuppressedException {
-    /// The context expressions of the `with` items, outermost first. Any one of them
-    /// suppressing the exception is enough for control flow to resume.
-    pub(crate) contexts: Box<[Idx<Key>]>,
-    pub(crate) kind: IsAsync,
-    /// Set when the body did not syntactically terminate but ended in an expression
-    /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
-    /// only terminates if this solves to `Never`.
-    pub(crate) body: Option<Idx<Key>>,
+    /// The managers that may suppress the exception. Any one of them suppressing it is enough for
+    /// control flow to resume.
+    pub(crate) exits: ManagerExits,
+    pub(crate) when_suppressed: bool,
+    /// The termination key of the end of the statement's body, which is live unless it solves to
+    /// `Never`, or `None` where the end is dead.
+    pub(crate) end: Option<Idx<Key>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -2889,10 +3072,6 @@ pub(crate) struct ImportFallback {
     /// The missing-module error for the module itself is handled by a separate
     /// per-statement `Binding::Module`.
     pub(crate) diagnostic: ModuleDiagnostic,
-    /// If true, the import site is dead code (statically unreachable).
-    /// Suppress the missing-attribute error in that case — the bind-time
-    /// logic did the same via `is_unreachable_from_static_test`.
-    pub(crate) is_unreachable: bool,
 }
 
 /// Data for a name in a class body that wasn't found in the static scope.
@@ -2994,6 +3173,10 @@ pub(crate) enum Binding {
         IsAsync,
         bool,
     ),
+    /// What the `__exit__` (`__aexit__` if async) of a `with` item's context manager, the
+    /// expression's key, returns when called with an exception. Every check of whether the item
+    /// may suppress an exception reads it, so the call is solved once per item.
+    ContextExit(Idx<Key>, IsAsync),
     /// A value at a specific position in an unpacked iterable expression.
     /// Example: UnpackedValue(('a', 'b')), 1) represents 'b'.
     /// The optional `MultiTargetReceiver` carries the canonical class identity
@@ -3034,6 +3217,11 @@ pub(crate) enum Binding {
     ClassDef(Idx<KeyClass>, Box<[Idx<KeyDecorator>]>),
     /// A forward reference to another binding.
     Forward(Idx<Key>),
+    /// A checkpoint of a long chain of narrows and merges of a name: a forward reference to the
+    /// chain's newest narrow. Solving it solves the checkpoints it names first, so that solving the
+    /// end of a long chain recurses through at most one stretch of narrows and merges at a time
+    /// (see `MAX_FLOW_NARROW_DEPTH`).
+    FlowCheckpoint(Box<FlowCheckpoint>),
     /// A definition boundary for a capture pattern. It forwards type information during solving,
     /// but origin and definition lookups must not follow it through to the matched subject.
     PatternCapture(Idx<Key>),
@@ -3041,7 +3229,8 @@ pub(crate) enum Binding {
     PromoteForward(Idx<Key>),
     /// A forward reference produced during first-use resolution of a partial type.
     /// Behaves identically to `Forward` but marks that this indirection came from
-    /// the partial-type / first-use machinery.
+    /// the partial-type / first-use machinery. It forwards to the partial type's `NameAssign`,
+    /// or to a join that holds it (see `Bindings::first_use_join`).
     ForwardToFirstUse(Idx<Key>),
     /// A phi node, representing the union of several alternative keys.
     /// Each BranchInfo contains the value key and, if it may not reach the merge, the label path
@@ -3089,6 +3278,9 @@ pub(crate) enum Binding {
     TypeAliasRef(Box<TypeAliasRefBinding>),
     /// An entry in a MatchMapping. The Key looks up the value being matched, the Expr is the key we're extracting.
     PatternMatchMapping(Box<Expr>, Idx<Key>),
+    /// The `**rest` capture of a MatchMapping, a new `dict` of the entries that the pattern does
+    /// not extract. The Key looks up the value being matched.
+    PatternMatchMappingRest(Idx<Key>),
     /// An entry in a MatchClass. The Key looks up the value being matched, the Expr is the class name.
     /// Positional patterns index into __match_args__, and keyword patterns match an attribute name.
     PatternMatchClassPositional(Box<(Box<Expr>, usize, Idx<Key>, TextRange)>),
@@ -3125,6 +3317,14 @@ pub(crate) enum Binding {
     /// The result of assigning to an attribute. This operation cannot change the *type* of the
     /// name to which we are assigning, but it *can* change the live attribute narrows.
     AssignToAttribute(Box<AssignToAttribute>),
+    /// The store and its receiver before the loop. Only the single assigned field is returned.
+    AttributeEffect(Idx<Key>, Idx<Key>),
+    /// The receiver of a single attribute load. Solve the field's source, but follow
+    /// the actual receiver for navigation and other walks to the name's definition.
+    FieldRead {
+        source: Idx<Key>,
+        receiver: Idx<Key>,
+    },
     /// The result of assigning to a subscript, used for narrowing.
     AssignToSubscript(Box<(ExprSubscript, Box<ExprOrBinding>)>),
     /// A placeholder binding, used to force the solving of some other `K::Value` (for
@@ -3149,6 +3349,13 @@ pub(crate) enum Binding {
     /// control flow resumes after the `with`.
     /// Resolves to `Never` if the body terminates and no context manager suppresses.
     SuppressedException(Box<SuppressedException>),
+    /// The answer of the second key where the first, a gate, is not `Never`, and `Never` where it
+    /// is, without solving the second key, so that a join that takes the second key only where the
+    /// gate is live does not depend on it where the gate is dead.
+    Gated(Box<(Idx<Key>, Idx<Key>)>),
+    /// A class body's read of a name that the class binds, where the class may have left the
+    /// name unset (see `ClassFallback`).
+    ClassFallback(Box<ClassFallback>),
     /// Resolves to `Never` when control never evaluates the test, because an earlier test in
     /// the chain is always true. Otherwise resolves to `Literal[True]` or `Literal[False]` when
     /// declarations settle the test's value in every environment, and to `bool` when they don't.
@@ -3255,6 +3462,7 @@ impl DisplayWith<Bindings> for Binding {
             Self::ContextValue(a, x, _, kind, _) => {
                 write!(f, "ContextValue({}, {}, {kind:?})", ann(a), ctx.display(*x))
             }
+            Self::ContextExit(x, kind) => write!(f, "ContextExit({}, {kind:?})", ctx.display(*x)),
             Self::UnpackedValue(value) => {
                 let pos = match &value.position {
                     UnpackedPosition::ExactIndex(i, _) | UnpackedPosition::Index(i, _) => {
@@ -3303,6 +3511,14 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ClassDef(x, _) => write!(f, "ClassDef({})", ctx.display(*x)),
             Self::Forward(k) => write!(f, "Forward({})", ctx.display(*k)),
+            Self::FlowCheckpoint(checkpoint) => {
+                write!(f, "FlowCheckpoint({}", ctx.display(checkpoint.target))?;
+                for (i, previous) in checkpoint.previous.iter().enumerate() {
+                    let separator = if i == 0 { " after " } else { ", " };
+                    write!(f, "{separator}{}", ctx.display(*previous))?;
+                }
+                write!(f, ")")
+            }
             Self::PatternCapture(k) => write!(f, "PatternCapture({})", ctx.display(*k)),
             Self::PromoteForward(k) => write!(f, "PromoteForward({})", ctx.display(*k)),
             Self::ForwardToFirstUse(k) => {
@@ -3383,6 +3599,9 @@ impl DisplayWith<Bindings> for Binding {
                     ctx.display(*binding_key),
                 )
             }
+            Self::PatternMatchMappingRest(k) => {
+                write!(f, "PatternMatchMappingRest({})", ctx.display(*k))
+            }
             Self::PatternMatchClassPositional(pattern) => {
                 let (class, idx, key, range) = pattern.as_ref();
                 write!(
@@ -3431,6 +3650,18 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 SuperStyle::Any => write!(f, "SuperInstance::Any"),
             },
+            Self::FieldRead { source, receiver } => write!(
+                f,
+                "FieldRead({}, {})",
+                ctx.display(*source),
+                ctx.display(*receiver)
+            ),
+            Self::AttributeEffect(store, receiver) => write!(
+                f,
+                "AttributeEffect({}, {})",
+                ctx.display(*store),
+                ctx.display(*receiver)
+            ),
             Self::AssignToAttribute(x) => {
                 write!(
                     f,
@@ -3495,19 +3726,26 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 write!(f, "])")
             }
+            Self::Gated(x) => write!(f, "Gated({}, {})", ctx.display(x.0), ctx.display(x.1)),
+            Self::ClassFallback(x) => write!(
+                f,
+                "ClassFallback({}, {})",
+                ctx.display(x.class),
+                ctx.display(x.module)
+            ),
             Self::SuppressedException(x) => {
                 write!(f, "SuppressedException([")?;
-                for (i, idx) in x.contexts.iter().enumerate() {
+                for (i, idx) in x.exits.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{}", ctx.display(*idx))?;
+                    write!(f, "{}", ctx.display(idx))?;
                 }
-                write!(f, "], {:?}, ", x.kind)?;
-                match x.body {
-                    Some(body) => write!(f, "{})", ctx.display(body)),
-                    None => write!(f, "terminated)"),
+                write!(f, "], {}", x.when_suppressed)?;
+                if let Some(end) = x.end {
+                    write!(f, ", {}", ctx.display(end))?;
                 }
+                write!(f, ")")
             }
             Self::BranchTest(x) => {
                 write!(f, "BranchTest({}, ", m.display(&x.test))?;
@@ -3528,6 +3766,103 @@ impl DisplayWith<Bindings> for Binding {
 }
 
 impl Binding {
+    /// An implicit synthetic import of `name` from `module`, which exists there.
+    pub(crate) fn synthetic_import(module: ModuleName, name: Name) -> Self {
+        Self::Import(Box::new(ImportBinding {
+            module,
+            name,
+            alias: ImportAlias::NoAlias,
+            check_deprecated: None,
+            fallback: None,
+        }))
+    }
+
+    /// The next step of the walk from a read to the binding it starts from before narrowing: the
+    /// binding that a narrow, or a join of narrows of one base, narrows; the key a forward takes its
+    /// value from; and from a checkpoint, as far as the binder walked when it made it. The binder's
+    /// and the solver's walks share it, so they agree on where a read starts.
+    pub(crate) fn before_narrowing_step(&self) -> Option<Idx<Key>> {
+        match self {
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.before_narrowing),
+            Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => Some(*next),
+            binding => binding.forward_target(),
+        }
+    }
+
+    /// The key that this binding takes its value from, if it forwards one. A `Forward` and a
+    /// `FlowCheckpoint` have that key's answer, a `PromoteForward` has it with implicit literals
+    /// promoted, and a `ForwardToFirstUse` has it once the first use has pinned it, and the
+    /// provisional answer before. Walkers that look for where a value comes from follow it, so
+    /// that they all see through every kind of forward. A `PatternCapture` is not one: origin and
+    /// definition lookups stop at it.
+    pub(crate) fn forward_target(&self) -> Option<Idx<Key>> {
+        match self {
+            Binding::Forward(target)
+            | Binding::PromoteForward(target)
+            | Binding::ForwardToFirstUse(target) => Some(*target),
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.target),
+            Binding::FieldRead { receiver, .. } => Some(*receiver),
+            Binding::Expr(..)
+            | Binding::StmtExpr(..)
+            | Binding::MultiTargetAssign(..)
+            | Binding::TypeVar(..)
+            | Binding::ParamSpec(..)
+            | Binding::TypeVarTuple(..)
+            | Binding::ReturnExplicit(..)
+            | Binding::ReturnImplicit(..)
+            | Binding::ReturnType(..)
+            | Binding::IterableValueComprehension(..)
+            | Binding::IterableValueLoop(..)
+            | Binding::ContextValue(..)
+            | Binding::ContextExit(..)
+            | Binding::UnpackedValue(..)
+            | Binding::AnnotatedType(..)
+            | Binding::AugAssign(..)
+            | Binding::None
+            | Binding::Any(..)
+            | Binding::Global(..)
+            | Binding::TypeParameter(..)
+            | Binding::Quantified(..)
+            | Binding::Function { .. }
+            | Binding::Import(..)
+            | Binding::ClassDef(..)
+            | Binding::PatternCapture(..)
+            | Binding::Phi(..)
+            | Binding::LoopPhi(..)
+            | Binding::Gated(..)
+            | Binding::ClassFallback(..)
+            | Binding::Narrow(..)
+            | Binding::Module(..)
+            | Binding::NameAssign(..)
+            | Binding::TypeAlias(..)
+            | Binding::TypeAliasRef(..)
+            | Binding::PatternMatchMapping(..)
+            | Binding::PatternMatchMappingRest(..)
+            | Binding::PatternMatchClassPositional(..)
+            | Binding::PatternMatchClassKeyword(..)
+            | Binding::ExceptionClass(..)
+            | Binding::ExceptionHandler(..)
+            | Binding::LambdaParameter(..)
+            | Binding::StaticLambdaParameter(..)
+            | Binding::TypeLevelLambdaParameter(..)
+            | Binding::FunctionParameter(..)
+            | Binding::SuperInstance(..)
+            | Binding::AttributeEffect(..)
+            | Binding::AssignToAttribute(..)
+            | Binding::AssignToSubscript(..)
+            | Binding::UsageLink(..)
+            | Binding::Delete(..)
+            | Binding::ClearFacets(..)
+            | Binding::ClassBodyUnknownName(..)
+            | Binding::Exhaustive(..)
+            | Binding::SuppressedException(..)
+            | Binding::BranchTest(..)
+            | Binding::BranchEnd(..)
+            | Binding::FunctoolsWrapperMutation(..)
+            | Binding::Sentinel(..) => None,
+        }
+    }
+
     /// Return the best guess for the kind of a symbol X, if this binding is pointed to by
     /// a definition key of X.
     pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
@@ -3565,7 +3900,9 @@ impl Binding {
             | Binding::StaticLambdaParameter(_)
             | Binding::TypeLevelLambdaParameter(_)
             | Binding::FunctionParameter(_) => Some(SymbolKind::Parameter),
-            Binding::PatternCapture(_) => Some(SymbolKind::Variable),
+            Binding::PatternCapture(_) | Binding::PatternMatchMappingRest(_) => {
+                Some(SymbolKind::Variable)
+            }
             Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
                 Some(SymbolKind::Variable)
             }
@@ -3588,6 +3925,7 @@ impl Binding {
             | Binding::None
             | Binding::Any(_)
             | Binding::Forward(_)
+            | Binding::FlowCheckpoint(..)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
             | Binding::Phi(..)
@@ -3597,6 +3935,8 @@ impl Binding {
             | Binding::PatternMatchClassPositional(_)
             | Binding::PatternMatchClassKeyword(_)
             | Binding::SuperInstance(_)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(_)
             | Binding::UsageLink(_)
             | Binding::AssignToSubscript(_)
@@ -3606,6 +3946,9 @@ impl Binding {
             | Binding::Exhaustive(_)
             | Binding::ExceptionClass(_, _)
             | Binding::SuppressedException(_)
+            | Binding::Gated(_)
+            | Binding::ClassFallback(_)
+            | Binding::ContextExit(..)
             | Binding::BranchTest(_)
             | Binding::BranchEnd(_)
             | Binding::FunctoolsWrapperMutation(_) => None,
@@ -3729,6 +4072,8 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
 pub(crate) enum AnnotationTarget {
     /// A function parameter with a type annotation
     Param(Name),
+    /// The first positional parameter of an instance `__init__` method.
+    InitReceiver(Name),
     ArgsParam(Name),
     KwargsParam(Name),
     /// A return type annotation on a function. The name is that of the function
@@ -3745,7 +4090,7 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name) | Self::InitReceiver(name) => write!(f, "parameter `{name}`"),
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
@@ -3760,6 +4105,7 @@ impl AnnotationTarget {
     pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
             Self::Param(_) => TypeFormContext::ParameterAnnotation,
+            Self::InitReceiver(_) => TypeFormContext::InitReceiverAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
             Self::KwargsParam(_) => TypeFormContext::ParameterKwargsAnnotation,
             Self::Return(_) => TypeFormContext::ReturnAnnotation,
