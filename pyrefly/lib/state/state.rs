@@ -4888,13 +4888,9 @@ impl State {
 
     /// `Transaction::imported_handle`, for a caller that has already read the importer's config.
     ///
-    /// A module under the importer's site-package path, or a bundled third-party stub standing in
-    /// for one, whose own config has a different site-package path is checked in the importer's
-    /// Python environment: it keeps its own config, and resolves its imports with the importer's
-    /// site-package path in place of its own. A module outside a config, such as one in a virtual
-    /// environment elsewhere, has the default config, so it is checked this way too. Every other
-    /// module keeps a plain handle, so a module whose own config already uses the importer's
-    /// site-package path is checked only once.
+    /// A module under the importer's site-package path, or a bundled third-party stub, keeps its
+    /// own config but resolves its imports with the importer's site-package path. If the two paths
+    /// are already equal, it gets a plain handle, so that it is checked only once.
     fn imported_handle_with_config(
         &self,
         importer: &Handle,
@@ -4909,6 +4905,8 @@ impl State {
             Some(site_package_path) => Either::Left(site_package_path.paths().iter()),
             None => Either::Right(importer_config.site_package_path()),
         };
+        // A bundled stub has no location in the importer's environment, and its own config can have
+        // an empty site-package path, so it could not import installed packages without this.
         let is_bundled_third_party_stub = matches!(
             handle.path().details(),
             ModulePathDetails::BundledTypeshedThirdParty(_)
