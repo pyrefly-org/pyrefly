@@ -1796,8 +1796,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let fields = AnonymousTypedDictInner {
             fields: vec![
-                (ID, typed_field(through_pk_type.clone())),
-                (PK, typed_field(through_pk_type)),
+                (ID, typed_field(through_pk_type)),
                 (
                     Name::new(source_field_name.clone()),
                     typed_field(source_model_type),
