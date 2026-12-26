@@ -58,3 +58,35 @@ settings:
   completions include symbols that are not yet imported. When enabled, accepting
   such a completion also inserts the required import statement. Set to `false` to
   only complete symbols that are already in scope.
+
+## Browser Extension
+
+The browser uses Pyrefly settings from the workspace root, then tries to
+migrate mypy or Pyright settings before using the basic preset. It can read
+workspace files, including `src/`, relative search paths, and local stubs.
+It cannot run an interpreter or read packages outside the workspace.
+
+Install the [WASM prerequisites](../pyrefly_wasm/README.md#prerequisites).
+From the repository root, run:
+
+```bash
+bash pyrefly_wasm/build.sh --no-opt
+cd lsp
+npm ci
+npm run compile:web
+code .
+```
+
+Start **Run Web Extension**. Use **Developer: Show Running Extensions** to
+verify that Pyrefly runs in the web extension host.
+
+To test the packaged extension in Chromium, run these commands from `lsp`:
+
+```bash
+npm run test:web
+npm run package:web
+node tests/check-vsix.cjs pyrefly-web.vsix
+unzip -oq pyrefly-web.vsix -d web-test
+npx playwright install chromium
+npm run test:web:host
+```

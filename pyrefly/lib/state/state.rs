@@ -4923,6 +4923,32 @@ impl State {
         &self.config_finder
     }
 
+    /// A virtual filesystem can supply missing modules or a real package
+    /// initializer for an inferred namespace, regardless of diagnostic suppression.
+    pub(crate) fn imports_to_probe<'a>(
+        &self,
+        handles: impl Iterator<Item = &'a Handle>,
+    ) -> SmallSet<ModuleName> {
+        let state = self.state.read();
+        let mut missing = SmallSet::new();
+        for handle in handles {
+            if let Some(module) = state.modules.get(handle) {
+                for (name, result) in module.imports.iter() {
+                    if let FindingOrError::Finding(found) = result
+                        && !matches!(
+                            found.finding.path().details(),
+                            ModulePathDetails::Namespace(_)
+                        )
+                    {
+                        continue;
+                    }
+                    missing.insert(*name);
+                }
+            }
+        }
+        missing
+    }
+
     /// See `StateData::generation`.
     pub(crate) fn generation(&self) -> u64 {
         self.state.read().generation
