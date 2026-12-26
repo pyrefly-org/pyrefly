@@ -670,6 +670,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         todo_ctx: &str,
     ) -> Type {
+        if attr_name.as_str() == "register"
+            && let Some(metadata) = base.toplevel_func_metadata()
+            && metadata.flags.is_singledispatchmethod
+            && let Some(dispatcher) = metadata.kind.func_def_id_arc()
+        {
+            return self.singledispatchmethod_register(dispatcher, None);
+        }
         let attr_base = self.as_attribute_base(base.clone());
         let lookup_result = attr_base.clone().map_or_else(
             || LookupResult::internal_error(InternalError::AttributeBaseUndefined(base.clone())),
