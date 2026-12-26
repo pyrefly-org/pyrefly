@@ -54,6 +54,7 @@ mod shape_extension_restrictions;
 mod sklearn;
 mod state;
 mod suppression;
+mod triton;
 mod tsp;
 mod tuple;
 mod type_alias;
