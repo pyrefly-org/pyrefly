@@ -12,15 +12,15 @@ django_testcase!(
     r#"
 from typing import assert_type
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 
 class Author(models.Model): ...
 
 class Book(models.Model):
     authors = models.ManyToManyField(to="Author", related_name="books")
 
-assert_type(Book().authors, ManyRelatedManager[Author, models.Model])
-assert_type(Author().books, ManyRelatedManager[Book, models.Model])
+assert_type(Book().authors.all(), QuerySet[Author, Author])
+assert_type(Author().books.all(), QuerySet[Book, Book])
 "#,
 );
 
@@ -28,7 +28,6 @@ django_testcase!(
     test_basic,
     r#"
 from django.db.models.query import QuerySet
-from django.db.models.fields.related_descriptors import ManyRelatedManager
 from typing import assert_type
 from django.db import models
 
@@ -40,7 +39,6 @@ class Book(models.Model):
     authors = models.ManyToManyField(Author, related_name='books')
 
 book = Book()
-assert_type(book.authors, ManyRelatedManager[Author, models.Model])
 assert_type(book.authors.all(), QuerySet[Author, Author]) 
 
 assert_type(book.authors.filter(name="Bob"), QuerySet[Author, Author])
@@ -68,5 +66,49 @@ book.authors.add(author_id)
 book.authors.remove(author_id)
 book.authors.set([author_id])
 book.authors.add(42)  # E: Argument `Literal[42]` is not assignable to parameter `*objs` with type `Author | UUID`
+"#,
+);
+
+django_testcase!(
+    test_auto_created_through_model_fields,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Author(models.Model): ...
+
+class Book(models.Model):
+    authors = models.ManyToManyField(Author)
+
+row = Book.authors.through.objects.get()
+assert_type(row.book, Book)
+assert_type(row.book_id, int)
+assert_type(row.author, Author)
+assert_type(row.author_id, int)
+assert_type(row.id, int)
+row.bok_id  # E: Object of class `Model` has no attribute `bok_id`
+
+instance_row = Book().authors.through.objects.get()
+assert_type(instance_row.book_id, int)
+
+reverse_row = Author.books.through.objects.get()
+assert_type(reverse_row.book_id, int)
+assert_type(reverse_row.author_id, int)
+"#,
+);
+
+django_testcase!(
+    test_self_many_to_many_through_model_fields,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Person(models.Model):
+    friends = models.ManyToManyField("self", symmetrical=False)
+
+row = Person.friends.through.objects.get()
+assert_type(row.from_person_id, int)
+assert_type(row.to_person_id, int)
+row.from_person_bogus_id  # E: Object of class `Model` has no attribute `from_person_bogus_id`
 "#,
 );
