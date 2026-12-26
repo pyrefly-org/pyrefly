@@ -367,3 +367,324 @@ with patch("other.foo", new_callable=Replacement) as replacement:
     replacement.marker = "ok"
 "#,
 );
+
+testcase!(
+    test_with_patch_object_narrows_and_restores,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+class Queue:
+    def get_task_key(self) -> str:
+        return ""
+
+q = Queue()
+with patch.object(q, "get_task_key"):
+    q.get_task_key.return_value = "existing-key"
+    q.get_task_key.side_effect = RuntimeError("boom")
+    q.get_task_key.assert_called_once()
+
+# Restored after exiting `with`.
+q.get_task_key.return_value = "outside"  # E: has no attribute `return_value`
+assert_type(q.get_task_key(), str)
+"#,
+);
+
+testcase!(
+    test_with_patch_object_nested_target_and_new_value,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+class Queue:
+    def get_task_key(self) -> str:
+        return ""
+
+class Proxy:
+    def __init__(self) -> None:
+        self.queue = Queue()
+
+p = Proxy()
+with patch.object(p.queue, "get_task_key"):
+    p.queue.get_task_key.return_value = "existing-key"
+p.queue.get_task_key.return_value = "outside"  # E: has no attribute `return_value`
+
+q = Queue()
+with patch.object(q, "get_task_key", new=1):
+    assert_type(q.get_task_key, int)
+    with patch.object(q, "get_task_key", new="hi"):
+        assert_type(q.get_task_key, str)
+    assert_type(q.get_task_key, int)
+assert_type(q.get_task_key(), str)
+"#,
+);
+
+testcase!(
+    test_with_patch_object_multiple_items,
+    r#"
+from unittest.mock import patch
+
+class Queue:
+    def a(self) -> int:
+        return 1
+    def b(self) -> int:
+        return 2
+
+q = Queue()
+with patch.object(q, "a"), patch.object(q, "b"):
+    q.a.return_value = 10
+    q.b.return_value = 20
+
+q.a.return_value = 1  # E: has no attribute `return_value`
+q.b.return_value = 2  # E: has no attribute `return_value`
+"#,
+);
+
+testcase!(
+    test_with_patch_string_module_and_imported_class,
+    TestEnv::one(
+        "other",
+        "def foo() -> int:\n    return 1\nclass C:\n    def method(self) -> str:\n        return ''",
+    ),
+    r#"
+import other
+from other import C, foo
+from typing import assert_type
+from unittest.mock import patch
+
+with patch("other.foo"):
+    other.foo.return_value = 42
+    # Patching `other.foo` does not rebind local `foo` imported via `from other import foo`.
+    foo.return_value = 42  # E: has no attribute `return_value`
+
+other.foo.return_value = 0  # E: has no attribute `return_value`
+assert_type(other.foo(), int)
+
+with patch("other.C.method"):
+    other.C.method.return_value = "ok"
+    C.method.return_value = "ok"
+
+other.C.method.return_value = "outside"  # E: has no attribute `return_value`
+C.method.return_value = "outside"  # E: has no attribute `return_value`
+"#,
+);
+
+testcase!(
+    test_with_patch_string_current_module,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+def helper() -> int:
+    return 1
+
+with patch("main.helper"):
+    helper.return_value = 2
+
+helper.return_value = 3  # E: has no attribute `return_value`
+assert_type(helper(), int)
+"#,
+);
+
+testcase!(
+    test_patch_decorators_narrow_function_body,
+    TestEnv::one("other", "def foo() -> int:\n    return 1"),
+    r#"
+import other
+from unittest.mock import patch
+
+class Queue:
+    def get_task_key(self) -> str:
+        return ""
+
+@patch("other.foo")
+@patch.object(Queue, "get_task_key")
+def test_patched(mock_key, mock_foo) -> None:
+    other.foo.return_value = 10
+    Queue.get_task_key.return_value = "k"
+
+# Outside the decorated function, neither is narrowed.
+other.foo.return_value = 1  # E: has no attribute `return_value`
+Queue.get_task_key.return_value = "k"  # E: has no attribute `return_value`
+
+# A parameter shadowing the patched module name is not narrowed.
+@patch("other.foo")
+def test_shadowed(other: Queue) -> None:
+    other.foo  # E: has no attribute `foo`
+"#,
+);
+
+testcase!(
+    test_non_patch_context_manager_does_not_narrow,
+    r#"
+from types import TracebackType
+
+class CustomCtx:
+    def __init__(self, target: object, attribute: str) -> None: ...
+    def __enter__(self) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None: ...
+
+class Queue:
+    def get_task_key(self) -> str:
+        return ""
+
+q = Queue()
+with CustomCtx(q, "get_task_key"):
+    q.get_task_key.return_value = "x"  # E: has no attribute `return_value`
+"#,
+);
+
+testcase!(
+    test_with_patch_root_reassignment_and_as_shadowing,
+    r#"
+from typing import assert_type
+from unittest.mock import AsyncMock, MagicMock, patch
+
+class Queue:
+    def get_task_key(self) -> str:
+        return ""
+
+class Other:
+    value: int = 1
+
+q: Queue | Other = Queue()
+with patch.object(q, "get_task_key"):
+    q = Other()
+assert_type(q, Other)
+
+q2 = Queue()
+with patch.object(q2, "get_task_key") as q2:
+    assert_type(q2, MagicMock | AsyncMock)
+assert_type(q2, MagicMock | AsyncMock)
+"#,
+);
+
+testcase!(
+    test_patch_class_keeps_type_annotations_valid,
+    TestEnv::one("other", "class Client:\n    pass"),
+    r#"
+import other
+from typing import assert_type
+from unittest.mock import patch
+
+class Client:
+    pass
+
+def test_with() -> None:
+    with patch("main.Client"):
+        c: Client = Client()
+        assert_type(c, Client)
+        Client.return_value = c
+
+    with patch("other.Client"):
+        oc: other.Client = other.Client()
+        assert_type(oc, other.Client)
+        other.Client.return_value = oc
+
+@patch("main.Client")
+def test_decorator(mock_client) -> None:
+    c: Client = Client()
+    assert_type(c, Client)
+    Client.return_value = c
+"#,
+);
+
+testcase!(
+    test_with_patch_restored_after_loop_and_break,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+class Q:
+    def run(self) -> int:
+        return 1
+
+def test_for_loop_inside_with() -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        for _ in range(3):
+            assert_type(q.run, None)
+    assert_type(q.run(), int)
+
+def test_while_break_inside_with(cond: bool) -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        while True:
+            assert_type(q.run, None)
+            if cond:
+                break
+    assert_type(q.run(), int)
+
+def test_unconditional_while_break_inside_with() -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        while True:
+            assert_type(q.run, None)
+            break
+    assert_type(q.run(), int)
+
+def test_break_out_of_with_inside_while(cond: bool) -> None:
+    q = Q()
+    while True:
+        with patch.object(q, "run", new=None):
+            assert_type(q.run, None)
+            if cond:
+                break
+        assert_type(q.run(), int)
+    assert_type(q.run(), int)
+
+def test_continue_out_of_with_inside_for() -> None:
+    q = Q()
+    for _ in range(3):
+        with patch.object(q, "run", new=None):
+            assert_type(q.run, None)
+            continue
+    assert_type(q.run(), int)
+"#,
+);
+
+testcase!(
+    test_patch_string_does_not_narrow_shadowed_local_or_closure,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+def helper() -> int:
+    return 1
+
+def test_param_shadow(helper: str) -> None:
+    with patch("main.helper", new=1):
+        assert_type(helper.upper(), str)
+
+def test_enclosing_local_shadow() -> None:
+    helper: str = "local"
+
+    def inner_with() -> None:
+        with patch("main.helper", new=1):
+            assert_type(helper.upper(), str)
+
+    @patch("main.helper", new=1)
+    def inner_dec() -> None:
+        assert_type(helper.upper(), str)
+"#,
+);
+
+testcase!(
+    test_patch_multiple_does_not_turn_target_into_any,
+    TestEnv::one(
+        "other",
+        "class C:\n    def method(self) -> int:\n        return 1"
+    ),
+    r#"
+import other
+from unittest.mock import DEFAULT, patch
+
+with patch.multiple("other.C", method=DEFAULT):
+    other.C.nonexistent  # E: Class `C` has no class attribute `nonexistent`
+"#,
+);
