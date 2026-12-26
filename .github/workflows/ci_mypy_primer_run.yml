@@ -38,18 +38,28 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - name: Build pyrefly and install wrapper
+      - name: Checkout target revision
         shell: bash
         run: |
           cd pyrefly_to_test
-          VARIANT_DIR=$(pwd)/../primer_base/pyrefly_${{ matrix.variant }}
-          mkdir -p $VARIANT_DIR
           if [ "${{ matrix.variant }}" = old ]; then
             MERGE_BASE=$(git merge-base $GITHUB_SHA origin/$GITHUB_BASE_REF)
             git checkout $MERGE_BASE
           else
             git checkout $GITHUB_SHA
           fi
+      - name: Set up Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "pyrefly_to_test -> primer_base/pyrefly_${{ matrix.variant }}/target"
+          prefix-key: pyrefly-mypy-primer
+          key: ${{ matrix.variant }}
+      - name: Build pyrefly and install wrapper
+        shell: bash
+        run: |
+          cd pyrefly_to_test
+          VARIANT_DIR=$(pwd)/../primer_base/pyrefly_${{ matrix.variant }}
+          mkdir -p $VARIANT_DIR
           CARGO_TARGET_DIR=$VARIANT_DIR/target cargo build --release --manifest-path pyrefly/Cargo.toml
           BINARY_DIR=$VARIANT_DIR/target/release
           mv $BINARY_DIR/pyrefly $BINARY_DIR/pyrefly-real
@@ -88,6 +98,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Cache pip packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-mypy-primer-pip-${{ hashFiles('.github/workflows/ci_mypy_primer_run.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-mypy-primer-pip-
       - name: Install dependencies
         run: |
           python -m pip install -U pip
