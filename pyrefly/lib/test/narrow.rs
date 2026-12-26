@@ -6487,6 +6487,29 @@ def chained[T: int | str | None](value: T) -> int:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6062
+testcase!(
+    test_is_not_none_narrow_typevar,
+    r#"
+from typing import TypeVar, reveal_type
+
+U = TypeVar("U", bound=list[int] | None)
+
+def take(x: list[int]) -> None: ...
+
+def check(x: U) -> None:
+    if x is not None:
+        reveal_type(x)  # E: revealed type: list[int] & U
+        take(x)
+
+def early_return[T: int | None](x: T) -> T:
+    if x is None:
+        return x
+    reveal_type(x)  # E: revealed type: int & T
+    return x
+"#,
+);
+
 // Primitive truthiness narrowing assumes builtin boolean behavior. Overrides on
 // primitive subclasses are outside that model, including through TypeVar bounds.
 testcase!(

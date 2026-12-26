@@ -712,22 +712,50 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Narrow a type by removing values identity-equal to `right` (`is not` semantics).
     fn narrow_is_not(&self, ty: &Type, right: &Type) -> Type {
-        self.distribute_over_union(ty, |t| match (t, right) {
-            (_, right) if Self::is_identity_literal(right) && Self::literal_equal(t, right) => {
-                self.heap.mk_never()
-            }
-            (Type::Sentinel(s1), Type::Sentinel(s2)) if s1 == s2 => self.heap.mk_never(),
-            (Type::ClassType(cls), Type::Literal(lit))
-                if cls.is(KnownClass::Bool)
-                    && let Lit::Bool(b) = &lit.value =>
+        self.distribute_over_union(ty, |t| {
+            if let Some(narrowed) =
+                self.narrow_type_var_bound(t, |bound| self.narrow_is_not(bound, right))
             {
-                Lit::Bool(!b).to_implicit_type()
+                return narrowed;
             }
-            (left, right) if let Some((instance, name)) = Self::enum_instance(left, right) => {
-                self.subtract_enum_member(instance, name)
+            match (t, right) {
+                (_, right) if Self::is_identity_literal(right) && Self::literal_equal(t, right) => {
+                    self.heap.mk_never()
+                }
+                (Type::Sentinel(s1), Type::Sentinel(s2)) if s1 == s2 => self.heap.mk_never(),
+                (Type::ClassType(cls), Type::Literal(lit))
+                    if cls.is(KnownClass::Bool)
+                        && let Lit::Bool(b) = &lit.value =>
+                {
+                    Lit::Bool(!b).to_implicit_type()
+                }
+                (left, right) if let Some((instance, name)) = Self::enum_instance(left, right) => {
+                    self.subtract_enum_member(instance, name)
+                }
+                _ => t.clone(),
             }
-            _ => t.clone(),
         })
+    }
+
+    /// For a TypeVar `t`, narrow its bound (or current narrow) with `narrow` and intersect each
+    /// resulting member back with the TypeVar, so the result stays assignable to `T`. Returns
+    /// `None` when `t` is not a TypeVar.
+    fn narrow_type_var_bound(&self, t: &Type, narrow: impl Fn(&Type) -> Type) -> Option<Type> {
+        let (q, current_narrow) = t.as_quantified()?;
+        if !q.is_type_var() {
+            return None;
+        }
+        let bound = current_narrow
+            .cloned()
+            .unwrap_or_else(|| q.upper_bound(self, self.heap));
+        let narrowed = narrow(&bound);
+        if narrowed == bound {
+            return Some(t.clone());
+        }
+        let q_ty = q.clone().to_type(self.heap);
+        Some(self.distribute_over_union(&narrowed, |n| {
+            intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
+        }))
     }
 
     /// Resolves a call in a condition to the narrowing it implies, if any. A call narrows when the
@@ -2218,25 +2246,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
                     t.clone()
                 };
-                self.distribute_over_union(ty, |t| match t.as_quantified() {
-                    Some((q, current_narrow)) if q.is_type_var() => {
-                        // Narrow the TypeVar's concrete bound and intersect each resulting
-                        // union member back with the TypeVar so the narrowed type remains
-                        // assignable to `T`.
-                        let bound = current_narrow
-                            .cloned()
-                            .unwrap_or_else(|| q.upper_bound(self, self.heap));
-                        let narrowed = self.distribute_over_union(&bound, &narrow_member);
-                        if narrowed == bound {
-                            t.clone()
-                        } else {
-                            let q_ty = q.clone().to_type(self.heap);
-                            self.distribute_over_union(&narrowed, |n| {
-                                intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
-                            })
-                        }
-                    }
-                    _ => narrow_member(t),
+                self.distribute_over_union(ty, |t| {
+                    self.narrow_type_var_bound(t, |bound| {
+                        self.distribute_over_union(bound, &narrow_member)
+                    })
+                    .unwrap_or_else(|| narrow_member(t))
                 })
             }
             AtomicNarrowOp::PolarsColumnMutation(kind) => {
