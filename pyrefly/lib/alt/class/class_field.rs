@@ -4631,7 +4631,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn should_check_field_for_override_consistency(
         &self,
         field_name: &Name,
-        class_metadata: &ClassMetadata,
         is_explicit_override: bool,
     ) -> bool {
         // Object construction (`__new__`, `__init__`, `__init_subclass__`) and `__class__`
@@ -4667,18 +4666,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return false;
         }
 
-        // These frameworks use a nested `Meta` class for configuration, and child classes
-        // define their own `Meta` without inheriting from the parent's `Meta`.
-        if (class_metadata.is_django_model()
-            || class_metadata.is_marshmallow_schema()
-            || class_metadata.is_factory_boy_factory()
-            || class_metadata.is_django_rest_framework_model_serializer())
-            && field_name.as_str() == "Meta"
-        {
-            return false;
-        }
-
         true
+    }
+
+    fn is_class_object_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::ClassDef(_) | Type::SpecializedClassDef(_) | Type::Type(_) => true,
+            Type::ClassType(cls) => {
+                cls.is(KnownClass::Type)
+                    || self
+                        .get_metadata_for_class(cls.class_object())
+                        .is_metaclass()
+            }
+            Type::Union(union) => {
+                !union.members.is_empty()
+                    && union.members.iter().all(|m| self.is_class_object_type(m))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_class_object_field(&self, field: &ClassField) -> bool {
+        match &field.0 {
+            ClassFieldInner::NestedClass { .. } => true,
+            ClassFieldInner::ClassAttribute { ty, .. } => self.is_class_object_type(ty),
+            _ => false,
+        }
     }
 
     fn check_missing_super_call_for_field(
@@ -4856,17 +4869,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // check is that no parent declares them `@final`.
         let check_final_only = !is_explicit_override && dunder::CONSTRUCTORS.contains(field_name);
         if !check_final_only
-            && !self.should_check_field_for_override_consistency(
-                field_name,
-                metadata,
-                is_explicit_override,
-            )
+            && !self.should_check_field_for_override_consistency(field_name, is_explicit_override)
         {
             return;
         }
 
         let field_check_requires_override = is_explicit_override
-            && !self.should_check_field_for_override_consistency(field_name, metadata, false);
+            && !self.should_check_field_for_override_consistency(field_name, false);
         let mut got_instance_attribute = None;
         let mut got_class_attribute = None;
         let mut parent_attr_found = false;
@@ -4963,6 +4972,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             }
             if check_final_only {
+                continue;
+            }
+            // Many frameworks (e.g. Django, DRF, marshmallow, factory_boy, pandera, Pydantic v1)
+            // use a `Meta` or `Config` class object for configuration, where child classes define
+            // their own without inheriting from the parent's.
+            if matches!(field_name.as_str(), "Meta" | "Config")
+                && self.is_class_object_field(class_field)
+                && self.is_class_object_field(want_class_field.as_ref())
+            {
                 continue;
             }
             if want_class_field.has_explicit_annotation() && class_field.has_explicit_annotation() {
@@ -5537,11 +5555,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             let parent_metadata = self.get_metadata_for_class(parent_class_object);
             for parent_field_name in parent_class_fields.names() {
-                if !self.should_check_field_for_override_consistency(
-                    parent_field_name,
-                    current_class_metadata,
-                    false,
-                ) {
+                if !self.should_check_field_for_override_consistency(parent_field_name, false) {
                     continue;
                 }
                 if current_class_fields.is_some_and(|f| f.contains(parent_field_name)) {
@@ -5587,6 +5601,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         for (field_name, inherited_field_infos_by_ancestor) in inherited_fields.iter() {
             if inherited_field_infos_by_ancestor.len() > 1 {
+                if matches!(field_name.as_str(), "Meta" | "Config")
+                    && inherited_field_infos_by_ancestor
+                        .iter()
+                        .all(|info| self.is_class_object_field(info.field.as_ref()))
+                {
+                    continue;
+                }
                 let types: Vec<Type> = inherited_field_infos_by_ancestor
                     .iter()
                     .map(|info| info.ty.clone())
