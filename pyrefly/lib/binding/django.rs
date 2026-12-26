@@ -17,6 +17,7 @@ use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializedInClass;
 
 const PRIMARY_KEY: Name = Name::new_static("primary_key");
+const COMPOSITE_PRIMARY_KEY: Name = Name::new_static("CompositePrimaryKey");
 const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
@@ -42,6 +43,50 @@ pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool
     flags
 }
 
+/// Model `class Meta` flags detected during binding before class statements are consumed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DjangoMetaFlags {
+    pub(crate) is_abstract: bool,
+    pub(crate) is_proxy: bool,
+    pub(crate) has_order_with_respect_to: bool,
+}
+
+/// Read `class Meta` options (`abstract`, `proxy`, `order_with_respect_to`) before class
+/// statements are consumed.
+pub(crate) fn collect_django_meta_flags(body: &[Stmt]) -> DjangoMetaFlags {
+    let mut flags = DjangoMetaFlags::default();
+    for stmt in body {
+        if let Stmt::ClassDef(meta) = stmt
+            && meta.name.as_str() == "Meta"
+        {
+            for meta_stmt in &meta.body {
+                if let Stmt::Assign(assign) = meta_stmt {
+                    for target in &assign.targets {
+                        if let Expr::Name(name) = target {
+                            match (name.id.as_str(), assign.value.as_ref()) {
+                                ("abstract", Expr::BooleanLiteral(value)) => {
+                                    flags.is_abstract = value.value;
+                                }
+                                ("proxy", Expr::BooleanLiteral(value)) => {
+                                    flags.is_proxy = value.value;
+                                }
+                                ("order_with_respect_to", Expr::NoneLiteral(_)) => {
+                                    flags.has_order_with_respect_to = false;
+                                }
+                                ("order_with_respect_to", _) => {
+                                    flags.has_order_with_respect_to = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flags
+}
+
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DjangoFieldInfo {
@@ -53,6 +98,12 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// Whether `class Meta` sets `abstract = True`.
+    pub(crate) is_abstract: bool,
+    /// Whether `class Meta` sets `proxy = True`.
+    pub(crate) is_proxy: bool,
+    /// Whether `class Meta` sets a non-None `order_with_respect_to`.
+    pub(crate) has_order_with_respect_to: bool,
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -62,6 +113,7 @@ impl<'a> BindingsBuilder<'a> {
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
+        meta_flags: DjangoMetaFlags,
     ) -> DjangoFieldInfo {
         let mut primary_key_field = None;
         let mut foreign_key_like_fields = Vec::new();
@@ -82,6 +134,8 @@ impl<'a> BindingsBuilder<'a> {
                         relation_fields.push(name.clone());
                     } else if *constructor_name == MANY_TO_MANY_FIELD {
                         relation_fields.push(name.clone());
+                    } else if *constructor_name == COMPOSITE_PRIMARY_KEY {
+                        primary_key_field = Some(name.clone());
                     }
                 }
 
@@ -108,6 +162,9 @@ impl<'a> BindingsBuilder<'a> {
             foreign_key_like_fields,
             relation_fields,
             fields_with_choices,
+            is_abstract: meta_flags.is_abstract,
+            is_proxy: meta_flags.is_proxy,
+            has_order_with_respect_to: meta_flags.has_order_with_respect_to,
         }
     }
 }
