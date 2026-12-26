@@ -371,6 +371,8 @@ pub(crate) enum SpecializationKind {
     InstanceFields,
     /// The source, explicit output type and default of a Django expression.
     DjangoExpression,
+    /// The lookup, queryset and target attribute of a Django `Prefetch`.
+    DjangoPrefetch,
 }
 
 impl SpecializationKind {
@@ -381,7 +383,7 @@ impl SpecializationKind {
             | Self::TargetPkType
             | Self::EffectiveBase
             | Self::InstanceFields => 1,
-            Self::Field | Self::DjangoExpression => 3,
+            Self::Field | Self::DjangoExpression | Self::DjangoPrefetch => 3,
             Self::FileField => 4,
         }
     }
@@ -409,7 +411,8 @@ impl Visit<Type> for TArgs {
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
-                | SpecializationKind::DjangoExpression,
+                | SpecializationKind::DjangoExpression
+                | SpecializationKind::DjangoPrefetch,
             ) => specialization.iter().for_each(|ty| ty.visit(f)),
         }
     }
@@ -438,7 +441,8 @@ impl VisitMut<Type> for TArgs {
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
-                | SpecializationKind::DjangoExpression,
+                | SpecializationKind::DjangoExpression
+                | SpecializationKind::DjangoPrefetch,
             ) => specialization.iter_mut().for_each(|ty| ty.visit_mut(f)),
         }
     }
@@ -559,6 +563,13 @@ impl TArgs {
                 output_type,
                 default,
             },
+            (SpecializationKind::DjangoPrefetch, [lookup, queryset, to_attr]) => {
+                DjangoSpecialization::Prefetch {
+                    lookup,
+                    queryset,
+                    to_attr,
+                }
+            }
             _ => unreachable!("a specialization has as many types as its kind fixes"),
         })
     }
