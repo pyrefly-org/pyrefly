@@ -879,6 +879,98 @@ def foo(c: C, k: K) -> None:
 }
 
 #[test]
+fn test_callees_narrowed_property_reads() {
+    let tdir = TempDir::new().unwrap();
+    let file_path = tdir.path().join("main.py");
+    let code = r#"
+class Foo:
+    @property
+    def flag(self) -> bool: ...
+    @property
+    def item(self) -> int | None: ...
+
+class Bar(Foo):
+    @property
+    def foo(self) -> Foo: ...
+    plain: int | None
+
+def stored_condition(bar: Bar) -> bool:
+    ok = bar.foo.flag
+    size = 1 if ok else 2
+    return bar.foo.flag
+
+def direct_condition(bar: Bar) -> bool:
+    if bar.foo.flag:
+        return bar.foo.flag
+    return bar.foo.flag
+
+def inherited(bar: Bar) -> int:
+    return bar.item if bar.item is not None else 0
+
+def narrowed_chain(bar: Bar) -> bool:
+    return bar.foo.item is not None and bar.foo.flag
+
+def optional(foo: Foo | None) -> int:
+    return foo.item if foo is not None and foo.item is not None else 0
+
+def in_lambda(foo: Foo) -> bool:
+    return foo.flag and (lambda: foo.flag)()
+
+def field(bar: Bar) -> int:
+    return bar.plain if bar.plain is not None else 0
+"#;
+    fs_anyhow::write(&file_path, code).unwrap();
+
+    let query = create_query();
+    let module_name = ModuleName::from_str("main");
+    let path = ModulePath::filesystem(file_path);
+    let errors = query.add_files(vec![(module_name, path.clone())]);
+    assert!(errors.is_empty(), "Unexpected errors: {errors:?}");
+
+    // A property's getter runs on every read, so each read reports it, whether the type of the
+    // read comes from the getter or from a narrowing. A field has no getter.
+    let lines: Vec<&str> = code.lines().collect();
+    let mut callees = query
+        .get_callees_with_location(module_name, path, None)
+        .unwrap();
+    callees.sort_by_key(|(range, _)| (range.start_line, range.start_col, range.end_col));
+    let getters: Vec<String> = callees
+        .iter()
+        .map(|(range, callee)| {
+            let line = range.start_line.get();
+            let read = &lines[line as usize - 1][range.start_col as usize..range.end_col as usize];
+            let class = callee.class_name.as_deref().unwrap();
+            format!("{line}: {read} -> {} on {class}", callee.target)
+        })
+        .collect();
+    assert_eq!(
+        getters,
+        [
+            "14: bar.foo -> main.Bar.foo on main.Bar",
+            "14: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "16: bar.foo -> main.Bar.foo on main.Bar",
+            "16: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "19: bar.foo -> main.Bar.foo on main.Bar",
+            "19: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "20: bar.foo -> main.Bar.foo on main.Bar",
+            "20: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "21: bar.foo -> main.Bar.foo on main.Bar",
+            "21: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "24: bar.item -> main.Foo.item on main.Bar",
+            "24: bar.item -> main.Foo.item on main.Bar",
+            "27: bar.foo -> main.Bar.foo on main.Bar",
+            "27: bar.foo.item -> main.Foo.item on main.Foo",
+            "27: bar.foo -> main.Bar.foo on main.Bar",
+            "27: bar.foo.flag -> main.Foo.flag on main.Foo",
+            "30: foo.item -> main.Foo.item on main.Foo",
+            "30: foo.item -> main.Foo.item on main.Foo",
+            "33: foo.flag -> main.Foo.flag on main.Foo",
+            "33: foo.flag -> main.Foo.flag on main.Foo",
+        ]
+    );
+}
+
+#[test]
 fn test_callees_final_stub_class_constructor_in_gather() {
     let tdir = TempDir::new().unwrap();
     let main_path = tdir.path().join("main.py");
@@ -1044,4 +1136,84 @@ fn test_is_subtype_answers_are_stable_without_loaded_files() {
             "`{lt}` against `{gt}`, cached"
         );
     }
+}
+
+// A call in a lambda default is a callee, and the expressions in the default have types.
+#[test]
+fn test_lambda_default_has_callees_and_types() {
+    let tdir = TempDir::new().unwrap();
+    let file_path = tdir.path().join("main.py");
+    let code = "def foo() -> int:\n    return 1\n\ng = lambda p=foo(): p\n";
+    fs_anyhow::write(&file_path, code).unwrap();
+
+    let query = create_query();
+    let module_name = ModuleName::from_str("main");
+    let path = ModulePath::filesystem(file_path);
+    let errors = query.add_files(vec![(module_name, path.clone())]);
+    assert!(errors.is_empty(), "Unexpected errors: {errors:?}");
+
+    let callees = query
+        .get_callees_with_location(module_name, path.clone(), None)
+        .unwrap();
+    assert!(
+        callees.iter().any(|(_, c)| c.target == "main.foo"),
+        "{callees:?}"
+    );
+
+    let types = query
+        .get_type_table_in_file_with_timing(module_name, path)
+        .unwrap()
+        .0
+        .types;
+    // `foo()` is at columns 13 to 18 of line 4.
+    assert!(
+        types.iter().any(|entry| {
+            let range = &entry.location;
+            range.start_line.get() == 4 && range.start_col == 13 && range.end_col == 18
+        }),
+        "{types:?}"
+    );
+}
+
+/// A call through the wrapper of `lru_cache` reports the function that it decorates. A wrapper that
+/// was assigned to a variable or a parameter has no such function, so the call reports the wrapper.
+#[test]
+fn test_callees_lru_cache_wrapper() {
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join("main.py");
+    fs_anyhow::write(
+        &file,
+        r#"
+from functools import _lru_cache_wrapper, lru_cache
+
+@lru_cache
+def foo(x: int) -> int: ...
+bar = lru_cache(foo)
+
+def baz(qux: _lru_cache_wrapper[int]) -> None:
+    foo(1)
+    bar(1)
+    qux(1)
+"#,
+    )
+    .unwrap();
+    let query = create_query();
+    let module = ModuleName::from_str("main");
+    let path = ModulePath::filesystem(file);
+    let errors = query.add_files(vec![(module, path.clone())]);
+    assert!(errors.is_empty(), "{errors:?}");
+    let callees = query.get_callees_with_location(module, path, None).unwrap();
+    let targets = callees
+        .iter()
+        .filter(|(range, _)| range.start_line.get() >= 9)
+        .map(|(_, callee)| callee.target.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [
+            "main.foo",
+            "functools._lru_cache_wrapper.__call__",
+            "functools._lru_cache_wrapper.__call__",
+        ]
+    );
 }

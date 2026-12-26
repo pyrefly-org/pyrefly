@@ -35,6 +35,7 @@ use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
 use crate::export::symbols::FlatSymbols;
 use crate::state::loader::FindingOrError;
+use crate::state::module_timings::TimingScope;
 use crate::state::pytest::PytestFixtureDefinition;
 use crate::state::pytest::collect_pytest_fixture_definitions;
 use crate::state::state::ModuleChanges;
@@ -92,6 +93,12 @@ pub(crate) trait LookupExport {
 
     /// Get where an export originates. Records a dependency on `name` from `module` regardless of if it exists.
     fn export_origin(&self, module: ModuleName, name: &Name) -> ExportOrigin;
+
+    /// A scope for computing a lazy calculation of the `Exports` of this lookup's module, as
+    /// `Exports` is always given the lookup of its own module. See `ModuleTimings`.
+    fn time_exports(&self) -> Option<TimingScope<'_>> {
+        None
+    }
 }
 
 /// Result of checking whether an export is `Final`, including the defining module and name
@@ -254,6 +261,18 @@ impl Exports {
         }
     }
 
+    /// The module scope has already been walked, including its implicit globals. The
+    /// binder consumes these tables but needs none of the export-only metadata.
+    pub(crate) fn definitions_for_binding(&self) -> Definitions {
+        Definitions {
+            definitions: self.definitions.definitions.clone(),
+            import_all: self.definitions.import_all.clone(),
+            final_names: self.definitions.final_names.clone(),
+            last_finally_or_class: self.definitions.last_finally_or_class,
+            ..Definitions::default()
+        }
+    }
+
     /// For a partial shape-stub file, the module beneath it.
     pub(crate) fn upstream(&self) -> Option<ModuleName> {
         self.upstream
@@ -319,6 +338,7 @@ impl Exports {
     /// What symbols will I get if I do `from <this_module> import *`?
     pub(crate) fn wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut result = SmallSet::new();
             for x in &self.definitions.dunder_all.entries {
                 match x {
@@ -571,6 +591,7 @@ impl Exports {
     /// modules it star-imports may bind differently.
     pub(crate) fn environment_wildcard(&self, lookup: &dyn LookupExport) -> Arc<SmallSet<Name>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut names = self.definitions.environment_names.clone();
             for module in &self.definitions.environment_import_all {
                 if let Some(wildcard) = lookup.get_wildcard(*module) {
@@ -700,6 +721,7 @@ impl Exports {
 
     pub(crate) fn exports(&self, lookup: &dyn LookupExport) -> Arc<SmallMap<Name, ExportLocation>> {
         let f = || {
+            let _timed = lookup.time_exports();
             let mut result: SmallMap<Name, ExportLocation> = SmallMap::new();
             for (name, definition) in self.definitions.definitions.iter_hashed() {
                 if definition.main_guard_only {

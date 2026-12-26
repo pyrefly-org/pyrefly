@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::config::ConfigFile;
+use pyrefly_config::config::SubConfig;
 use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
@@ -79,6 +80,28 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from x import B  # E: Import cycle: `main` -> `x` -> `main`
 class A: ...
+"#,
+);
+
+// An import cycle through an import in unchecked code is not reported there: the import never
+// runs under this configuration.
+testcase!(
+    test_cycle_through_import_after_return,
+    env_with(&[("x", "x.py", "import main\n")]),
+    r#"
+def f() -> None:
+    return
+    import x  # E: This code is unreachable
+"#,
+);
+
+testcase!(
+    test_cycle_through_import_in_ruled_out_suite,
+    env_with(&[("x", "x.py", "import main\n")]),
+    r#"
+import sys
+if sys.platform == "win32":
+    import x
 "#,
 );
 
@@ -404,11 +427,9 @@ fn test_module_read_only_for_imports_is_not_reported_to_subscriber() {
         None,
     );
     // Checking `a` skips the inactive import of `b`, so only reading the imports of `a` loads
-    // `b`, and the subscriber hears only of the modules that are checked.
-    assert_eq!(
-        import_cycle_errors(&state.transaction(), &[handle(&env, "a")]),
-        ["a:3:12-13: Import cycle: `a` -> `b` -> `a`"]
-    );
+    // `b`, and the subscriber hears only of the modules that are checked. The cycle runs through
+    // inactive code, which reports nothing.
+    assert!(import_cycle_errors(&state.transaction(), &[handle(&env, "a")]).is_empty());
     let b = handle(&env, "b");
     assert!(
         subscriber
@@ -485,6 +506,31 @@ fn test_cycle_through_search_path_in_site_packages() {
     assert_eq!(
         import_cycle_errors(&transaction, &[a]),
         ["a:2:8-9: Import cycle: `a` -> `b` -> `c` -> `a`"]
+    );
+}
+
+#[test]
+fn test_cycle_enabled_only_by_sub_config() {
+    let mut env = TestEnv::new();
+    env.add("a", "import b\n");
+    env.add("b", "import a\n");
+    let mut config = ConfigFile::clone(&env.config());
+    config.sub_configs.push(
+        toml::from_str::<SubConfig>("matches = \"**\"\n[errors]\nimport-cycle = \"error\"\n")
+            .unwrap(),
+    );
+    config.configure();
+    let state = State::new(
+        ConfigFinder::new_constant(ArcId::new(config)),
+        TEST_THREAD_COUNT,
+    );
+    let handles = ["a", "b"].map(|name| handle(&env, name));
+    let mut transaction = state.new_one_shot_transaction(Require::Exports);
+    transaction.set_memory(env.get_memory());
+    transaction.run(&handles, Require::Errors, None);
+    assert_eq!(
+        import_cycle_errors(&transaction, &handles),
+        ["a:1:8-9: Import cycle: `a` -> `b` -> `a`"]
     );
 }
 

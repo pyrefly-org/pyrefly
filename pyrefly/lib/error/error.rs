@@ -37,6 +37,7 @@ use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
+use pyrefly_util::assert_words;
 use pyrefly_util::display::number_thousands;
 use pyrefly_util::lined_buffer::DisplayRange;
 use pyrefly_util::lined_buffer::LineNumber;
@@ -163,6 +164,25 @@ pub struct Error {
     baseline_status: BaselineStatus,
     /// First line of the error message
     msg_header: Box<str>,
+    /// What few errors have: details, secondary annotations and quick fixes. `Some` exactly when
+    /// one of them is present, so that equal errors compare equal.
+    extras: Option<Box<ErrorExtras>>,
+    /// Whether to mark `range` with the LSP `DEPRECATED` tag, which editors render as a
+    /// strikethrough. This is only correct when `range` is the reference to the deprecated
+    /// symbol, so it is cleared for a deprecation reached through an implicit dunder call,
+    /// which is reported at the whole enclosing expression.
+    deprecated_tag: bool,
+    /// Whether the error does not depend on the code running, as a compile-time error does, though
+    /// its kind does not say so, so that it is reported in dead code too (see `depends_on_running`
+    /// in `state::errors`).
+    regardless_of_reachability: bool,
+}
+
+assert_words!(Error, 11);
+
+/// The parts of an error that most errors do not have (see `Error::extras`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+struct ErrorExtras {
     /// The rest of the error message after the first line.
     /// Note that this is formatted for pretty-printing, with two spaces at the beginning and after every newline.
     msg_details: Option<Box<str>>,
@@ -170,11 +190,6 @@ pub struct Error {
     secondary_annotations: Vec<SecondaryAnnotation>,
     /// Structured fixes used by editor and command integrations.
     quick_fixes: Vec<ErrorQuickFix>,
-    /// Whether to mark `range` with the LSP `DEPRECATED` tag, which editors render as a
-    /// strikethrough. This is only correct when `range` is the reference to the deprecated
-    /// symbol, so it is cleared for a deprecation reached through an implicit dunder call,
-    /// which is reported at the whole enclosing expression.
-    deprecated_tag: bool,
 }
 
 /// An error representation that preserves the data needed for supported CLI output formats.
@@ -318,7 +333,7 @@ impl<W: Write> ErrorRenderer<W> {
             let origin = error.path_string_with_fragment(project_root);
             self.write_header(&metadata)?;
             self.write_snippet(error.render_snippets(&origin, severity))?;
-            if let Some(details) = &error.msg_details {
+            if let Some(details) = error.msg_details() {
                 writeln!(self.writer, "{details}")?;
             }
         } else {
@@ -566,7 +581,7 @@ impl Error {
         );
         let mut nearby_annotations = Vec::new();
         let mut distant_annotations = Vec::new();
-        for ann in &self.secondary_annotations {
+        for ann in self.secondary_annotations() {
             let ann_display = self.module.display_range(ann.range);
             let ann_start = ann_display.start.line_within_file();
             let ann_end = ann_display.end.line_within_file();
@@ -662,11 +677,15 @@ impl Error {
             .start
             .line_within_cell()
             .get() as usize;
-        let primary = layout.primary.map(|range| {
-            let start = (range.start() - line_start).to_usize();
-            let end = cmp::min(start + range.len().to_usize(), source.len());
-            SerializableSpan { start, end }
-        });
+        // A name in a string annotation with escape sequences has a shifted range (see
+        // `Ast::is_exact_type_literal`), which may split a character.
+        let span = |start: usize, range: TextRange| SerializableSpan {
+            start: source.floor_char_boundary(start),
+            end: source.floor_char_boundary(start + range.len().to_usize()),
+        };
+        let primary = layout
+            .primary
+            .map(|range| span((range.start() - line_start).to_usize(), range));
         let secondary = layout
             .secondary
             .into_iter()
@@ -676,9 +695,8 @@ impl Error {
                     .start()
                     .to_usize()
                     .saturating_sub(line_start.to_usize());
-                let end = cmp::min(start + annotation.range.len().to_usize(), source.len());
-                (start <= end && end <= source.len())
-                    .then_some((SerializableSpan { start, end }, annotation.label.as_ref()))
+                (start <= source.len())
+                    .then(|| (span(start, annotation.range), annotation.label.as_ref()))
             })
             .collect();
         SnippetData {
@@ -719,10 +737,9 @@ impl Error {
         }
     }
 
-    pub(crate) fn with_severity(&self, severity: Severity) -> Self {
-        let mut res = self.clone();
-        res.severity = severity;
-        res
+    pub(crate) fn with_severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
+        self
     }
 
     pub fn severity(&self) -> Severity {
@@ -806,7 +823,6 @@ pub(crate) fn lsp_severity(severity: ShownSeverity, has_tag: bool) -> Diagnostic
     }
 }
 
-#[cfg(test)]
 pub(crate) fn print_errors(project_root: &Path, errors: &[Error]) {
     let mut buf = Vec::new();
     {
@@ -857,17 +873,18 @@ impl Error {
     ) -> Self {
         let display_range = module.display_range(range);
         let msg_header = header.into_boxed_str();
-        let msg_details = if details.is_empty() {
-            None
-        } else {
-            Some(
-                details
-                    .iter()
-                    .map(|s| format!("  {s}"))
-                    .join("\n")
-                    .into_boxed_str(),
-            )
-        };
+        let extras = (!details.is_empty()).then(|| {
+            Box::new(ErrorExtras {
+                msg_details: Some(
+                    details
+                        .iter()
+                        .map(|s| format!("  {s}"))
+                        .join("\n")
+                        .into_boxed_str(),
+                ),
+                ..Default::default()
+            })
+        });
         Self {
             module,
             range,
@@ -877,11 +894,15 @@ impl Error {
             severity: error_kind.default_severity(),
             baseline_status: BaselineStatus::NotConfigured,
             msg_header,
-            msg_details,
-            secondary_annotations: Vec::new(),
-            quick_fixes: Vec::new(),
+            extras,
             deprecated_tag: error_kind == ErrorKind::Deprecated,
+            regardless_of_reachability: false,
         }
+    }
+
+    /// The extras of this error, made when it gets its first.
+    fn extras_mut(&mut self) -> &mut ErrorExtras {
+        self.extras.get_or_insert_with(Box::default)
     }
 
     /// Keep the value's causal span separate from the diagnostic's primary highlight.
@@ -901,18 +922,33 @@ impl Error {
         self
     }
 
+    /// Report the error in dead code too. See `Error::regardless_of_reachability`.
+    pub(crate) fn regardless_of_reachability(mut self) -> Self {
+        self.regardless_of_reachability = true;
+        self
+    }
+
+    pub(crate) fn is_regardless_of_reachability(&self) -> bool {
+        self.regardless_of_reachability
+    }
+
     /// Add a secondary labeled annotation to this error. These appear as additional
     /// underlined spans with labels in the source snippet.
     pub(crate) fn with_annotation(mut self, range: TextRange, label: String) -> Self {
-        self.secondary_annotations.push(SecondaryAnnotation {
-            range,
-            label: label.into_boxed_str(),
-        });
+        self.extras_mut()
+            .secondary_annotations
+            .push(SecondaryAnnotation {
+                range,
+                label: label.into_boxed_str(),
+            });
         self
     }
 
     pub(crate) fn with_quick_fix(mut self, quick_fix: ErrorQuickFix) -> Self {
-        self.quick_fixes.push(quick_fix);
+        let quick_fixes = &mut self.extras_mut().quick_fixes;
+        // Most errors have at most one fix; a first push would otherwise reserve room for four.
+        quick_fixes.reserve_exact(1);
+        quick_fixes.push(quick_fix);
         self
     }
 
@@ -925,15 +961,16 @@ impl Error {
             || self.error_kind != other.error_kind
             || self.severity != other.severity
             || self.msg_header != other.msg_header
-            || self.msg_details != other.msg_details
-            || self.secondary_annotations != other.secondary_annotations
+            || self.msg_details() != other.msg_details()
+            || self.secondary_annotations() != other.secondary_annotations()
             || self.deprecated_tag != other.deprecated_tag
+            || self.regardless_of_reachability != other.regardless_of_reachability
         {
             return false;
         }
-        for fix in &other.quick_fixes {
-            if !self.quick_fixes.contains(fix) {
-                self.quick_fixes.push(fix.clone());
+        for fix in other.quick_fixes() {
+            if !self.quick_fixes().contains(fix) {
+                self.extras_mut().quick_fixes.push(fix.clone());
             }
         }
         true
@@ -956,11 +993,11 @@ impl Error {
     }
 
     pub(crate) fn msg_details(&self) -> Option<&str> {
-        self.msg_details.as_deref()
+        self.extras.as_ref()?.msg_details.as_deref()
     }
 
     pub(crate) fn msg(&self) -> String {
-        if let Some(details) = &self.msg_details {
+        if let Some(details) = self.msg_details() {
             format!("{}\n{}", self.msg_header, details)
         } else {
             (*self.msg_header).to_owned()
@@ -998,11 +1035,15 @@ impl Error {
 
     /// Return the secondary annotations attached to this error.
     pub(crate) fn secondary_annotations(&self) -> &[SecondaryAnnotation] {
-        &self.secondary_annotations
+        self.extras
+            .as_ref()
+            .map_or(&[], |x| x.secondary_annotations.as_slice())
     }
 
     pub(crate) fn quick_fixes(&self) -> &[ErrorQuickFix] {
-        &self.quick_fixes
+        self.extras
+            .as_ref()
+            .map_or(&[], |x| x.quick_fixes.as_slice())
     }
 }
 
@@ -1130,6 +1171,24 @@ mod tests {
                 "rendering in parallel should not change the output (verbose: {verbose})"
             );
         }
+    }
+
+    // The escape sequence shifts the range of the name after it to one that starts inside the `é`.
+    #[test]
+    fn test_render_error_whose_range_splits_a_character() {
+        let (state, handle) =
+            TestEnv::one("main", "class Aé[T]: ...\nx: \"\\x41é[ nope]\"\n").to_state();
+        let errors = state
+            .transaction()
+            .get_errors(&[handle("main")])
+            .collect_errors()
+            .ordinary;
+        let output = errors
+            .iter()
+            .map(|error| render_error(error, Path::new(""), true))
+            .collect::<String>();
+        assert!(output.contains("Could not find name `nope`"), "{output}");
+        assert!(output.contains("^"), "{output}");
     }
 
     #[test]

@@ -34,7 +34,6 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
@@ -87,7 +86,6 @@ use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
-use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
@@ -141,6 +139,7 @@ use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationStyle;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::AnnotationWithTarget;
+use crate::binding::binding::AssignToAttribute;
 use crate::binding::binding::AttrsSpecifier;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
@@ -331,7 +330,7 @@ impl AliasExpansionBudget {
         depth: usize,
     ) -> Result<(), AliasTooComplex> {
         self.spend(args.len())?;
-        let substitutions: SmallMap<_, _> = params.iter().zip(args).collect();
+        let substitutions: SmallMap<_, _> = params.iter().map(Quantified::id).zip(args).collect();
         if substitutions.is_empty() {
             return Ok(());
         }
@@ -340,7 +339,7 @@ impl AliasExpansionBudget {
         let deepest = self.charge(ty, depth)?;
         let mut result = Ok(());
         ty.subst_mut_fn(&mut |param| {
-            let arg = *substitutions.get(param)?;
+            let arg = *substitutions.get(&param.id())?;
             result = result.and_then(|()| self.charge(arg, deepest).map(|_| ()));
             result.is_ok().then(|| arg.clone())
         });
@@ -418,7 +417,7 @@ struct EnclosingLegacyTParam {
 impl EnclosingLegacyTParam {
     /// Whether a reference in a body sees the type parameter. A class body hides the type
     /// parameters of enclosing classes, but not those of enclosing functions. A function
-    /// signature behind a class body is stricter (see `solve_legacy_tparam`).
+    /// signature behind a class body is stricter (see `solve_legacy_type_params`).
     fn visible_in_body(&self) -> bool {
         !(self.of_class && self.behind_class)
     }
@@ -438,11 +437,15 @@ pub(crate) enum TypeFormContext<'a> {
     FunctionArgument,
     /// Arguments to Generic[] or Protocol[]
     GenericBase,
-    /// Parameter annotation for a function
+    /// Ordinary parameter annotation. The initializer's explicit receiver is tracked separately.
     ParameterAnnotation,
+    /// The receiver of an instance `__init__`, which can specialize the constructed type.
+    InitReceiverAnnotation,
     ParameterArgsAnnotation,
     ParameterKwargsAnnotation,
     ReturnAnnotation,
+    /// The return annotation of a marked lookup's `__class_getitem__`.
+    TypeLookupDefinition,
     /// Constraints or upper bound for type variables
     TypeVarConstraint,
     /// Default values for each kind of type variable
@@ -1183,7 +1186,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> AnnotationWithTarget {
         match binding {
             BindingAnnotation::AnnotateExpr(target, x, class_key, override_func) => {
-                let type_form_context = target.type_form_context();
+                let type_form_context = if matches!(target, AnnotationTarget::Return(name) if name == &dunder::CLASS_GETITEM)
+                    && let Some(class_key) = class_key
+                    && let Some(class) = self.get_idx(*class_key).0.as_ref()
+                    && self.has_type_lookup_marker(class)
+                {
+                    TypeFormContext::TypeLookupDefinition
+                } else {
+                    target.type_form_context()
+                };
                 // Filter repeated inherited `Any` only when both this operation and
                 // its module collect diagnostics. Binding solves use active local
                 // collectors even for silent dependencies, whose module collector
@@ -1194,6 +1205,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && matches!(
                         type_form_context,
                         TypeFormContext::ParameterAnnotation
+                            | TypeFormContext::InitReceiverAnnotation
                             | TypeFormContext::ParameterArgsAnnotation
                             | TypeFormContext::ParameterKwargsAnnotation
                             | TypeFormContext::ReturnAnnotation
@@ -1707,23 +1719,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn has_named_tuple_iter_override(&self, cls: &ClassType) -> bool {
-        if self
-            .get_metadata_for_class(cls.class_object())
-            .named_tuple_metadata()
-            .is_none()
-        {
-            return false;
+    /// Whether `cls` gets `__iter__` from a class that isn't a known builtin such as `tuple`,
+    /// `list` or the typeshed base of a `NamedTuple`. For those, the element type that the
+    /// `Iterable` base gives is the one that `__iter__` returns, so iteration doesn't call it.
+    pub(crate) fn has_iter_override(&self, cls: &ClassType) -> bool {
+        self.get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
+            .is_some_and(|iter_method| iter_method.defining_class.known().is_none())
+    }
+
+    /// The element type from calling an overridden `__iter__` with no arguments, or `None` if the
+    /// call has a hard error (e.g. a metaclass `__iter__` whose `self` is annotated `type[...]`) or
+    /// doesn't return an iterator; iteration then falls back to the `Iterable` base and
+    /// `__getitem__`. The call is not recorded for hover, and its errors are dropped, since the
+    /// iterable is not an argument the user wrote.
+    fn iterate_with_iter_override(&self, iterable: &Type, range: TextRange) -> Option<Type> {
+        let call_errors = self.error_collector();
+        let iter_ty = self.without_tracing(|| {
+            self.call_magic_dunder_method(
+                iterable,
+                &dunder::ITER,
+                range,
+                &[],
+                &[],
+                &call_errors,
+                None,
+                false,
+            )
+        })?;
+        if call_errors.len_hard() > 0 {
+            return None;
         }
-        let Some(iter_method) = self
-            .get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
-        else {
-            return false;
-        };
-        !matches!(
-            iter_method.defining_class.known(),
-            Some(KnownClass::Tuple | KnownClass::TypeshedNamedTupleFallback)
-        )
+        self.unwrap_iterator(&iter_ty)
     }
 
     /// Given an `iterable` type, determine the iteration type; this is the type
@@ -1746,6 +1772,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 |ctx| ctx(),
             )
         };
+        if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
+            && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
+            && let [_, send_ty, _] = generator.targs().as_slice()
+            && !self.is_subset_eq(&Type::None, send_ty)
+        {
+            // Iteration resumes the generator with `None`, not an explicit send value.
+            self.error(
+                errors,
+                range,
+                ErrorKind::NotIterable,
+                format!(
+                    "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
+                    self.display(iterable.clone()),
+                    self.display(send_ty.clone()),
+                ),
+            );
+        }
         match iterable {
             Type::ClassType(_) | Type::SelfType(_) | Type::ClassDef(_) | Type::Type(_)
                 if self.is_iteration_disabled(iterable) =>
@@ -1758,28 +1801,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
-                if self.has_named_tuple_iter_override(cls) =>
+                if self.has_iter_override(cls)
+                    && let Some(ty) = self.iterate_with_iter_override(iterable, range) =>
             {
-                let ty = self
-                    .call_magic_dunder_method(
-                        iterable,
-                        &dunder::ITER,
-                        range,
-                        &[],
-                        &[],
-                        errors,
-                        Some(&context),
-                        true,
-                    )
-                    .and_then(|iter_ty| self.unwrap_iterable(&iter_ty))
-                    .unwrap_or_else(|| {
-                        self.error(
-                            errors,
-                            range,
-                            ErrorKind::NotIterable,
-                            context().format(self),
-                        )
-                    });
                 vec![Iterable::OfType(ty)]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
@@ -1812,7 +1836,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if let Type::Quantified(q) = middle
                     && q.is_type_var_tuple()
                 {
-                    vec![Iterable::OfTypeVarTuple((**q).clone())]
+                    vec![Iterable::OfTypeVarTuple(q.clone())]
                 } else {
                     self.iterate(middle, range, errors, orig_context)
                 }
@@ -1858,23 +1882,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 vec![iterable]
             }
             _ => {
-                if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
-                    && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
-                    && let [_, send_ty, _] = generator.targs().as_slice()
-                    && !self.is_subset_eq(&Type::None, send_ty)
-                {
-                    // Iteration resumes the generator with `None`, not an explicit send value.
-                    self.error(
-                        errors,
-                        range,
-                        ErrorKind::NotIterable,
-                        format!(
-                            "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
-                            self.display(iterable.clone()),
-                            self.display(send_ty.clone()),
-                        ),
-                    );
-                }
                 let ty = self
                     .unwrap_iterable(iterable)
                     .or_else(|| {
@@ -2160,7 +2167,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .legacy_type_params(Some(legacy_params))
             .map(|param| (param.name().clone(), param))
             .collect::<SmallMap<_, _>>();
-        // `legacy_params` contains the tparams (built via solve_legacy_tparam) actually used in
+        // `legacy_params` contains the tparams (built via solve_legacy_type_params) actually used in
         // the alias. If we find a tparam in `tparams` but not in `legacy_tparams`, that means it's
         // declared and not used, which is pointless but legal.
         let tparams = collector
@@ -3358,10 +3365,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // ForwardToFirstUse is handled here too: the partial answer shortcut
         // lives in get_idx (before push), so by the time we reach solve_binding
         // the shortcut didn't match and we fall through to normal resolution.
-        if let Binding::Forward(fwd)
-        | Binding::PatternCapture(fwd)
-        | Binding::ForwardToFirstUse(fwd) = binding
-        {
+        let fwd = match binding {
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                Some(&checkpoint.target)
+            }
+            Binding::FieldRead { source: fwd, .. }
+            | Binding::Forward(fwd)
+            | Binding::PatternCapture(fwd)
+            | Binding::ForwardToFirstUse(fwd) => Some(fwd),
+            _ => None,
+        };
+        if let Some(fwd) = fwd {
             // An alias shares the target slot's allocation, so it can only be
             // recorded once that slot holds the answer. An answer the
             // `AnswerScope` holds instead must be copied.
@@ -3508,6 +3523,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !has_partial_types {
             return type_info;
         }
+        // Only the first use of this definition sees its partial answer, so every calculation of
+        // this key computes the raw type from the same binding and answers and records the same
+        // fact, whichever of them commits.
+        self.record_first_use_inference(self.bindings().idx_to_key(def_idx).range());
 
         // Step 3: Store partial answer that the first-use solve will read and potentially pin.
         self.store_partial_answer(def_idx, Arc::new(type_info.clone()));
@@ -3913,6 +3932,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || matches!(test.ty(), Type::Literal(lit) if lit.value == Lit::Bool(!runs_when))
     }
 
+    /// Solve the checkpoints that a checkpoint names, and the unsolved checkpoints that they name in
+    /// turn, oldest first. A checkpoint names only checkpoints made before it, so each finds those
+    /// it names solved, and solving a long chain of checkpoints takes a loop rather than a stack
+    /// frame per checkpoint. A checkpoint that the SCC being solved has already started in this
+    /// iteration counts as solved, so that each iteration visits each checkpoint once.
+    fn solve_checkpoints_first(&self, previous: &[Idx<Key>]) {
+        let unsolved = |idx: &Idx<Key>| !self.is_solved_or_started(*idx);
+        let mut pending: Vec<Idx<Key>> = previous.iter().copied().filter(unsolved).collect();
+        let mut found = SmallSet::new();
+        while let Some(idx) = pending.pop() {
+            if found.insert(idx)
+                && let Binding::FlowCheckpoint(checkpoint) = self.bindings().get(idx)
+            {
+                pending.extend(checkpoint.previous.iter().copied().filter(unsolved));
+            }
+        }
+        let mut found: Vec<Idx<Key>> = found.into_iter().collect();
+        found.sort();
+        for idx in found {
+            self.force_idx(idx);
+        }
+    }
+
     /// The binding that a read of `name` starts from, before any forwarding or flow narrowing.
     /// A merge in which every branch only narrowed the name, as after an earlier `if name:`,
     /// starts from the binding it narrowed.
@@ -3921,16 +3963,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .bindings()
             .read_target(ShortIdentifier::expr_name(name))
             .expect("a name read in a solved binding has a read");
-        loop {
-            let binding = self.bindings().get(idx);
-            idx = match binding {
-                Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => *next,
-                binding => match binding.forward_target() {
-                    Some(next) => next,
-                    None => return idx,
-                },
-            };
+        while let Some(next) = self.bindings().get(idx).before_narrowing_step() {
+            idx = next;
         }
+        idx
     }
 
     pub(crate) fn solve_expectation(
@@ -4181,7 +4217,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let closed = |gate: &SuiteGate| match &gate.condition {
                     GateCondition::ManagerSuppresses { exits } => exits
                         .iter()
-                        .all(|exit| self.exit_never_suppresses(self.get_idx(*exit).ty())),
+                        .all(|exit| self.exit_never_suppresses(self.get_idx(exit).ty())),
                     GateCondition::ExpressionReturns { result } => self.statement_diverges(*result),
                     GateCondition::SomePathReturns { last_exprs } => last_exprs
                         .iter()
@@ -4744,6 +4780,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(cls) = &class.0 {
             let class_bases = self.get_base_types_for_class(cls);
             let class_field_map = self.get_class_field_map(cls);
+            self.validate_type_lookup_class(cls, cls.range(self), errors);
             self.check_consistent_override_for_class(cls, class_bases, &class_field_map, errors);
             self.check_descriptor_inheritance(cls, class_bases, errors);
             self.check_variance_for_class(cls, errors);
@@ -4959,10 +4996,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// #3728: flag `@abstractmethod` on a method of a class that is not abstract
-    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Such a class is
-    /// directly instantiable yet carries an unimplemented method. This runs as a
-    /// class-level diagnostic (alongside the override checks), so it forces no
-    /// field resolution for importers of the class and stays lazy.
+    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Stubs
+    /// can omit the runtime metaclass, so defer to the abstract-member check
+    /// if it already treats the method as abstract. This runs as a class-level
+    /// diagnostic without forcing field resolution for importers.
     fn check_invalid_abstract_methods(
         &self,
         cls: &Class,
@@ -4982,6 +5019,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // ones) and gives the definition range to report at.
             if field.is_abstract()
                 && let Some(range) = cls_fields.field_decl_range(name)
+                && !self
+                    .get_abstract_members_for_class(cls)
+                    .unimplemented_abstract_methods()
+                    .contains(name)
             {
                 self.error(
                     errors,
@@ -5178,14 +5219,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// The class whose MRO a `super` call searches for a second argument of this type,
     /// together with how the argument relates to that class. A type variable searches
     /// its bound's MRO, while attributes found there bind to the variable itself.
-    fn super_obj_class<'t>(&'t self, ty: &'t Type) -> Option<(&'t ClassType, SuperReceiver)> {
+    fn super_obj_class(&self, ty: &Type) -> Option<(ClassType, SuperReceiver)> {
         match ty {
-            Type::ClassType(cls) => Some((cls, SuperReceiver::Exact)),
-            Type::SelfType(cls) => Some((cls, SuperReceiver::SelfType)),
+            Type::ClassType(cls) => Some((cls.clone(), SuperReceiver::Exact)),
+            Type::SelfType(cls) => Some((cls.clone(), SuperReceiver::SelfType)),
             Type::Quantified(q)
-                if let Restriction::Bound(Type::ClassType(cls)) = q.restriction(self) =>
+                if let Restriction::Bound(Type::ClassType(cls)) = &*q.restriction(self) =>
             {
-                Some((cls, SuperReceiver::TypeVar((**q).clone())))
+                Some((cls.clone(), SuperReceiver::TypeVar(q.clone())))
             }
             _ => None,
         }
@@ -5247,16 +5288,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 match obj_ty {
                     Type::Any(style) => style.propagate(),
                     Type::Quantified(q)
-                        if let Restriction::Bound(Type::Any(style)) = q.restriction(self) =>
+                        if let Restriction::Bound(Type::Any(style)) = &*q.restriction(self) =>
                     {
                         style.propagate()
                     }
                     Type::Quantified(q)
-                        if let Restriction::Bound(Type::Type(bound)) = q.restriction(self)
-                            && let Type::ClassType(obj_cls) = &**bound =>
+                        if let Restriction::Bound(Type::Type(bound)) =
+                            q.restriction(self).into_owned()
+                            && let Type::ClassType(obj_cls) = *bound =>
                     {
                         // The variable denotes a class object, but `Self` denotes its instances.
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Class(obj_cls.clone(), SuperReceiver::Exact)
                         })
                     }
@@ -5267,12 +5309,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         })
                     }
                     Type::Type(f) if let Some((obj_cls, receiver)) = self.super_obj_class(f) => {
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Class(obj_cls.clone(), receiver.clone())
                         })
                     }
                     _ if let Some((obj_cls, receiver)) = self.super_obj_class(obj_ty) => {
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Instance(obj_cls.clone(), receiver.clone())
                         })
                     }
@@ -5463,7 +5505,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     )
                 }
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => match_args,
+            Type::Any(style) if style.is_error() => match_args,
             _ => self.error_with_context(
                 errors,
                 range,
@@ -5649,8 +5691,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // checks the value against the inherited annotation.
                 let inherited_ty = class_key.and_then(|k| {
                     let cls = self.get_idx(k).0?;
-                    self.get_inherited_type_and_annotation(&cls, name)
-                        .1
+                    self.get_inherited_annotation(&cls, name)
                         .map(|annot| annot.get_type().clone())
                 });
                 let hint = inherited_ty.as_ref().map(|ty| HintRef::new(ty, None));
@@ -5717,13 +5758,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         ),
                     );
                 }
-                Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self
-                    .error_unknown_from_error(
-                        errors,
-                        name_range,
-                        expr.range(),
-                        format!("The type of `{name}`"),
-                    ),
+                Type::Any(style) if style.is_error() => self.error_unknown_from_error(
+                    errors,
+                    name_range,
+                    expr.range(),
+                    format!("The type of `{name}`"),
+                ),
                 Type::Any(AnyStyle::Explicit) => {
                     self.error_explicit_any_use(errors, name_range, format!("The type of `{name}`"))
                 }
@@ -5943,7 +5983,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let Some((q, Some(narrowed))) = param_ty.as_quantified() else {
                 continue;
             };
-            let Restriction::Constraints(constraints) = q.restriction(self) else {
+            let Restriction::Constraints(constraints) = &*q.restriction(self) else {
                 continue;
             };
             if let [c] = constraints
@@ -6102,13 +6142,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .to_owned(),
                     );
                 }
-                Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self
-                    .error_unknown_from_error(
-                        errors,
-                        range,
-                        range,
-                        "The type of the returned value",
-                    ),
+                Type::Any(style) if style.is_error() => self.error_unknown_from_error(
+                    errors,
+                    range,
+                    range,
+                    "The type of the returned value",
+                ),
                 Type::Any(AnyStyle::Explicit) => {
                     self.error_explicit_any_use(errors, range, "The type of the returned value")
                 }
@@ -7200,7 +7239,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } = self.get_idx(k)
         {
             // Validate the annotation but always preserve the special TypeVarTuple type,
-            // so that solve_legacy_tparam can recognize it downstream.
+            // so that solve_legacy_type_params can recognize it downstream.
             self.check_type(&ty, want, x.range(), errors, &|| {
                 TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
             });
@@ -7703,21 +7742,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if ks.len() == 1 {
             self.get_idx(*ks.first().unwrap()).clone()
         } else {
-            let type_infos = ks
-                .iter()
-                .filter_map(|k| {
-                    let t = self.get_idx(*k);
-                    // Filter out all `@overload`-decorated types except the one that
-                    // accumulates all signatures into a Type::Overload.
-                    if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
-                        || !t.ty().is_overload()
-                    {
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
+            let type_infos = if let Some(effects) = &phi.effects {
+                self.loop_field_answers(phi.entering, effects)
+            } else {
+                ks.iter()
+                    .filter_map(|k| {
+                        let t = self.get_idx(*k);
+                        // Filter out all `@overload`-decorated types except the one that
+                        // accumulates all signatures into a Type::Overload.
+                        if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
+                            || !t.ty().is_overload()
+                        {
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let union_types = |ts| widen_loop_tuples(self.unions(ts), self, self.heap);
             if let Some(written_facets) = phi.written_facets {
                 // Every back edge keeps the value entering the loop, so the phi narrows it.
@@ -7739,35 +7781,67 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Handle `Binding::AssignToAttribute` in binding_to_type_info.
-    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    /// A field absent on entry cannot survive a join with the zero-iteration path.
+    /// Read only the last store of each field that can survive. The ordinary bindings still
+    /// check all the stores and retain the intermediate states for reads and exceptional exits.
+    #[inline(never)]
+    fn loop_field_answers(
+        &self,
+        entering: Idx<Key>,
+        effects: &[(Name, Idx<Key>)],
+    ) -> Vec<TypeInfo> {
+        let entering = self.get_idx(entering);
+        let mut back = entering.clone();
+        for (field, key) in effects {
+            let facet = FacetKind::Attribute(field.clone());
+            if entering.has_facet(&facet) {
+                let ty = self.get_idx(*key).type_at_facet(&facet).cloned();
+                back.update_for_assignment(&Vec1::new(facet), ty);
+            }
+        }
+        vec![back, entering.clone()]
+    }
+
+    /// A store reads its actual receiver even if the loop head has already checked the RHS.
     #[inline(never)]
     fn binding_to_type_info_assign_to_attribute(
         &self,
-        attr: &ExprAttribute,
-        got: &ExprOrBinding,
-        allow_assign_to_final: bool,
+        store: &AssignToAttribute,
         errors: &ErrorCollector,
     ) -> TypeInfo {
-        // NOTE: Deterministic pinning of placeholder types based on first use relies on an
-        // invariant: if `got` is used in the binding for a class field, we must always solve
-        // that `ClassField` binding *before* analyzing `got`.
-        //
-        // This should be the case since contextual typing requires working out the class field
-        // type information first, but is difficult to see from a skim.
+        let attr = &store.attr;
+        // Resolve the field before the RHS: a class field can pin its first use here.
         let base = self.expr_infer(&attr.value, errors);
-        self.check_private_module_attribute_access(&base, &attr.attr, errors);
+        let narrowed = match store.effect {
+            Some(effect) => self
+                .get_idx(effect)
+                .type_at_facet(&FacetKind::Attribute(attr.attr.id.clone()))
+                .cloned(),
+            None => self.check_attribute_effect(&base, store, errors),
+        };
+        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), narrowed)
+    }
+
+    #[inline(never)]
+    fn check_attribute_effect(
+        &self,
+        base: &Type,
+        store: &AssignToAttribute,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let attr = &store.attr;
+        self.check_private_module_attribute_access(base, &attr.attr, errors);
         self.record_attribute_definition_index(
-            &base,
+            base,
             &attr.attr.id,
             attr.attr.range,
             AttributeReferenceKind::Textual,
         );
         let res = self.check_assign_to_attribute_and_infer_narrow(
-            &base,
+            base,
             &attr.attr.id,
-            got,
-            allow_assign_to_final,
+            &store.value,
+            store.allow_assign_to_final,
             attr.range,
             errors,
         );
@@ -7775,7 +7849,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(ty) = &res.target_type {
             self.record_type_trace(attr.range, ty);
         }
-        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), res.narrowed)
+        res.narrowed
     }
 
     /// The value of the name that a store to the facet `target`, an attribute or an item, goes
@@ -7947,7 +8021,35 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
         match update {
-            DeleteFacetUpdate::Clear(facets) => type_info.update_for_assignment(&facets, None),
+            DeleteFacetUpdate::Clear(facets) => {
+                type_info.update_for_assignment(&facets, None);
+                // `del x.attr` undoes the `HasAttr["attr"]` that `hasattr(x, "attr")` intersected
+                // into the type of `x`, and `del x.y.attr` does the same for the facet `x.y`.
+                if let FacetKind::Attribute(attr) = facets.last() {
+                    let owner = &facets[..facets.len() - 1];
+                    let owner = Vec1::try_from_vec(owner.to_vec()).ok();
+                    let owner_ty = match &owner {
+                        None => type_info.ty().clone(),
+                        Some(owner) => owner
+                            .iter()
+                            .fold(type_info.clone(), |info, facet| {
+                                info.at_facet(facet, Type::any_implicit)
+                            })
+                            .into_ty(),
+                    };
+                    let without_has_attr = self.distribute_over_union(&owner_ty, |member| {
+                        let mut member = member.clone();
+                        member.remove_has_attr(self.stdlib, &|name| name == attr);
+                        member
+                    });
+                    if without_has_attr != owner_ty {
+                        type_info = match &owner {
+                            None => type_info.with_ty(without_has_attr),
+                            Some(owner) => type_info.with_narrow(owner, without_has_attr),
+                        };
+                    }
+                }
+            }
             DeleteFacetUpdate::InvalidateIndexes(facets) => {
                 type_info.invalidate_all_indexes_for_assignment(&facets)
             }
@@ -7976,7 +8078,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // results could preserve sharing by being represented as aliases.
         self.get_idx(fwd)
             .clone()
-            .map_ty(|ty| ty.promote_shallow(self.stdlib))
+            .map_ty(|ty| ty.promote_captured_read(self.stdlib))
     }
 
     pub(crate) fn binding_to_type_info(
@@ -7985,7 +8087,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         match binding {
-            Binding::Forward(k) | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FieldRead { source: k, .. }
+            | Binding::Forward(k)
+            | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                self.get_idx(checkpoint.target).clone()
+            }
             Binding::PromoteForward(k) => self.resolve_promote_forward(*k),
             Binding::ForwardToFirstUse(k) => {
                 if let Some(def_idx) = self.def_idx_for_forward_to_first_use(*k)
@@ -8010,6 +8118,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.get_idx(key).clone()
                 }
             }
+            Binding::ClassFallback(x) => {
+                if x.unset_nodes
+                    .as_deref()
+                    .is_none_or(|nodes| self.some_unset_path_continues(nodes))
+                {
+                    let branches = [x.class, x.module].map(|value_key| BranchInfo {
+                        value_key,
+                        reach: None,
+                    });
+                    self.binding_to_type_info_phi(&JoinStyle::SimpleMerge, &branches, None)
+                } else {
+                    self.get_idx(x.class).clone()
+                }
+            }
             Binding::NameAssign(x) => {
                 // Receiver-constrained class assignments behave like
                 // annotated names: the implicit class receiver pins the
@@ -8023,12 +8145,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.binding_to_type_info_name_assign(binding, x.expr.as_ref(), errors)
                 }
             }
-            Binding::AssignToAttribute(x) => self.binding_to_type_info_assign_to_attribute(
-                &x.attr,
-                &x.value,
-                x.allow_assign_to_final,
-                errors,
-            ),
+            Binding::AttributeEffect(store, receiver) => {
+                self.attribute_effect(*store, *receiver, errors)
+            }
+            Binding::AssignToAttribute(x) => {
+                self.binding_to_type_info_assign_to_attribute(x, errors)
+            }
             Binding::AssignToSubscript(x) => {
                 self.binding_to_type_info_assign_to_subscript(&x.0, &x.1, errors)
             }
@@ -8040,6 +8162,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 TypeInfo::of_ty(self.binding_to_type(binding, errors))
             }
         }
+    }
+
+    #[inline(never)]
+    fn attribute_effect(
+        &self,
+        store: Idx<Key>,
+        receiver: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let Binding::AssignToAttribute(x) = self.bindings().get(store) else {
+            unreachable!("an attribute effect belongs to a direct attribute assignment")
+        };
+        let base = self.get_idx(receiver).ty().clone();
+        let narrowed = self.check_attribute_effect(&base, x, errors);
+        let mut result = TypeInfo::of_ty(base);
+        result.update_for_assignment(
+            &Vec1::new(FacetKind::Attribute(x.attr.attr.id.clone())),
+            narrowed,
+        );
+        result
     }
 
     fn populate_dict_literal_facets(
@@ -8516,13 +8658,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_to_type(&self, binding: &Binding, errors: &ErrorCollector) -> Type {
         match binding {
             Binding::Forward(..)
+            | Binding::FlowCheckpoint(..)
             | Binding::PatternCapture(..)
             | Binding::PromoteForward(..)
             | Binding::ForwardToFirstUse(..)
             | Binding::Phi(..)
             | Binding::LoopPhi(..)
             | Binding::Gated(..)
+            | Binding::ClassFallback(..)
             | Binding::Narrow(..)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(..)
@@ -8541,16 +8687,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::Exhaustive(x) => self.binding_to_type_exhaustive(&x.narrow_entries),
             Binding::SuppressedException(x) => {
-                let body_terminates = x.body.is_none_or(|body| self.get_idx(body).ty().is_never());
-                if body_terminates
-                    && !x
-                        .exits
-                        .iter()
-                        .any(|exit| self.exit_may_suppress(self.get_idx(*exit).ty()))
-                {
-                    self.heap.mk_never()
+                let suppressed = x
+                    .exits
+                    .iter()
+                    .any(|exit| self.exit_may_suppress(self.get_idx(exit).ty()));
+                let end_live = x.end.is_some_and(|end| !self.get_idx(end).ty().is_never());
+                let live = if x.when_suppressed {
+                    suppressed || end_live
                 } else {
+                    !suppressed || end_live
+                };
+                if live {
                     self.heap.mk_none()
+                } else {
+                    self.heap.mk_never()
                 }
             }
             Binding::BranchTest(x) => {
@@ -8679,7 +8829,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special TypeVar type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });
@@ -8701,7 +8851,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special ParamSpec type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });
@@ -9275,7 +9425,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name = IdentityIgnored(
+                    f.set_alias(
                         (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
                     );
                 }
@@ -9321,8 +9471,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
                 context,
             )),
-            Type::ArgsValue(q) => Some(self.heap.mk_args(*q)),
-            Type::KwargsValue(q) => Some(self.heap.mk_kwargs(*q)),
+            Type::ArgsValue(q) => Some(self.heap.mk_args(q)),
+            Type::KwargsValue(q) => Some(self.heap.mk_kwargs(q)),
             // Int and Tensor are already type forms.
             ty @ Type::Int(_) => Some(ty),
             ty @ Type::IntTuple(_) => Some(ty),

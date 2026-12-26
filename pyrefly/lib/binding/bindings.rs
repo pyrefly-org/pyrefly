@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::iter;
 use std::mem;
+use std::ops::ControlFlow;
 use std::slice;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -98,6 +98,7 @@ use crate::binding::binding::BranchInfo;
 use crate::binding::binding::DjangoRelationClass;
 use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::FirstUse;
+use crate::binding::binding::FlowCheckpoint;
 use crate::binding::binding::FunctionParameter;
 use crate::binding::binding::GateCondition;
 use crate::binding::binding::ImportBinding;
@@ -128,6 +129,7 @@ use crate::binding::binding::LastStmt;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::ReadEntry;
+use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::ReadKind;
 use crate::binding::binding::SuiteGate;
 use crate::binding::binding::TParamRestrictionSyntax;
@@ -149,23 +151,27 @@ use crate::binding::narrow::NarrowOps;
 use crate::binding::pytest::PytestBindingInfo;
 use crate::binding::pytest::is_pytest_fixture_function;
 use crate::binding::raises::Op;
+use crate::binding::raises::Raise;
 use crate::binding::scope::Exportable;
 use crate::binding::scope::FlowIdx;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::MutableCaptureError;
 use crate::binding::scope::NameReadInfo;
-use crate::binding::scope::ScopeTrace;
 use crate::binding::scope::Scopes;
 use crate::binding::scope::UnusedImport;
 use crate::binding::scope::UnusedParameter;
 use crate::binding::scope::UnusedVariable;
 use crate::binding::scope::fallback_builtin_modules;
 use crate::binding::scope::is_constant_name;
+use crate::binding::scope_table::BodyScope;
+use crate::binding::scope_table::BodyScopes;
+use crate::binding::scope_table::ScopeTable;
 use crate::binding::shape_comments::ShapeComments;
 use crate::binding::shape_type::ShapeDeclarations;
 use crate::binding::shape_type::TypeParameterBound;
 use crate::binding::stmt::LoopMentions;
 use crate::binding::table::TableKeyed;
+use crate::binding::use_def::submodule_imports;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
 use crate::error::style::ErrorStyle;
@@ -207,6 +213,10 @@ pub(crate) enum NameLookupResult {
         /// When this name resolves to a member of an enclosing class, the binding that an eager
         /// read finds instead. See `Bindings::class_scope_fallback`.
         class_scope_fallback: Option<Idx<Key>>,
+        /// When a class body reads its own name where the name may be unset in the class, the
+        /// module's or the builtins' binding of it, which the read has on those paths, and those
+        /// paths where termination keys decide whether they reach the read (see `ClassFallback`).
+        class_local_fallback: Option<(Idx<Key>, Option<Box<[UnsetNodeId]>>)>,
     },
     /// This name is not defined in the current scope stack.
     NotFound,
@@ -449,34 +459,79 @@ pub(crate) type BindingEntry<K> = (Index<K>, IndexMap<K, <K as Keyed>::Value>);
 /// The reads of a module's names, by the identifier read. A read's type is the answer of the key
 /// its entry points at, so the solver has nothing to solve for a read: reads are data of the
 /// bindings, not a binding table.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ReadTable {
+#[derive(Debug, Clone)]
+struct ReadTable<T = ReadEntry> {
     keys: Index<KeyRead>,
-    entries: IndexMap<KeyRead, ReadEntry>,
+    entries: Vec<T>,
+    /// Eager reads precede deferred reads in iteration, but follow them in storage
+    /// so the deferred reads can keep their indices when finalized.
+    eager_start: usize,
 }
 
-impl ReadTable {
-    fn insert(&mut self, read: ShortIdentifier, entry: ReadEntry) {
-        let idx = self.keys.insert(KeyRead(read));
-        if let Some(existing) = self.entries.insert(idx, entry) {
-            panic!("read {read:?} is already recorded as {existing:?}");
+impl<T> Default for ReadTable<T> {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
+impl<T> ReadTable<T> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            keys: Index::with_capacity(capacity),
+            entries: Vec::with_capacity(capacity),
+            eager_start: 0,
         }
     }
 
-    fn insert_overwrite(&mut self, read: ShortIdentifier, entry: ReadEntry) {
-        let idx = self.keys.insert(KeyRead(read));
-        self.entries.insert(idx, entry);
+    fn insert(&mut self, read: ShortIdentifier, entry: T) -> Option<T> {
+        let idx = self.keys.insert(KeyRead(read)).idx();
+        if let Some(existing) = self.entries.get_mut(idx) {
+            return Some(mem::replace(existing, entry));
+        }
+        self.entries.push(entry);
+        None
     }
 
-    fn get(&self, read: ShortIdentifier) -> Option<&ReadEntry> {
-        let idx = self.keys.key_to_idx_hashed(Hashed::new(&KeyRead(read)))?;
-        Some(self.entries.get_exists(idx))
+    fn get(&self, read: ShortIdentifier) -> Option<&T> {
+        let idx = self.keys.key_to_idx(&KeyRead(read))?;
+        Some(&self.entries[idx.idx()])
     }
 
-    fn iter(&self) -> impl Iterator<Item = (ShortIdentifier, &ReadEntry)> {
-        self.entries
-            .iter()
-            .map(|(idx, entry)| (self.keys.idx_to_key(idx).0, entry))
+    /// Reuse the deferred reads' index, filling the slots in order. Only the
+    /// (usually few) reads that didn't need deferral need to be indexed again.
+    fn finalize(
+        self,
+        eager: &ReadTable,
+        mut f: impl FnMut(ShortIdentifier, T) -> ReadEntry,
+    ) -> ReadTable {
+        let mut entries = Vec::with_capacity(self.entries.len() + eager.entries.len());
+        for ((_, key), value) in self.keys.items().zip(self.entries) {
+            entries.push(f(key.0, value));
+        }
+        let mut reads = ReadTable {
+            keys: self.keys,
+            eager_start: entries.len(),
+            entries,
+        };
+        for (read, entry) in eager.iter() {
+            reads.insert_unique(read, *entry);
+        }
+        reads
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ShortIdentifier, &T)> {
+        let pairs = || self.keys.items().map(|(_, key)| key.0).zip(&self.entries);
+        pairs()
+            .skip(self.eager_start)
+            .chain(pairs().take(self.eager_start))
+    }
+}
+
+impl ReadTable {
+    fn insert_unique(&mut self, read: ShortIdentifier, entry: ReadEntry) {
+        if let Some(existing) = self.insert(read, entry) {
+            panic!("read {read:?} is already recorded as {existing:?}");
+        }
     }
 }
 
@@ -490,19 +545,6 @@ table! {
 pub(crate) struct SlotEntry {
     pub(crate) name: Identifier,
     pub(crate) class_idx: Idx<KeyClass>,
-}
-
-/// The body of a class or function, from its first statement to its last. The decorators,
-/// bases, signature and type parameters of the definition lie outside it.
-#[derive(Debug)]
-pub(crate) struct BodyScope {
-    pub(crate) range: TextRange,
-    /// The class whose body this is, or `None` for a function body.
-    pub(crate) class: Option<Idx<KeyClass>>,
-    /// The legacy type parameters of the definition, if it may have any.
-    pub(crate) legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
-    /// The index of the innermost body that contains this one.
-    parent: Option<u32>,
 }
 
 /// The signature of a definition that may have legacy type parameters: the parameters, return
@@ -523,6 +565,9 @@ pub(crate) struct Bindings {
     module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
+    /// The unchecked code that the binder finds, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    unchecked: Arc<[TextRange]>,
     sys_info: SysInfo,
     table: BindingTable,
     reads: ReadTable,
@@ -535,13 +580,15 @@ pub(crate) struct Bindings {
     annotated_metadata_ranges: Vec<TextRange>,
     /// Ranges of the types that were read from docstrings, sorted and non-overlapping.
     docstring_type_ranges: Vec<TextRange>,
+    /// Ranges of the strings parsed as types whose names do not have the ranges of their source,
+    /// sorted and non-overlapping.
+    inexact_string_ranges: Vec<TextRange>,
     /// Ranges of inactive code, sorted and non-overlapping.
     inactive_ranges: Vec<TextRange>,
     /// Each entry records an `__all__` name and its range without string delimiters.
     dunder_all_entries: Vec<Identifier>,
     dunder_slots_entries: Vec<SlotEntry>,
-    scope_trace: Option<ScopeTrace>,
-    /// Names `del`eted at module scope; retained outside the LSP `scope_trace`.
+    /// Names `del`eted at module scope.
     module_deletes: SmallSet<Name>,
     /// The merges that paths on which a name is unset pass through, read by deferred
     /// initialization checks.
@@ -565,7 +612,8 @@ pub(crate) struct Bindings {
     setattr_name_literals: Vec<(Identifier, TextRange)>,
     /// See `Bindings::linked_definitions`.
     linked_definitions: SmallMap<TextRange, TextRange>,
-    promote_ranges: SmallSet<TextRange>,
+    /// See `Bindings::imported_modules`.
+    imported_modules: Vec<(ModuleName, TextRange)>,
     /// See `Bindings::is_forward_ref`.
     forward_ref_ranges: SmallSet<TextRange>,
     /// Immutable module-wide wrapping uncertainty, read as a solver dependency by `inspect.unwrap`.
@@ -578,9 +626,9 @@ pub(crate) struct Bindings {
     owned_lambda_params: SmallMap<Idx<Key>, Vec<LambdaParamId>>,
     /// Context-dependent parameter reads reached through forwards and narrowing joins.
     lambda_parameter_derived: OnceLock<FxHashMap<Idx<Key>, LambdaParamId>>,
-    /// The bodies of every class and of every function that may have legacy type parameters, in
-    /// source order (enclosing bodies before nested ones).
-    body_scopes: Vec<BodyScope>,
+    /// Every scope of the module, with the bodies of every class and of every function that may
+    /// have legacy type parameters.
+    scope_table: ScopeTable,
     /// The signatures of the definitions that use possible legacy type variables, sorted by
     /// start. Signatures never nest, so they are disjoint. Each type that an `__init__` reads
     /// from the docstring of its class is an entry of its own.
@@ -650,6 +698,8 @@ struct DeferredBoundName {
     /// Information about the usage context where the lookup occurred
     usage: Usage,
     promote: bool,
+    /// Whether the read's name is set there, for a read that checks it.
+    initialization: ReadInitialization,
 }
 
 pub(crate) struct BindingsBuilder<'a> {
@@ -660,9 +710,13 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) annotated_metadata_ranges: Vec<TextRange>,
     /// Ranges of the types that were read from docstrings.
     pub(crate) docstring_type_ranges: Vec<TextRange>,
+    /// Ranges of the strings parsed as types whose names do not have the ranges of their source.
+    pub(crate) inexact_string_ranges: Vec<TextRange>,
     /// Ranges of code that follows an exit taken only because of a test of the environment, e.g.
     /// the code after `if sys.version_info < (3, 13): return`. See `Bindings::in_inactive_code`.
     inactive_ranges: Vec<TextRange>,
+    /// Ranges of unchecked code. See `BindingsBuilder::record_unchecked`.
+    unchecked: Vec<TextRange>,
     pub(crate) lookup: &'a dyn LookupExport,
     pub(crate) sys_info: SysInfo,
     pub(crate) metadata: BindingsMetadata,
@@ -701,7 +755,13 @@ pub(crate) struct BindingsBuilder<'a> {
     /// See `Bindings::environment_names`.
     environment_names: SmallSet<Name>,
     /// Reads keyed by source occurrence and finalized in insertion order.
-    deferred_bound_names: SmallMap<ShortIdentifier, DeferredBoundName>,
+    deferred_bound_names: ReadTable<DeferredBoundName>,
+    /// A special-export query often runs just before we visit its callee. A
+    /// position past all recorded reads cannot refer to an earlier binding,
+    /// even when we bind parts of an expression out of source order.
+    last_read_start: TextSize,
+    /// Direct field loads that need only a single earlier store on a loop's back edge.
+    pub(super) loop_field_reads: SmallMap<ShortIdentifier, (Idx<Key>, Idx<Key>)>,
     /// The captures of function bodies that see the values their function can see, bound once the
     /// module is (see `BindingsBuilder::bind_deferred_captures`).
     deferred_captures: Vec<DeferredCapture>,
@@ -724,6 +784,9 @@ pub(crate) struct BindingsBuilder<'a> {
     /// clauses or its `finally` body start from, the key of the name's value at the start of the
     /// statement.
     raise_join_starts: SmallMap<Idx<Key>, Idx<Key>>,
+    /// Joins of class assignments. A branch can refer to the head of an open loop, whose
+    /// own class slot is not known until the loop closes.
+    pub(crate) class_slots: Vec<(Idx<Key>, Box<[BranchInfo]>)>,
     /// See `Bindings::first_use_join`.
     first_use_joins: SmallMap<Idx<Key>, Idx<Key>>,
     /// Yield and yield-from indices for lambdas that contain yields.
@@ -735,14 +798,16 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) setattr_name_literals: Option<Vec<(Identifier, TextRange)>>,
     /// See `Bindings::linked_definitions`; batch checking does not retain these links.
     linked_definitions: Option<SmallMap<TextRange, TextRange>>,
+    /// See `Bindings::imported_modules`; a check that keeps no reference index records none.
+    pub(crate) imported_modules: Option<Vec<(ModuleName, TextRange)>>,
     /// For each `@overload` in a chain, keyed by its name, the first declaration of each
     /// parameter name in the chain up to it. Filled only with `linked_definitions`.
     overload_chain_parameters: SmallMap<TextRange, SmallMap<Name, TextRange>>,
     /// For each class, the first declaration of each parameter name of the `__new__` and
     /// `__init__` in its body, except the receiver. Filled only with `linked_definitions`.
     constructor_parameters: SmallMap<Idx<KeyClass>, SmallMap<Name, TextRange>>,
-    /// See `BindingsInner::body_scopes`.
-    pub(crate) body_scopes: Vec<BodyScope>,
+    /// See `ScopeTable::body_scopes`.
+    pub(crate) body_scopes: BodyScopes,
     /// See `BindingsInner::signature_scopes`. Populated in binding order, sorted when finished.
     pub(crate) signature_scopes: Vec<SignatureScope>,
     /// Call bases of `class` statements, paired with their classes' definition indices.
@@ -761,7 +826,6 @@ pub(crate) struct BindingsBuilder<'a> {
     /// Defaults extracted from an adjacent `__new__.__defaults__` assignment,
     /// set by `stmts()` and consumed by namedtuple synthesis in `stmt()`.
     pub(crate) adjacent_namedtuple_defaults: Option<Vec<Expr>>,
-    pub(crate) promote_ranges: SmallSet<TextRange>,
     pub(crate) forward_ref_ranges: SmallSet<TextRange>,
     /// Lexical may-mutation summary: branches, loops, and nested bodies cannot clear it.
     pub(crate) has_functools_wrapper_mutation: bool,
@@ -791,7 +855,7 @@ fn merge_ranges(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
 }
 
 /// Whether `range` lies inside one of `ranges`, which must come from `merge_ranges`.
-fn ranges_contain(ranges: &[TextRange], range: TextRange) -> bool {
+pub(crate) fn ranges_contain(ranges: &[TextRange], range: TextRange) -> bool {
     let idx = ranges.partition_point(|r| r.start() <= range.start());
     idx > 0 && ranges[idx - 1].contains_range(range)
 }
@@ -830,6 +894,12 @@ impl Bindings {
         &self.binding_errors
     }
 
+    /// The unchecked code that the binder finds, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    pub(crate) fn unchecked(&self) -> &Arc<[TextRange]> {
+        &self.unchecked
+    }
+
     pub(crate) fn sys_info(&self) -> &SysInfo {
         &self.sys_info
     }
@@ -862,6 +932,13 @@ impl Bindings {
     /// of the AST, so IDE features that find references by scanning the AST do not see it.
     pub(crate) fn in_docstring_type(&self, range: TextRange) -> bool {
         ranges_contain(&self.docstring_type_ranges, range)
+    }
+
+    /// Whether `range` lies inside a string parsed as a type whose names do not have the ranges that
+    /// they have in the source, such as a string with an escape sequence (see
+    /// `Ast::is_exact_type_literal`). Their reads are not where the names are in the source.
+    pub(crate) fn in_inexact_string(&self, range: TextRange) -> bool {
+        ranges_contain(&self.inexact_string_ranges, range)
     }
 
     /// Look up pre-computed class fields by `ClassDefId`. Returns `None` if the module has no class
@@ -931,9 +1008,17 @@ impl Bindings {
     /// declaration of that parameter in the chain; the parameters of the `__new__` and `__init__`
     /// in one class body, because a call to the class passes its arguments to both; and the name
     /// in a `global` or `nonlocal` statement and each assignment to it, linked to the captured
-    /// definition. Retained only for IDE operations.
+    /// definition. An import, such as `import foo`, can be such an assignment and such a definition,
+    /// at the range of its key. Retained only for IDE operations.
     pub(crate) fn linked_definitions(&self) -> &SmallMap<TextRange, TextRange> {
         &self.linked_definitions
+    }
+
+    /// The module that each `import` and `from` statement names, with the range of its dotted name
+    /// there, which in a relative import has only the last components of the module's name.
+    /// Retained only for the reference index.
+    pub(crate) fn imported_modules(&self) -> &[(ModuleName, TextRange)] {
+        &self.imported_modules
     }
 
     pub(crate) fn pytest_info(&self) -> Option<&PytestBindingInfo> {
@@ -1013,16 +1098,25 @@ impl Bindings {
 
     /// The class and function bodies that contain `range`, innermost first.
     pub(crate) fn body_scopes(&self, range: TextRange) -> impl Iterator<Item = &BodyScope> {
-        let range = self.shape_declarations.annotation_range(range);
-        // Bodies are recorded in source order and nest, so the last one that starts at or before
-        // `range` is the innermost body around it, or a body nested in one of those.
-        let scopes = &self.body_scopes;
-        let last = scopes
-            .partition_point(|scope| scope.range.start() <= range.start())
-            .checked_sub(1);
-        iter::successors(last, |i| scopes[*i].parent.map(|p| p as usize))
-            .map(|i| &scopes[i])
-            .filter(move |scope| scope.range.contains_range(range))
+        self.scope_table
+            .body_scopes(self.shape_declarations.annotation_range(range))
+    }
+
+    /// The innermost class whose statement contains `range`.
+    pub(crate) fn enclosing_class_statement(&self, range: TextRange) -> Option<Idx<KeyClass>> {
+        self.scope_table.enclosing_class_statement(range)
+    }
+
+    /// The class that `class_def` defines, or `None` if the binder skipped the statement, as in the
+    /// suite of `if False:`.
+    pub(crate) fn class_of_statement(&self, class_def: &StmtClassDef) -> Option<Idx<KeyClass>> {
+        self.scope_table.class_at(class_def.range)
+    }
+
+    /// Every scope of the module, for tests.
+    #[cfg(test)]
+    pub(crate) fn scope_table(&self) -> &ScopeTable {
+        &self.scope_table
     }
 
     /// The legacy type parameters of the definition whose signature contains `range`, and
@@ -1041,18 +1135,13 @@ impl Bindings {
             .then_some((scope.legacy_tparams, scope.parameters))
     }
 
-    /// The binding that the binding at `idx` forwards to, following forwards and narrows of
-    /// nothing, with its index.
+    /// The binding that the binding at `idx` starts from before narrowing, with its index.
     pub(crate) fn original_binding(&self, mut idx: Idx<Key>) -> Option<(Idx<Key>, &Binding)> {
         let mut gas = Gas::new(100);
         loop {
             let binding = self.get(idx);
-            let next = match binding {
-                Binding::Phi(JoinStyle::NarrowOf(next), ..) => *next,
-                binding => match binding.forward_target() {
-                    Some(next) => next,
-                    None => return Some((idx, binding)),
-                },
+            let Some(next) = binding.before_narrowing_step() else {
+                return Some((idx, binding));
             };
             if gas.stop() {
                 return None;
@@ -1135,21 +1224,15 @@ impl Bindings {
     }
 
     pub(crate) fn available_definitions(&self, position: TextSize) -> SmallSet<Idx<Key>> {
-        if let Some(trace) = &self.scope_trace {
-            trace.available_definitions(&self.table, position)
-        } else {
-            SmallSet::new()
-        }
+        self.scope_table.available_definitions(position)
     }
 
     /// Whether a name in `Store` context rebinds a name that an earlier definition in the same
-    /// scope binds. Without a scope trace, no definition counts as a redefinition.
+    /// scope binds. Without traces, no definition counts as a redefinition.
     pub(crate) fn is_redefinition(&self, name: &Name, range: TextRange) -> bool {
-        self.scope_trace.as_ref().is_some_and(|trace| {
-            trace
-                .first_definition_range(name, range.start())
-                .is_some_and(|first| first != range)
-        })
+        self.scope_table
+            .first_definition_range(name, range.start())
+            .is_some_and(|first| first != range)
     }
 
     /// Whether the definition of `name` at `range` rebinds an implicit module global, like
@@ -1159,10 +1242,9 @@ impl Bindings {
         ImplicitGlobal::implicit_globals(false)
             .find(|global| global.name().as_str() == name)
             .is_some_and(|global| {
-                self.scope_trace.as_ref().is_some_and(|trace| {
-                    trace.first_definition_range(global.name(), range.start())
-                        == Some(TextRange::default())
-                })
+                self.scope_table
+                    .first_definition_range(global.name(), range.start())
+                    == Some(TextRange::default())
             })
     }
 
@@ -1214,10 +1296,6 @@ impl Bindings {
     /// Every read of a name the binder recorded, with its entry.
     pub(crate) fn reads(&self) -> impl Iterator<Item = (ShortIdentifier, &ReadEntry)> + '_ {
         self.reads.iter()
-    }
-
-    pub(crate) fn should_promote_at_range(&self, range: TextRange) -> bool {
-        self.promote_ranges.contains(&range)
     }
 
     /// Whether the string literal at `range` was parsed and bound as a forward reference, such
@@ -1380,7 +1458,7 @@ impl Bindings {
         error_style: ErrorStyle,
         enable_trace: bool,
         check_unannotated_defs: bool,
-        analyze_unannotated_for_ide: bool,
+        enable_index: bool,
         infer_return_types: InferReturnTypes,
         treat_all_caps_as_final: bool,
         infer_param_types_from_docstring: bool,
@@ -1399,12 +1477,20 @@ impl Bindings {
         } else {
             ShapeComments::default()
         };
+        // Estimate the busiest tables from the source length. On the standard library
+        // there is about one type key per 24 bytes, half as many reads and a tenth
+        // as many expectations. Bound the estimate for files dominated by literals.
+        let types = (usize::from(x.range.len()) / 24).min(8192);
+        let reads = types / 2;
+        let expectations = types / 10;
         let mut builder = BindingsBuilder {
             loop_mentions: LoopMentions::new(sys_info),
             module_info: module_info.dupe(),
             annotated_metadata_ranges: Vec::new(),
             docstring_type_ranges: Vec::new(),
+            inexact_string_ranges: Vec::new(),
             inactive_ranges: Vec::new(),
+            unchecked: Vec::new(),
             lookup,
             sys_info,
             errors,
@@ -1416,10 +1502,17 @@ impl Bindings {
             scopes: Scopes::module(x.range, enable_trace, module_info.path().is_interface()),
             track_classmethod_uses: false,
             evaluated_types: false,
-            table: Default::default(),
-            reads: Default::default(),
+            table: BindingTable {
+                types: (Index::with_capacity(types), IndexMap::with_capacity(types)),
+                expectations: (
+                    Index::with_capacity(expectations),
+                    IndexMap::with_capacity(expectations),
+                ),
+                ..Default::default()
+            },
+            reads: ReadTable::default(),
             check_unannotated_defs,
-            analyze_unannotated_for_ide,
+            analyze_unannotated_for_ide: enable_index,
             infer_return_types,
             treat_all_caps_as_final,
             infer_param_types_from_docstring,
@@ -1430,7 +1523,9 @@ impl Bindings {
             global_declarations: SmallSet::new(),
             environment_definitions: SmallMap::new(),
             environment_names: SmallSet::new(),
-            deferred_bound_names: SmallMap::new(),
+            deferred_bound_names: ReadTable::with_capacity(reads),
+            last_read_start: TextSize::default(),
+            loop_field_reads: SmallMap::new(),
             deferred_captures: Vec::new(),
             checked_reads: Vec::new(),
             bool_op_initializations: None,
@@ -1438,15 +1533,17 @@ impl Bindings {
             walrus_targets: Vec::new(),
             promoted_reads: SmallMap::new(),
             raise_join_starts: SmallMap::new(),
+            class_slots: Vec::new(),
             first_use_joins: SmallMap::new(),
             lambda_yield_keys: Vec::new(),
             owned_lambda_params: SmallMap::new(),
             next_lambda_param_id: 0,
             setattr_name_literals: enable_trace.then(Vec::new),
             linked_definitions: enable_trace.then(SmallMap::new),
+            imported_modules: enable_index.then(Vec::new),
             overload_chain_parameters: SmallMap::new(),
             constructor_parameters: SmallMap::new(),
-            body_scopes: Vec::new(),
+            body_scopes: BodyScopes::default(),
             signature_scopes: Vec::new(),
             call_base_classes: Vec::new(),
             class_field_definitions: SmallMap::new(),
@@ -1458,7 +1555,6 @@ impl Bindings {
             subsequently_initialized: SmallSet::new(),
             class_scope_fallbacks: SmallMap::new(),
             adjacent_namedtuple_defaults: None,
-            promote_ranges: SmallSet::new(),
             forward_ref_ranges: SmallSet::new(),
             has_functools_wrapper_mutation: false,
             type_checking_depth: 0,
@@ -1466,7 +1562,7 @@ impl Bindings {
             in_unreachable_suite: false,
             pending_gate: None,
         };
-        builder.init_static_scope(&x.body, true);
+        builder.init_static_scope(&x.body, Some(exports));
         if module_info.key().overlay().is_some() {
             builder.bind_overlay_imports(exports);
         }
@@ -1482,9 +1578,24 @@ impl Bindings {
         builder.inject_shadowed_implicit_builtins();
         builder.inject_nested_globals();
         builder.inject_globals();
-        builder.stmts(x.body, &NestingContext::toplevel());
+        match module_info.notebook() {
+            Some(notebook) => builder.notebook_cells(x.body, notebook.cell_offsets()),
+            None => builder.stmts(x.body, &NestingContext::toplevel()),
+        }
         assert_eq!(builder.scopes.loop_depth(), 0);
 
+        // A loop-head phi used inside its loop stands for the read. For a class field
+        // follow the corresponding join of assignments, not the module fallback.
+        for (key, mut branches) in mem::take(&mut builder.class_slots) {
+            for branch in &mut branches {
+                if let Key::Phi(pair) = builder.idx_to_key(branch.value_key)
+                    && let Some(slot) = builder.promised_idx(&Key::ClassSlot(pair.clone()))
+                {
+                    branch.value_key = slot;
+                }
+            }
+            builder.insert_binding_idx(key, Binding::Phi(JoinStyle::SimpleMerge, branches, None));
+        }
         builder.bind_deferred_captures();
         builder.process_deferred_bound_names();
         builder.report_circular_annotations();
@@ -1523,16 +1634,19 @@ impl Bindings {
             builder.record_used_imports_from_dunder_all_names(exported_names.iter());
         }
 
-        let unused_imports = builder.scopes.collect_module_unused_imports();
+        builder.mark_submodule_imports_used();
+        let unused_imports = builder.scopes.take_unused_imports();
         builder.record_unused_imports(unused_imports);
+        let shadowed_imports = builder.scopes.take_shadowed_imports();
         let labels = builder.scopes.take_labels().into_boxed_slice();
         let written_facets = builder.scopes.take_written_facets().into_boxed_slice();
-        let (scope_trace, unset_nodes) = builder.scopes.finish();
+        let scope_rows = builder.scopes.take_scope_rows();
+        let (module_scope, unset_nodes, scope_names) = builder.scopes.finish();
 
         let exported = exports.exports(lookup);
         let is_typing_extensions = module_info.name() == ModuleName::typing_extensions();
         let mut exported_names = SmallSet::new();
-        for (name, exportable) in scope_trace.exportables().into_iter_hashed() {
+        for (name, exportable) in module_scope.exportables().into_iter_hashed() {
             let binding = match exportable {
                 Exportable::Initialized(key, Some(ann)) => {
                     BindingExport::AnnotatedForward(ann, key)
@@ -1575,7 +1689,10 @@ impl Bindings {
                 );
             }
         }
-        let module_deletes = scope_trace.module_deletes().clone();
+        let scope_table = ScopeTable::new(scope_rows, builder.body_scopes, scope_names, |key| {
+            builder.table.types.0.key_to_idx(key)
+        });
+        let module_deletes = module_scope.module_deletes().clone();
         let functools_wrapper_mutation = builder.table.insert(
             Key::FunctoolsWrapperMutation(x.range),
             Binding::FunctoolsWrapperMutation(builder.has_functools_wrapper_mutation),
@@ -1593,10 +1710,14 @@ impl Bindings {
                 Some(Class::new(module_key, class, known));
         }
         builder.metadata.finish();
+        // The errors are finished below, after the use-def walk finds the unused imports among the
+        // shadowed ones.
+        let errors = builder.errors;
         let mut bindings = Self {
             module_info,
             parse_errors,
-            binding_errors: builder.errors.finish(),
+            binding_errors: ModuleDiagnostics::default(),
+            unchecked: merge_ranges(builder.unchecked).into(),
             sys_info: builder.sys_info,
             table: builder.table,
             reads: builder.reads,
@@ -1604,14 +1725,10 @@ impl Bindings {
             module_ranges,
             annotated_metadata_ranges: merge_ranges(builder.annotated_metadata_ranges),
             docstring_type_ranges: merge_ranges(builder.docstring_type_ranges),
+            inexact_string_ranges: merge_ranges(builder.inexact_string_ranges),
             inactive_ranges: merge_ranges(builder.inactive_ranges),
             dunder_all_entries,
             dunder_slots_entries: Vec::new(),
-            scope_trace: if enable_trace {
-                Some(scope_trace)
-            } else {
-                None
-            },
             module_deletes,
             unset_nodes,
             labels,
@@ -1625,10 +1742,11 @@ impl Bindings {
             pytest_info: builder.pytest_info,
             setattr_name_literals: builder.setattr_name_literals.unwrap_or_default(),
             linked_definitions: builder.linked_definitions.unwrap_or_default(),
+            imported_modules: builder.imported_modules.unwrap_or_default(),
             lambda_yield_keys: builder.lambda_yield_keys,
             owned_lambda_params: builder.owned_lambda_params,
             lambda_parameter_derived: OnceLock::new(),
-            body_scopes: builder.body_scopes,
+            scope_table,
             signature_scopes: {
                 let mut signature_scopes = builder.signature_scopes;
                 signature_scopes.sort_by_key(|scope| scope.range.start());
@@ -1641,7 +1759,6 @@ impl Bindings {
             shape_declarations: builder.shape_declarations.finish(),
             subsequently_initialized: builder.subsequently_initialized,
             class_scope_fallbacks: builder.class_scope_fallbacks,
-            promote_ranges: builder.promote_ranges,
             forward_ref_ranges: builder.forward_ref_ranges,
             functools_wrapper_mutation,
         };
@@ -1665,8 +1782,25 @@ impl Bindings {
                     .collect()
             })
             .collect();
+        let unused_shadowed_imports = bindings.unused_shadowed_imports(&shadowed_imports);
+        for import in &unused_shadowed_imports {
+            report_unused_import(&errors, import);
+        }
+        bindings.unused_imports.extend(unused_shadowed_imports);
+        bindings.binding_errors = errors.finish();
         bindings
     }
+}
+
+/// Reports `import` as possibly unused.
+fn report_unused_import(errors: &ErrorCollector, import: &UnusedImport) {
+    errors
+        .error_builder(
+            import.range,
+            ErrorKind::UnusedImport,
+            format!("Import `{}` may be unused", import.name),
+        )
+        .emit();
 }
 
 impl BindingTable {
@@ -1796,6 +1930,19 @@ fn extract_new_defaults(stmt: &Stmt, name: &str) -> Option<Vec<Expr>> {
     }
 }
 
+/// Collect the starts of the names that the `global` and `nonlocal` statements in `body` declare,
+/// including those in nested suites but not those in nested functions and classes.
+fn collect_declarations(body: &[Stmt], starts: &mut SmallSet<TextSize>) {
+    for x in body {
+        match x {
+            Stmt::Global(x) => starts.extend(x.names.iter().map(|name| name.range.start())),
+            Stmt::Nonlocal(x) => starts.extend(x.names.iter().map(|name| name.range.start())),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            _ => x.recurse(&mut |x| collect_declarations(slice::from_ref(x), starts)),
+        }
+    }
+}
+
 /// A `yield` or `yield from` used as a whole statement, with or without a value.
 ///
 /// A dead region that begins with these is how a generator that never yields is written:
@@ -1919,11 +2066,7 @@ impl<'a> BindingsBuilder<'a> {
 
     fn record_unused_imports(&mut self, unused: Vec<UnusedImport>) {
         for import in &unused {
-            self.error(
-                import.range,
-                ErrorKind::UnusedImport,
-                format!("Import `{}` may be unused", import.name),
-            );
+            report_unused_import(&self.errors, import);
         }
         self.unused_imports.extend(unused);
     }
@@ -1952,13 +2095,70 @@ impl<'a> BindingsBuilder<'a> {
             .push((range, yield_keys, yield_from_keys));
     }
 
+    /// Where `link`, the link of an import of `module` to the value of the name before it, leads
+    /// past the imports of the same module in the same suite of an `if` on the environment (see
+    /// `environment_suite`). Such an import adds nothing to the module that the later one binds the
+    /// name to: after `import os` and `import os`, a read of `os` does not need the first import,
+    /// and after `import a.b`, `import a` and `import a`, a read of `a` needs the last import and
+    /// `import a.b`, whose submodule it has. An import in a `TYPE_CHECKING` suite does not pass by
+    /// one outside it, which is the one in use at runtime, though the binder takes the suite as
+    /// running.
+    pub(crate) fn past_same_imports(
+        &self,
+        module: ModuleName,
+        mut link: Option<Idx<Key>>,
+    ) -> Option<Idx<Key>> {
+        while let Some(earlier) = link
+            && let Some(Binding::Module(earlier_module)) = self.idx_to_binding(earlier)
+            && earlier_module.0 == module
+            && self.environment_definitions.get(&earlier) == self.environment_suite.as_ref()
+        {
+            link = earlier_module.2;
+        }
+        link
+    }
+
+    /// Marks as used the imports whose submodules a used import of their module under another name
+    /// has: after `import a.b` and `import a as c`, a use of `c` uses `import a.b` too, which `c.b`
+    /// needs.
+    fn mark_submodule_imports_used(&mut self) {
+        let mut submodules = Vec::new();
+        for range in self.scopes.used_module_imports() {
+            let key = Key::Definition(ShortIdentifier::from_text_range(range));
+            if let Some(idx) = self.table.get::<Key>().0.key_to_idx(&key)
+                && let Some(Binding::Module(module)) = self.idx_to_binding(idx)
+                && let Some(earlier) = module.2
+            {
+                // The module's flow is complete, so every value that a link leads to is bound. A
+                // value that is not is passed over, and the imports before it are not marked.
+                let binding = |idx| {
+                    let binding = self.idx_to_binding(idx);
+                    debug_assert!(
+                        binding.is_some(),
+                        "a link to an earlier import leads to a value with no binding"
+                    );
+                    binding
+                };
+                let _ = submodule_imports(binding, earlier, &mut |idx| {
+                    if let Key::Import(import) = self.idx_to_key(idx) {
+                        submodules.push((import.0.clone(), import.1));
+                    }
+                    ControlFlow::Continue(())
+                });
+            }
+        }
+        for (name, range) in submodules {
+            self.scopes.mark_module_import_used_at(&name, range);
+        }
+    }
+
     fn record_used_imports_from_dunder_all_names<T>(&mut self, dunder_all_names: T)
     where
         T: Iterator<Item = &'a Name>,
     {
         for name in dunder_all_names {
             if self.scopes.has_import_name(name) {
-                self.scopes.mark_import_used(name);
+                self.scopes.mark_import_used(Hashed::new(name));
             }
         }
     }
@@ -2126,14 +2326,13 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Links `range`, an occurrence of a `global` or `nonlocal` name, to the captured definition,
     /// or to the definition that the captured definition links to, so that a link target has no
-    /// link of its own.
-    fn link_captured_definition(&mut self, range: TextRange, name: &Name) {
-        if let Some(links) = &mut self.linked_definitions
-            && let Some(captured) = self.scopes.captured_definition_range(name)
-        {
-            let target = links.get(&captured).copied().unwrap_or(captured);
-            links.insert(range, target);
-        }
+    /// link of its own. Return the immediate definition for parameter tracking.
+    fn link_captured_definition(&mut self, range: TextRange, name: &Name) -> Option<TextRange> {
+        let links = self.linked_definitions.as_mut()?;
+        let captured = self.scopes.captured_definition_range(name)?;
+        let target = links.get(&captured).copied().unwrap_or(captured);
+        links.insert(range, target);
+        Some(captured)
     }
 
     /// Record that an annotation-only declaration was subsequently initialized by a non-annotated assignment.
@@ -2294,11 +2493,11 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub(crate) fn init_static_scope(&mut self, x: &[Stmt], top_level: bool) {
-        let unreachable_locals = self.scopes.init_current_static(
+    pub(crate) fn init_static_scope(&mut self, x: &[Stmt], exports: Option<&Exports>) {
+        let (unreachable_locals, captures) = self.scopes.init_current_static(
             x,
             &self.module_info,
-            top_level,
+            exports,
             self.lookup,
             self.sys_info,
             &mut |x| {
@@ -2320,6 +2519,9 @@ impl<'a> BindingsBuilder<'a> {
                 Binding::Any(AnyStyle::Implicit),
             );
         }
+        if !captures.is_empty() {
+            self.seed_captured_variables(captures);
+        }
     }
 
     /// The range to blame when this body turns out to be dead, or `None` when there is nothing to
@@ -2334,26 +2536,49 @@ impl<'a> BindingsBuilder<'a> {
         Some(TextRange::new(first.range().start(), last.range().end()))
     }
 
-    pub(crate) fn report_unreachable_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_unreachable_body(&mut self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
-            self.error(
-                range,
-                ErrorKind::Unreachable,
-                "This code is unreachable".to_owned(),
-            );
+            self.record_unchecked(range);
+            self.label_unreachable(range);
         }
     }
 
     /// Report a body that the configuration rules out by a test of the environment. The body is
     /// not bound, so nothing in it is checked.
-    pub(crate) fn report_inactive_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_inactive_body(&mut self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
-            self.error(
-                range,
-                ErrorKind::InactiveCode,
-                "This code is inactive for the current type-checking configuration".to_owned(),
-            );
+            self.record_unchecked(range);
+            self.label_inactive(range);
         }
+    }
+
+    /// Record `range` as unchecked code: code that reports none of the errors that depend on it
+    /// running (see `depends_on_running` in `state::errors`). Unchecked code is reported with one
+    /// of two labels: unreachable code, which no configuration runs, and inactive code, which a
+    /// test of the environment rules out under the configuration being checked but which runs
+    /// under another. Some unchecked code has no label, such as the operands after one that
+    /// decides a boolean operation, which no other checker reports either.
+    pub(crate) fn record_unchecked(&mut self, range: TextRange) {
+        self.unchecked.push(range);
+    }
+
+    /// Label `range`, unchecked code that no configuration runs, as unreachable.
+    fn label_unreachable(&self, range: TextRange) {
+        self.error(
+            range,
+            ErrorKind::Unreachable,
+            "This code is unreachable".to_owned(),
+        );
+    }
+
+    /// Label `range`, unchecked code that a test of the environment rules out under the
+    /// configuration being checked, as inactive.
+    fn label_inactive(&self, range: TextRange) {
+        self.error(
+            range,
+            ErrorKind::InactiveCode,
+            "This code is inactive for the current type-checking configuration".to_owned(),
+        );
     }
 
     /// Skip a suite that the configuration rules out, without binding it. `unreachable` says
@@ -2376,12 +2601,55 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Declare the names of every `global` and `nonlocal` statement in `body`, including those in
     /// nested suites but not those in nested functions and classes, which have scopes of their own.
+    ///
+    /// CPython also checks at compile time that no assignment in the scope comes before a
+    /// declaration. The flow has the assignments before the suite, and the suite's own definitions
+    /// have the ones in it.
     fn declare_skipped_captures(&mut self, body: &[Stmt]) {
+        let mut declarations = SmallSet::new();
+        collect_declarations(body, &mut declarations);
+        if declarations.is_empty() {
+            return;
+        }
+        let definitions = Definitions::new(
+            body,
+            self.module_info.name(),
+            self.module_info.path().is_init(),
+            self.scopes.in_module_scope(),
+            self.sys_info.dupe(),
+        )
+        .definitions;
+        // The first site of a name assigns it unless it is a declaration.
+        let assigned_at = |name: &Name| {
+            definitions
+                .get(name)
+                .map(|definition| definition.first_range.start())
+                .filter(|start| !declarations.contains(start))
+        };
+        self.declare_skipped_captures_in(body, &assigned_at);
+    }
+
+    fn declare_skipped_captures_in(
+        &mut self,
+        body: &[Stmt],
+        assigned_at: &impl Fn(&Name) -> Option<TextSize>,
+    ) {
+        let declare = |this: &mut Self, name: &Identifier, kind: MutableCaptureKind| {
+            if assigned_at(&name.id).is_some_and(|start| start < name.range.start()) {
+                let error = match kind {
+                    MutableCaptureKind::Global => MutableCaptureError::AssignedBeforeGlobal,
+                    MutableCaptureKind::Nonlocal => MutableCaptureError::AssignedBeforeNonlocal,
+                };
+                this.compile_time_error(name.range, ErrorKind::UnknownName, error.message(name));
+            } else {
+                this.declare_mutable_capture(name, kind);
+            }
+        };
         for x in body {
             match x {
                 Stmt::Global(x) => {
                     for name in &x.names {
-                        self.declare_mutable_capture(name, MutableCaptureKind::Global);
+                        declare(self, name, MutableCaptureKind::Global);
                     }
                 }
                 // At module scope, `nonlocal` is a syntax error, which the syntax check reports
@@ -2390,12 +2658,51 @@ impl<'a> BindingsBuilder<'a> {
                 Stmt::Nonlocal(_) if self.scopes.in_module_scope() => {}
                 Stmt::Nonlocal(x) => {
                     for name in &x.names {
-                        self.declare_mutable_capture(name, MutableCaptureKind::Nonlocal);
+                        declare(self, name, MutableCaptureKind::Nonlocal);
                     }
                 }
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                _ => x.recurse(&mut |x| self.declare_skipped_captures(slice::from_ref(x))),
+                _ => x.recurse(&mut |x| {
+                    self.declare_skipped_captures_in(slice::from_ref(x), assigned_at)
+                }),
             }
+        }
+    }
+
+    /// Bind the statements of a notebook, whose cells start at `cell_offsets`. A cell can run
+    /// without the cells before it, so each one is a suite of its own: an exit in one ends the flow
+    /// only to the end of the cell.
+    fn notebook_cells(&mut self, body: ThinVec<Stmt>, cell_offsets: &[TextSize]) {
+        let mut cells: Vec<ThinVec<Stmt>> = Vec::new();
+        let mut next_cell = 1;
+        for x in body {
+            let starts_cell = cell_offsets
+                .get(next_cell..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|start| **start <= x.range().start())
+                .count();
+            // An assignment to the `__defaults__` of a named tuple is bound together with the
+            // definition right before it, so it stays in that cell.
+            let sets_defaults_of_last = if let Some(Stmt::Assign(last)) =
+                cells.last().and_then(|cell| cell.last())
+                && let [Expr::Name(name)] = last.targets.as_slice()
+            {
+                extract_new_defaults(&x, &name.id).is_some()
+            } else {
+                false
+            };
+            if cells.is_empty() || (starts_cell > 0 && !sets_defaults_of_last) {
+                next_cell += starts_cell;
+                cells.push(ThinVec::new());
+            }
+            cells.last_mut().expect("a cell was just started").push(x);
+        }
+        for (i, cell) in cells.into_iter().enumerate() {
+            if i > 0 {
+                self.scopes.start_notebook_cell();
+            }
+            self.stmts(cell, &NestingContext::toplevel());
         }
     }
 
@@ -2433,9 +2740,9 @@ impl<'a> BindingsBuilder<'a> {
             // believes nothing passes. Reporting it would condemn the idiom, so the gate holds
             // until the first statement that is not one; a `raise` leaves nothing for it to
             // describe, since the certain region takes over right after.
-            let is_marker = is_divergence_marker(&x, self.sys_info);
-            if !is_yield
-                && !is_marker
+            if self.pending_gate.is_some()
+                && !is_yield
+                && !is_divergence_marker(&x, self.sys_info)
                 && let Some(condition) = self.pending_gate.take()
                 && can_open_region
                 && !starts_certain_region
@@ -2489,32 +2796,40 @@ impl<'a> BindingsBuilder<'a> {
             // whole region reachable along `x`'s last statement, and binding descends into that
             // same region and walks it again for each statement nested inside, so a suite whose
             // last statement is a deep nest of compound statements is rescanned once per level.
-            let paths = (!is_expr_stmt && iter.peek().is_some())
-                .then(|| function_last_expressions(slice::from_ref(&x), self.sys_info, false))
-                .flatten()
-                // An answer the environment decided holds for this configuration only, and a
-                // suite dead under one configuration is live under another. An exhaustive
-                // `match` path is kept: its deadness comes from narrowing, which `assert_never`
-                // relies on, but that statement is a divergence marker, and the gate skips those
-                // rather than refusing the proof. An `if` chain's fall-through counts as dead
-                // code only when its test settles it.
-                .filter(|paths| {
-                    !paths.decided_by_environment
-                        && !paths.clauses.is_empty()
-                        && paths.clauses.iter().any(|c| !c.is_empty())
-                })
-                .map(|paths| {
-                    paths
-                        .clauses
-                        .into_iter()
-                        .map(|clause| {
-                            clause
-                                .into_iter()
-                                .map(|path| self.last_path(path))
-                                .collect::<Box<[_]>>()
-                        })
-                        .collect::<Box<[_]>>()
-                });
+            let paths = (matches!(
+                x,
+                Stmt::If(_)
+                    | Stmt::Match(_)
+                    | Stmt::Try(_)
+                    | Stmt::With(_)
+                    | Stmt::For(_)
+                    | Stmt::While(_)
+            ) && iter.peek().is_some())
+            .then(|| function_last_expressions(slice::from_ref(&x), self.sys_info, false))
+            .flatten()
+            // An answer the environment decided holds for this configuration only, and a
+            // suite dead under one configuration is live under another. An exhaustive
+            // `match` path is kept: its deadness comes from narrowing, which `assert_never`
+            // relies on, but that statement is a divergence marker, and the gate skips those
+            // rather than refusing the proof. An `if` chain's fall-through counts as dead
+            // code only when its test settles it.
+            .filter(|paths| {
+                !paths.decided_by_environment
+                    && !paths.clauses.is_empty()
+                    && paths.clauses.iter().any(|c| !c.is_empty())
+            })
+            .map(|paths| {
+                paths
+                    .clauses
+                    .into_iter()
+                    .map(|clause| {
+                        clause
+                            .into_iter()
+                            .map(|path| self.last_path(path))
+                            .collect::<Box<[_]>>()
+                    })
+                    .collect::<Box<[_]>>()
+            });
             self.stmt(x, parent);
             // A gate still pending was skipped by the `yield` or marker carve-out above and must
             // survive to the statement that carve-out is holding it for. Neither a `yield` nor a
@@ -2555,11 +2870,8 @@ impl<'a> BindingsBuilder<'a> {
             );
         }
         if let (Some(start), Some(end)) = (certain_start, suite_end) {
-            self.error(
-                TextRange::new(start, end),
-                ErrorKind::Unreachable,
-                "This code is unreachable".to_owned(),
-            );
+            self.record_unchecked(TextRange::new(start, end));
+            self.label_unreachable(TextRange::new(start, end));
         }
         if certain_start.is_some() {
             self.in_unreachable_suite = false;
@@ -2597,11 +2909,9 @@ impl<'a> BindingsBuilder<'a> {
     /// Recorded reads use their original bindings; an unresolved recorded read never falls
     /// back to the current scope. Reads not yet bound are resolved from the current scope.
     pub(crate) fn as_special_export(&self, e: &Expr) -> Option<SpecialExport> {
-        let mut visited_names: SmallSet<Name> = SmallSet::new();
         let mut visited_keys: SmallSet<Idx<Key>> = SmallSet::new();
         let mut resolved = SmallMap::new();
-        let special =
-            self.as_special_export_inner(e, &mut visited_names, &mut visited_keys, &mut resolved)?;
+        let special = self.as_special_export_inner(e, &mut visited_keys, &mut resolved)?;
         // A read here of a name that resolves to a builtin may see another value of the name by the
         // time it runs.
         static BUILTINS: LazyLock<ModuleName> = LazyLock::new(ModuleName::builtins);
@@ -2627,7 +2937,6 @@ impl<'a> BindingsBuilder<'a> {
     fn as_special_export_inner(
         &self,
         e: &Expr,
-        visited_names: &mut SmallSet<Name>,
         visited_keys: &mut SmallSet<Idx<Key>>,
         resolved: &mut SmallMap<Idx<Key>, SpecialExport>,
     ) -> Option<SpecialExport> {
@@ -2636,26 +2945,14 @@ impl<'a> BindingsBuilder<'a> {
                 if let Some(idx) = self.binding_idx_at_name_read(ShortIdentifier::expr_name(name)) {
                     // Recorded reads retain their original value even when the name is rebound.
                     // Binding keys, rather than symbolic names, identify cycles on this path.
-                    return self.special_export_from_binding_idx(
-                        idx,
-                        visited_names,
-                        visited_keys,
-                        resolved,
-                    );
+                    return self.special_export_from_binding_idx(idx, visited_keys, resolved);
                 }
-                if !visited_names.insert(name.id.clone()) {
-                    return None;
-                }
-                self.scopes
-                    .as_special_export(&name.id, None, self.module_info.name(), self.lookup)
-                    .or_else(|| {
-                        self.special_export_via_alias(
-                            &name.id,
-                            visited_names,
-                            visited_keys,
-                            resolved,
-                        )
-                    })
+                self.scopes.special_export_name(
+                    &name.id,
+                    self.module_info.name(),
+                    self.lookup,
+                    |idx| self.special_export_from_binding_idx(idx, visited_keys, resolved),
+                )
             }
             Expr::Attribute(ExprAttribute {
                 value, attr: name, ..
@@ -2690,12 +2987,8 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     return None;
                 }
-                self.scopes.as_special_export(
-                    &name.id,
-                    Some(&base_name.id),
-                    self.module_info.name(),
-                    self.lookup,
-                )
+                self.scopes
+                    .special_export_attribute(&base_name.id, &name.id, self.lookup)
             }
             _ => None,
         }
@@ -2724,50 +3017,15 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    fn special_export_via_alias(
-        &self,
-        name: &Name,
-        visited_names: &mut SmallSet<Name>,
-        visited_keys: &mut SmallSet<Idx<Key>>,
-        resolved: &mut SmallMap<Idx<Key>, SpecialExport>,
-    ) -> Option<SpecialExport> {
-        let (idx, style) = self.scopes.binding_idx_for_name(name)?;
-        // A loop-head phi has no binding until its loop ends.
-        let FlowIdx::Key(idx) = idx else {
-            return None;
-        };
-        match style {
-            FlowStyle::Other
-            | FlowStyle::ClassField { .. }
-            | FlowStyle::PossiblyUninitialized
-            | FlowStyle::MaybeInitialized(_)
-            | FlowStyle::Uninitialized => {
-                self.special_export_from_binding_idx(idx, visited_names, visited_keys, resolved)
-            }
-            FlowStyle::MergeableImport(_)
-            | FlowStyle::Import(..)
-            | FlowStyle::ImportAs(_)
-            | FlowStyle::FunctionDef { .. }
-            // A non-pristine `ClassDef` (a same-scope reassignment of a name
-            // originally introduced by a class definition) still binds the
-            // name to a class-shaped value, so it is not itself a
-            // special-export alias for typing constructs like `TypeVar`.
-            | FlowStyle::ClassDef { .. }
-            | FlowStyle::LoopRecursion => None,
-        }
-    }
-
+    /// Both recorded reads and aliases found in the current scope recurse through
+    /// binding keys. Since the scope stays fixed, a cycle always repeats a key.
     fn special_export_from_binding_idx(
         &self,
         mut idx: Idx<Key>,
-        visited_names: &mut SmallSet<Name>,
         visited_keys: &mut SmallSet<Idx<Key>>,
         resolved: &mut SmallMap<Idx<Key>, SpecialExport>,
     ) -> Option<SpecialExport> {
         for _ in 0..16 {
-            if !visited_keys.insert(idx) {
-                return None;
-            }
             let binding = self.idx_to_binding(idx)?;
             if let Some(parent) = self.special_export_identity_parent(binding) {
                 idx = parent;
@@ -2779,15 +3037,10 @@ impl<'a> BindingsBuilder<'a> {
                     // class-shaped name; the receiver semantics keep the
                     // visible identity, so a rebind RHS like `Optional`
                     // does not alias this name to the special export.
-                    if x.receiver_idx.is_some() {
+                    if x.receiver_idx.is_some() || !visited_keys.insert(idx) {
                         return None;
                     }
-                    return self.as_special_export_inner(
-                        &x.expr,
-                        visited_names,
-                        visited_keys,
-                        resolved,
-                    );
+                    return self.as_special_export_inner(&x.expr, visited_keys, resolved);
                 }
                 Binding::Import(x) => {
                     return self.lookup.is_special_export(x.module, &x.name);
@@ -2801,6 +3054,9 @@ impl<'a> BindingsBuilder<'a> {
                     return SpecialExport::new(name);
                 }
                 Binding::Phi(_, branches, _) => {
+                    if !visited_keys.insert(idx) {
+                        return None;
+                    }
                     // Every branch must resolve to the same special export (e.g. try/except
                     // importing Literal from typing vs typing_extensions). A branch that is
                     // not a special export means the name may be an ordinary object.
@@ -2810,12 +3066,10 @@ impl<'a> BindingsBuilder<'a> {
                             *export
                         } else {
                             // Siblings may share ancestors without forming a cycle. Each branch
-                            // inherits only the bindings and names on the current traversal path.
-                            let mut branch_names = visited_names.clone();
+                            // inherits only the bindings on the current traversal path.
                             let mut branch_keys = visited_keys.clone();
                             let export = self.special_export_from_binding_idx(
                                 branch.value_key,
-                                &mut branch_names,
                                 &mut branch_keys,
                                 resolved,
                             )?;
@@ -2844,6 +3098,15 @@ impl<'a> BindingsBuilder<'a> {
 
     pub(crate) fn error(&self, range: TextRange, kind: ErrorKind, msg: String) {
         self.errors.error_builder(range, kind, msg).emit();
+    }
+
+    /// Report an error that does not depend on the code running, such as one that CPython reports
+    /// at compile time, so that unchecked code reports it too.
+    pub(crate) fn compile_time_error(&self, range: TextRange, kind: ErrorKind, msg: String) {
+        self.errors
+            .error_builder(range, kind, msg)
+            .regardless_of_reachability()
+            .emit();
     }
 
     /// Report an error with a detail that costs something
@@ -2893,7 +3156,16 @@ impl<'a> BindingsBuilder<'a> {
                 let should_suppress =
                     matches!(kind, MutableCaptureKind::Nonlocal) && in_module_scope;
                 if !should_suppress {
-                    self.error(name.range, ErrorKind::UnknownName, error.message(name));
+                    let msg = error.message(name);
+                    // CPython checks a declaration at compile time, wherever it is, but a `global`
+                    // declaration needs no binding there.
+                    if matches!(kind, MutableCaptureKind::Global)
+                        && matches!(error, MutableCaptureError::NotFound)
+                    {
+                        self.error(name.range, ErrorKind::UnknownName, msg);
+                    } else {
+                        self.compile_time_error(name.range, ErrorKind::UnknownName, msg);
+                    }
                 }
                 Binding::Any(AnyStyle::Error)
             }
@@ -2927,27 +3199,27 @@ impl<'a> BindingsBuilder<'a> {
     /// variable and the variable is not reassigned after this function
     /// definition, we seed the nested scope from that value. If the outer scope
     /// also has an active type-guard narrow, we layer that narrow on top.
-    pub(crate) fn seed_captured_variables(&mut self) {
-        let captures = self.scopes.implicit_capture_names();
+    fn seed_captured_variables(&mut self, captures: SmallSet<Name>) {
         let inner_fn_range = self.scopes.current_scope_range();
-        for name in captures.into_iter() {
-            let hashed_name = Hashed::new(&name);
-            let name_read_info = self.look_up_name_for_read(hashed_name, &Usage::Inspection);
+        for name in captures.into_iter_hashed() {
+            let hashed_name = name.as_ref();
+            let name = name.key();
+            let name_read_info = self.scopes.lexical_read(hashed_name, &Usage::Inspection);
             // We only seed captures that resolve to an enclosing static entry (`Anywhere`), which
             // includes already-materialized builtins. A not-yet-materialized builtin
             // (`ImplicitImport`), a flow value, or a missing name are resolved when the inner
             // function actually reads the name, so there is nothing to seed here.
             // A capture of a local that never has a value is not seeded, so a read reports it.
-            if let NameReadInfo::Anywhere {
+            if let Some(NameReadInfo::Anywhere {
                 key,
                 implicit_import_module,
                 initialized: InitializationStatus::Initialized,
                 ..
-            } = name_read_info
+            }) = name_read_info
             {
                 let capture_info = self.scopes.outer_capture_info(hashed_name, inner_fn_range);
                 let idx = match capture_info.value_idx {
-                    Some(idx) => self.flow_idx_key(&name, idx),
+                    Some(idx) => self.flow_idx_key(name, idx),
                     None => {
                         // A name defined more than once, or a parameter (or other value) the
                         // enclosing scope reassigns after this function, is captured with the
@@ -2959,14 +3231,14 @@ impl<'a> BindingsBuilder<'a> {
                                     && matches!(key, Key::Definition(_))));
                         let idx = self.idx_for_promise(key);
                         if let Some(module) = implicit_import_module {
-                            self.insert_implicit_import_binding(idx, module, &name);
+                            self.insert_implicit_import_binding(idx, module, name);
                         }
                         // A builtin that the module's definitions shadow is not a value the
                         // module gives the name.
                         let seen = capture_info
                             .def_value
                             .filter(|_| deferred)
-                            .map(|value| self.flow_idx_key(&name, value))
+                            .map(|value| self.flow_idx_key(name, value))
                             .filter(|value| {
                                 !matches!(self.idx_to_key(*value), Key::Import(import) if import.1 == TextRange::default())
                             });
@@ -3000,16 +3272,16 @@ impl<'a> BindingsBuilder<'a> {
                     .map(|module| FlowStyle::Import(module, name.clone()))
                     .or_else(|| {
                         self.scopes
-                            .flow_style_for_name(&name)
+                            .flow_style_for_name(name)
                             .map(FlowStyle::assume_initialized)
                     })
                     .unwrap_or(FlowStyle::Other);
                 self.scopes.define_in_current_flow(hashed_name, idx, style);
                 if let Some(narrow_idx) = capture_info.narrow_idx
-                    && let narrow_idx = self.flow_idx_key(&name, narrow_idx)
+                    && let narrow_idx = self.flow_idx_key(name, narrow_idx)
                     && self.narrows_by_type_guards(narrow_idx)
                 {
-                    self.scopes.narrow_in_current_flow(hashed_name, narrow_idx);
+                    self.narrow_in_current_flow(hashed_name, narrow_idx);
                 }
             }
         }
@@ -3029,6 +3301,50 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
+    /// The binding of `name` that the module or the builtins hold, which a class body reads where
+    /// its own binding of the name is unset, with whether it is set there, if it may be.
+    fn module_binding_for_read(
+        &mut self,
+        name: Hashed<&Name>,
+        usage: &Usage,
+    ) -> Option<(Idx<Key>, InitializationStatus)> {
+        match self.scopes.look_up_module_name_for_read(
+            name,
+            usage,
+            self.lookup,
+            self.module_info.name(),
+        ) {
+            NameReadInfo::Flow {
+                initialized: InitializationStatus::Uninitialized,
+                ..
+            }
+            | NameReadInfo::Anywhere {
+                initialized: InitializationStatus::Uninitialized,
+                ..
+            }
+            | NameReadInfo::NotFound => None,
+            NameReadInfo::Flow {
+                idx, initialized, ..
+            } => Some((self.flow_idx_key(name.key(), idx), initialized)),
+            NameReadInfo::Anywhere {
+                key,
+                initialized,
+                implicit_import_module,
+                ..
+            } => {
+                let idx = self.idx_for_promise(key);
+                if let Some(module) = implicit_import_module {
+                    self.insert_implicit_import_binding(idx, module, name.key());
+                }
+                Some((idx, initialized))
+            }
+            NameReadInfo::ImplicitImport { module } => Some((
+                self.materialize_implicit_import(name.key(), module),
+                InitializationStatus::Initialized,
+            )),
+        }
+    }
+
     /// Look up a name in scope, marking it as used, but without first-use detection.
     ///
     /// This is the primary lookup method for deferred reads.
@@ -3039,7 +3355,38 @@ impl<'a> BindingsBuilder<'a> {
         name: Hashed<&Name>,
         usage: &mut Usage,
     ) -> NameLookupResult {
-        let name_read_info = self.look_up_name_for_read(name, usage);
+        self.lookup_name_at(name, usage, None)
+    }
+
+    /// Look up a name at the given occurrence, if this lookup is for a source expression.
+    pub(super) fn lookup_name_at(
+        &mut self,
+        name: Hashed<&Name>,
+        usage: &mut Usage,
+        occurrence: Option<TextRange>,
+    ) -> NameLookupResult {
+        // A bare deletion checks the class namespace before any fallback, even if the
+        // name has no entry there. In `del x.y` and `del x[i]`, `x` and `i` are reads.
+        let delete_slot = self.scopes.in_class_body()
+            && usage.current_idx().is_some_and(|key| {
+                matches!(self.idx_to_key(key), Key::Delete(target) if occurrence == Some(*target))
+            })
+            && !self.scopes.is_mutable_capture(name.key());
+        let name_read_info = if delete_slot {
+            self.scopes.class_slot_for_delete(name)
+        } else {
+            self.look_up_name_for_read(name, usage)
+        };
+        // Only a source read can raise. Record its incoming state before a successful
+        // read marks the name initialized. Even a definite diagnostic doesn't end the path.
+        let evaluated_types = self.evaluated_types;
+        let record_unbound = |scopes: &mut Scopes| {
+            if occurrence.is_some()
+                && (usage.checks_initialization() || (evaluated_types && !usage.is_postponed()))
+            {
+                scopes.raise_point(Op::Expression(Raise::Certain));
+            }
+        };
         match name_read_info {
             NameReadInfo::Flow {
                 idx,
@@ -3047,22 +3394,40 @@ impl<'a> BindingsBuilder<'a> {
                 initialized,
             } => {
                 // Mark as used (this must happen during traversal for unused-variable detection)
-                self.scopes.mark_parameter_used(name.key());
-                self.scopes.mark_import_used(name.key());
-                self.scopes.mark_variable_used(name.key(), value_idx);
+                self.scopes.mark_used(name, value_idx);
+                let found = idx;
                 let idx = self.flow_idx_key(name.key(), idx);
                 let value_idx = value_idx.map(|value_idx| self.flow_idx_key(name.key(), value_idx));
-                if usage.checks_initialization() && initialized != InitializationStatus::Initialized
+                let mut initialized = initialized;
+                let mut class_local_fallback = None;
+                if !delete_slot
+                    && matches!(
+                        initialized,
+                        InitializationStatus::PossiblyUninitialized
+                            | InitializationStatus::Deferred(_)
+                    )
+                    && self.scopes.class_binds(name.key())
+                    && let Some((module, status)) = self.module_binding_for_read(name, usage)
                 {
-                    // When we use a variable, we mark it as initialized
-                    // If the variable was uninitialized before, this will
-                    // prevent us from emitting errors for every subsequent usage
-                    let style = self
-                        .scopes
-                        .flow_style_for_name(name.key())
-                        .map(FlowStyle::assume_initialized)
-                        .unwrap_or(FlowStyle::Other);
-                    self.scopes.define_in_current_flow(name, idx, style);
+                    let unset_nodes = match &initialized {
+                        InitializationStatus::Deferred(nodes) => Some(nodes.clone().into()),
+                        _ => None,
+                    };
+                    class_local_fallback = Some((module, unset_nodes));
+                    if status == InitializationStatus::Initialized {
+                        initialized = status;
+                    }
+                }
+                if initialized != InitializationStatus::Initialized {
+                    record_unbound(&mut self.scopes);
+                }
+                // A successful fallback read settles future reads, not the class slot.
+                if class_local_fallback.is_none()
+                    && usage.checks_initialization()
+                    && initialized != InitializationStatus::Initialized
+                {
+                    // Count the name as initialized from here on, so that it is reported once.
+                    self.scopes.mark_initialized_after_read(name, found, idx);
                     if let Some(checked) = self.checked_reads.last_mut() {
                         checked.push((self.scopes.current_scope_range(), (*name.key()).clone()));
                     }
@@ -3073,6 +3438,7 @@ impl<'a> BindingsBuilder<'a> {
                     initialized,
                     is_module_scope: false,
                     class_scope_fallback: None,
+                    class_local_fallback,
                 }
             }
             NameReadInfo::Anywhere {
@@ -3082,14 +3448,14 @@ impl<'a> BindingsBuilder<'a> {
                 is_class_scope,
                 implicit_import_module,
             } => {
-                self.scopes.mark_parameter_used(name.key());
-                self.scopes.mark_import_used(name.key());
-                self.scopes.mark_variable_used(name.key(), None);
+                self.scopes.mark_used(name, None);
                 let idx = self.idx_for_promise(key);
                 if let Some(module) = implicit_import_module {
                     self.insert_implicit_import_binding(idx, module, name.key());
                 }
-                // NameReadInfo::Anywhere can only be Initialized or Uninitialized
+                if initialized != InitializationStatus::Initialized {
+                    record_unbound(&mut self.scopes);
+                }
                 if usage.checks_initialization()
                     && initialized == InitializationStatus::Uninitialized
                 {
@@ -3112,6 +3478,7 @@ impl<'a> BindingsBuilder<'a> {
                     initialized,
                     is_module_scope,
                     class_scope_fallback,
+                    class_local_fallback: None,
                 }
             }
             NameReadInfo::ImplicitImport { module } => {
@@ -3122,9 +3489,13 @@ impl<'a> BindingsBuilder<'a> {
                     initialized: InitializationStatus::Initialized,
                     is_module_scope: true,
                     class_scope_fallback: None,
+                    class_local_fallback: None,
                 }
             }
-            NameReadInfo::NotFound => NameLookupResult::NotFound,
+            NameReadInfo::NotFound => {
+                record_unbound(&mut self.scopes);
+                NameLookupResult::NotFound
+            }
         }
     }
 
@@ -3163,7 +3534,9 @@ impl<'a> BindingsBuilder<'a> {
         value_idx: Option<Idx<Key>>,
         usage: &Usage,
         promote: bool,
+        initialization: ReadInitialization,
     ) {
+        self.last_read_start = self.last_read_start.max(name.range().start());
         assert!(
             self.deferred_bound_names
                 .insert(
@@ -3173,6 +3546,7 @@ impl<'a> BindingsBuilder<'a> {
                         value_idx,
                         usage: usage.clone(),
                         promote,
+                        initialization,
                     },
                 )
                 .is_none(),
@@ -3183,8 +3557,11 @@ impl<'a> BindingsBuilder<'a> {
     /// Return the binding captured for an already-bound read.
     /// Static and implicit-builtin reads use their lookup binding when no flow value was recorded.
     fn binding_idx_at_name_read(&self, name: ShortIdentifier) -> Option<Idx<Key>> {
+        if name.range().start() > self.last_read_start {
+            return None;
+        }
         self.deferred_bound_names
-            .get(&name)
+            .get(name)
             .map(|read| read.value_idx.unwrap_or(read.lookup_result_idx))
     }
 
@@ -3195,14 +3572,14 @@ impl<'a> BindingsBuilder<'a> {
         name: ShortIdentifier,
     ) -> Option<(Idx<Key>, Option<Idx<Key>>)> {
         self.deferred_bound_names
-            .get(&name)
+            .get(name)
             .map(|read| (read.lookup_result_idx, read.value_idx))
     }
 
     /// Return the unnarrowed value binding captured for this exact name read.
     pub(crate) fn value_idx_at_name_read(&self, name: ShortIdentifier) -> Option<Idx<Key>> {
         self.deferred_bound_names
-            .get(&name)
+            .get(name)
             .and_then(|deferred| deferred.value_idx)
     }
 
@@ -3211,13 +3588,9 @@ impl<'a> BindingsBuilder<'a> {
     /// At this point, all phi nodes are populated, so we can correctly
     /// follow Forward chains and detect first-use opportunities.
     fn process_deferred_bound_names(&mut self) {
-        // Take the deferred bindings to avoid borrow issues
-        let deferred = std::mem::take(&mut self.deferred_bound_names);
-
-        // Process each deferred binding.
-        for (read, deferred_binding) in deferred {
-            self.finalize_bound_name(read, deferred_binding);
-        }
+        let deferred = mem::take(&mut self.deferred_bound_names);
+        let eager = mem::take(&mut self.reads);
+        self.reads = deferred.finalize(&eager, |read, value| self.finalize_bound_name(read, value));
     }
 
     /// Record the read `read`, whose value `binding` computes. A binding that only forwards to
@@ -3226,10 +3599,24 @@ impl<'a> BindingsBuilder<'a> {
     /// since promotion depends only on that key's answer. Any other binding is computed for the
     /// read alone, by the read's own `Key::ComputedRead`.
     pub(crate) fn insert_read(&mut self, read: ShortIdentifier, binding: Binding) {
-        let entry = match binding {
+        let entry = self.read_entry(read, binding, ReadInitialization::NotChecked, false);
+        self.reads.insert_unique(read, entry);
+    }
+
+    /// Compute the target of a read given the binder's initialization decision.
+    fn read_entry(
+        &mut self,
+        read: ShortIdentifier,
+        binding: Binding,
+        initialization: ReadInitialization,
+        promote: bool,
+    ) -> ReadEntry {
+        match binding {
             Binding::Forward(target) => ReadEntry {
                 target,
                 kind: ReadKind::Plain,
+                initialization,
+                promote,
             },
             Binding::PromoteForward(target) => {
                 let promoted = match self.promoted_reads.get(&target) {
@@ -3246,6 +3633,8 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: promoted,
                     kind: ReadKind::Promoted,
+                    initialization,
+                    promote,
                 }
             }
             binding => {
@@ -3257,10 +3646,11 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: self.insert_binding(Key::ComputedRead(read), binding),
                     kind,
+                    initialization,
+                    promote,
                 }
             }
-        };
-        self.reads.insert(read, entry);
+        }
     }
 
     /// Record the read `read` as a value that only it computes, replacing any earlier record of
@@ -3269,17 +3659,23 @@ impl<'a> BindingsBuilder<'a> {
         let target = self
             .table
             .insert_overwrite(Key::ComputedRead(read), binding);
-        self.reads.insert_overwrite(
+        self.reads.insert(
             read,
             ReadEntry {
                 target,
                 kind: ReadKind::Computed,
+                promote: false,
+                initialization: ReadInitialization::NotChecked,
             },
         );
     }
 
     /// Finalize a single deferred read.
-    fn finalize_bound_name(&mut self, read: ShortIdentifier, deferred: DeferredBoundName) {
+    fn finalize_bound_name(
+        &mut self,
+        read: ShortIdentifier,
+        deferred: DeferredBoundName,
+    ) -> ReadEntry {
         let read_range = read.range();
         // For a type alias value, check if the name resolves to a type
         // alias and produce a TypeAliasRef binding. This covers both
@@ -3295,19 +3691,20 @@ impl<'a> BindingsBuilder<'a> {
         ) && let Some((name, key_type_alias, tparams)) =
             self.follow_to_type_alias(deferred.lookup_result_idx)
         {
-            self.insert_read(
+            return self.read_entry(
                 read,
                 Binding::TypeAliasRef(Box::new(TypeAliasRefBinding {
                     name,
                     key_type_alias,
                     tparams,
                 })),
+                deferred.initialization,
+                deferred.promote,
             );
-            return;
         }
 
-        // Follow Forward chains to find any partial type
-        let (default_idx, partial_type_info) =
+        // Follow Forward chains to find any partial type.
+        let (chain_end_idx, partial_type_info) =
             self.follow_to_partial_type(deferred.lookup_result_idx);
 
         let (target_idx, forward_to_first_use) =
@@ -3320,25 +3717,49 @@ impl<'a> BindingsBuilder<'a> {
                     if matches!(first_use, FirstUse::Undetermined)
                         && let Some(current_idx) = deferred.usage.current_idx()
                     {
-                        self.mark_first_use(def_idx, current_idx);
+                        // Partial answers are visible in the frame that checks the RHS. The
+                        // receiver itself is still read in the original assignment's frame.
+                        let owner = match self.idx_to_binding(current_idx) {
+                            Some(Binding::AssignToAttribute(store))
+                                if let Some(effect) = store.effect
+                                    && !store.attr.value.range().contains_range(read_range) =>
+                            {
+                                effect
+                            }
+                            _ => current_idx,
+                        };
+                        self.mark_first_use(def_idx, owner);
                     }
                 }
                 // Non-pinning reads leave first_use as Undetermined so that the next
                 // semantic read can still become the first use for pinning.
                 // A partial type read forwards to the NameAssign, or to the join it reads the
                 // NameAssign through, whose definition the solver looks up.
-                if default_idx != def_idx {
-                    self.first_use_joins.insert(default_idx, def_idx);
+                if chain_end_idx != def_idx {
+                    self.first_use_joins.insert(chain_end_idx, def_idx);
                 }
-                (default_idx, true)
+                (chain_end_idx, true)
             } else {
-                (default_idx, false)
+                // A read's target is the end of its lookup's forward chain, but not past a
+                // definition: one whose binding takes its value from another key, such as a
+                // comprehension's target, is still where the name is set.
+                let mut target = deferred.lookup_result_idx;
+                while target != chain_end_idx
+                    && !matches!(self.idx_to_key(target), Key::Definition(_))
+                    && let Some(next) = self
+                        .idx_to_binding(target)
+                        .and_then(Binding::forward_target)
+                {
+                    target = next;
+                }
+                (target, false)
             };
 
         let binding = if forward_to_first_use {
             Binding::ForwardToFirstUse(target_idx)
         } else if deferred.usage.is_static()
-            && let Some(Binding::ClassDef(class_idx, decorators)) = self.idx_to_binding(target_idx)
+            && let Some(Binding::ClassDef(class_idx, decorators)) =
+                self.idx_to_binding(chain_end_idx)
             && decorators.iter().any(|decorator| {
                 self.idx_to_key(*decorator)
                     .range()
@@ -3349,7 +3770,7 @@ impl<'a> BindingsBuilder<'a> {
             Binding::ClassDef(*class_idx, Box::new([]))
         } else if deferred.promote
             && !matches!(
-                self.idx_to_binding(target_idx),
+                self.idx_to_binding(chain_end_idx),
                 Some(
                     Binding::LambdaParameter(..)
                         | Binding::StaticLambdaParameter(_)
@@ -3360,10 +3781,15 @@ impl<'a> BindingsBuilder<'a> {
             // A lambda parameter is never promoted: `Key::check_shortcut` gives a read of its
             // definition the parameter's type.
             Binding::PromoteForward(target_idx)
+        } else if !self.loop_field_reads.is_empty()
+            && let Some(&(receiver, source)) = self.loop_field_reads.get(&read)
+            && receiver == target_idx
+        {
+            Binding::FieldRead { source, receiver }
         } else {
             Binding::Forward(target_idx)
         };
-        self.insert_read(read, binding);
+        let entry = self.read_entry(read, binding, deferred.initialization, deferred.promote);
 
         if matches!(
             deferred.usage,
@@ -3376,6 +3802,7 @@ impl<'a> BindingsBuilder<'a> {
                 deferred.value_idx.unwrap_or(deferred.lookup_result_idx),
             );
         }
+        entry
     }
 
     /// Check whether a name used in annotation position, whose value is `value_idx`, resolves
@@ -3418,47 +3845,61 @@ impl<'a> BindingsBuilder<'a> {
         start_idx: Idx<Key>,
     ) -> (Idx<Key>, Option<(Idx<Key>, FirstUse)>) {
         let mut current = start_idx;
-        let mut seen = SmallSet::new();
-
+        let mut anchor = start_idx;
+        let mut steps = 0u64;
+        // The default target is the first checkpoint on the way, if any, rather than a binding past
+        // it: solving a checkpoint solves its chain's previous checkpoint first, which bounds the
+        // recursion through the chain (see `MAX_FLOW_NARROW_DEPTH`).
+        let mut checkpoint = None;
+        // A handler can read the value entering a loop through a join that the loop
+        // itself carries back to its head. All edges must share one cycle check.
+        let mut default = None;
+        let mut join = None;
         loop {
-            if seen.contains(&current) {
-                return (start_idx, None);
-            }
-            seen.insert(current);
-
             match self.idx_to_binding(current) {
                 Some(Binding::NameAssign(na)) if na.def_idx.is_some() => {
-                    return (current, Some((current, na.first_use.clone())));
+                    return (
+                        join.unwrap_or(current),
+                        Some((current, na.first_use.clone())),
+                    );
                 }
-                // The head of a loop whose back edges only wrote facets of the value entering the
-                // loop holds that value, so a read there is a use of it, as it is of a head that
-                // joins no back edge.
+                // A loop that only writes facets preserves the entering definition. Unless
+                // we find a partial type, the read still sees the head and its facet writes.
                 Some(Binding::LoopPhi(phi)) if phi.written_facets.is_some() => {
-                    return match self.follow_to_partial_type(phi.entering) {
-                        (def_idx, Some(partial)) => (def_idx, Some(partial)),
-                        (_, None) => (current, None),
-                    };
+                    default.get_or_insert(checkpoint.take().unwrap_or(current));
+                    current = phi.entering;
                 }
                 Some(binding) if let Some(target) = binding.forward_target() => {
+                    if matches!(binding, Binding::FlowCheckpoint(..)) {
+                        checkpoint.get_or_insert(current);
+                    }
                     current = target;
                 }
-                // An `except` clause or a `finally` body sees a value that its `try` statement
-                // held at its start through the join of the states where the body may raise, so
-                // a read there is a use of the value too, but it reads the join.
+                // A handler can pin a partial type through the first raise join on its path,
+                // but it must read the join, not just the definition at the start of the try.
                 Some(Binding::Phi(_, branches, _))
                     if let Some(&start) = self.raise_join_starts.get(&current)
                         && branches.iter().any(|branch| branch.value_key == start) =>
                 {
-                    return match self.follow_to_partial_type(start) {
-                        (_, Some(partial)) => (current, Some(partial)),
-                        (_, None) => (current, None),
-                    };
+                    let target = checkpoint.take().unwrap_or(current);
+                    default.get_or_insert(target);
+                    join.get_or_insert(target);
+                    current = start;
                 }
-                _ => {
-                    return (current, None);
-                }
+                _ => return (default.or(checkpoint).unwrap_or(current), None),
+            }
+            // Every edge above advances to exactly one successor. Compare with
+            // the start of intervals of doubling length so a cycle eventually
+            // fits in one interval without a visited set per read.
+            if current == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = current;
             }
         }
+        (default.unwrap_or(start_idx), None)
     }
 
     /// Follow Forward chains to find a TypeAlias binding.
@@ -3653,54 +4094,53 @@ impl<'a> BindingsBuilder<'a> {
         {
             self.parameter_definitions.insert(idx);
         }
-        // Suppress the ALL_CAPS check when a more specific check already reported
-        // on this reassignment, to avoid emitting two overlapping errors. Both
-        // checks are always run so their own diagnostics are unaffected.
-        let type_alias_reported = self.check_for_type_alias_redefinition(name, idx);
-        let imported_final_reported = self.check_for_imported_final_reassignment(name, idx);
-        if !type_alias_reported && !imported_final_reported {
-            self.check_for_all_caps_final_reassignment(name, idx);
-        }
         if let Some(suite) = self.environment_suite {
             self.environment_definitions.insert(idx, suite);
         }
         if self.linked_definitions.is_some()
-            && let Key::Definition(definition) = self.table.get::<Key>().0.idx_to_key(idx)
-            && self.scopes.is_mutable_capture(name)
+            && let key @ (Key::Definition(_) | Key::Import(_)) =
+                self.table.get::<Key>().0.idx_to_key(idx)
+            && let Some(captured) = self.link_captured_definition(key.range(), name)
+            && let Some(captured_idx) = self
+                .table
+                .get::<Key>()
+                .0
+                .key_to_idx(&Key::Definition(ShortIdentifier::from_text_range(captured)))
+            && self.parameter_definitions.contains(&captured_idx)
         {
-            self.link_captured_definition(definition.range(), name);
-            if let Some(captured) = self.scopes.captured_definition_range(name)
-                && let Some(captured_idx) = self
-                    .table
-                    .get::<Key>()
-                    .0
-                    .key_to_idx(&Key::Definition(ShortIdentifier::from_text_range(captured)))
-                && self.parameter_definitions.contains(&captured_idx)
-            {
-                self.parameter_definitions.insert(idx);
-            }
+            self.parameter_definitions.insert(idx);
         }
         // A class body stores the name in its namespace, whose `__setitem__` may raise.
         if self.scopes.in_class_body() {
             self.scopes.raise_point(Op::ClassNamespaceStore);
         }
-        let name = Hashed::new(name);
-        let write_info = self
-            .scopes
-            .define_in_current_flow(name, idx, style)
-            .unwrap_or_else(|| {
-                panic!(
-                    "Name `{name}` not found in static scope of module `{}`.",
-                    self.module_info.name(),
-                )
-            });
+        let hashed = Hashed::new(name);
+        let (write_info, previous) = self.scopes.define_in_current_flow(hashed, idx, style);
+        // Both checks inspect the same previous value. A loop head has no binding
+        // until the loop ends, but still counts for the all-caps rule.
+        if let Some((previous, assigned)) = previous {
+            let mut reported = false;
+            if let FlowIdx::Key(previous) = previous {
+                let binding = self.idx_to_binding(previous);
+                reported = self.check_for_type_alias_redefinition(name, idx, binding);
+                reported |= self.check_for_imported_final_reassignment(name, idx, binding);
+            }
+            if assigned && !reported {
+                self.check_for_all_caps_final_reassignment(name, idx);
+            }
+        }
+        let write_info = write_info.unwrap_or_else(|| {
+            panic!(
+                "Name `{name}` not found in static scope of module `{}`.",
+                self.module_info.name(),
+            )
+        });
         // A `global` declaration binds the name to the module's value of it, which is not a value
         // that the declaring body gives the name.
         if let Some(range) = write_info.anywhere_range
             && !matches!(self.idx_to_key(idx), Key::MutableCapture(_))
         {
-            self.table
-                .record_bind_in_anywhere(name.into_key().clone(), range, idx);
+            self.table.record_bind_in_anywhere(name.clone(), range, idx);
         }
         write_info.annotation
     }
@@ -3749,13 +4189,14 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Returns `true` if an error was reported for this reassignment.
-    fn check_for_type_alias_redefinition(&self, name: &Name, idx: Idx<Key>) -> bool {
-        // A loop-head phi has no binding until its loop ends.
-        let Some(FlowIdx::Key(prev_idx)) = self.scopes.current_flow_idx(name) else {
-            return false;
-        };
+    fn check_for_type_alias_redefinition(
+        &self,
+        name: &Name,
+        idx: Idx<Key>,
+        previous: Option<&Binding>,
+    ) -> bool {
         if matches!(
-            self.idx_to_binding(prev_idx),
+            previous,
             Some(Binding::TypeAlias(..) | Binding::TypeAliasRef(..))
         ) {
             self.error(
@@ -3780,12 +4221,13 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Returns `true` if an error was reported for this reassignment.
-    fn check_for_imported_final_reassignment(&self, name: &Name, idx: Idx<Key>) -> bool {
-        let prev_idx = self.scopes.current_flow_idx(name);
-        // A loop-head phi has no binding until its loop ends.
-        if let Some(FlowIdx::Key(prev_idx)) = prev_idx
-            && let Some(Binding::Import(prev)) = self.idx_to_binding(prev_idx)
-        {
+    fn check_for_imported_final_reassignment(
+        &self,
+        name: &Name,
+        idx: Idx<Key>,
+        previous: Option<&Binding>,
+    ) -> bool {
+        if let Some(Binding::Import(prev)) = previous {
             // Fast path: exact duplicate import needs no cross-module lookup.
             // This avoids forcing `Step::Exports` for repeated `from X import Y`
             // blocks common in `if TYPE_CHECKING:` and method-local imports.
@@ -3845,20 +4287,6 @@ impl<'a> BindingsBuilder<'a> {
         {
             return;
         }
-        // A prior *initialized* value must already exist for this to be a
-        // reassignment. This runs before `define_in_current_flow`, so
-        // `current_flow_style` reflects the entry from before this binding. A
-        // bare annotation (`FOO: int`) leaves an uninitialized entry whose first
-        // real assignment is not a reassignment.
-        match self.scopes.current_flow_style(name) {
-            None
-            | Some(
-                FlowStyle::Uninitialized
-                | FlowStyle::PossiblyUninitialized
-                | FlowStyle::MaybeInitialized(_),
-            ) => return,
-            Some(_) => {}
-        }
         self.error(
             self.idx_to_key(idx).range(),
             ErrorKind::BadAssignment,
@@ -3877,9 +4305,10 @@ impl<'a> BindingsBuilder<'a> {
         owner_name: TextRange,
         display_owner: Option<Name>,
     ) {
-        for (index, x) in x.type_params.iter_mut().enumerate() {
-            let name = x.name().clone();
-
+        // Python evaluates bounds, constraints and defaults lazily, so each can name every type
+        // parameter in the list, whatever their order.
+        for (index, param) in x.type_params.iter().enumerate() {
+            let name = param.name();
             // Check for shadowing of type parameters in enclosing Annotation scopes
             if self
                 .scopes
@@ -3894,7 +4323,19 @@ impl<'a> BindingsBuilder<'a> {
                     ),
                 );
             }
-
+            self.scopes.register_variable(name);
+            // A duplicate name is a syntax error, and means the first parameter of that name.
+            if !x.type_params[..index]
+                .iter()
+                .any(|x| x.name().id == name.id)
+            {
+                self.scopes.add_name_to_current_static(name);
+                let idx = self.idx_for_promise(Key::Definition(ShortIdentifier::new(name)));
+                self.bind_name(&name.id, idx, FlowStyle::Other);
+            }
+        }
+        for (index, x) in x.type_params.iter_mut().enumerate() {
+            let name = x.name().clone();
             let mut default = None;
             let mut bound = None;
             let mut constraints = None;
@@ -3966,8 +4407,6 @@ impl<'a> BindingsBuilder<'a> {
                     QuantifiedKind::TypeVarTuple
                 }
             };
-            self.scopes
-                .add_scoped_type_parameter_to_current_static(&name);
             // The bound and the default each get their own key, so that building this
             // parameter does not evaluate either of them. A parameter with neither allocates
             // no key at all, which is the common case.
@@ -4022,15 +4461,14 @@ impl<'a> BindingsBuilder<'a> {
                 anchor,
                 QuantifiedOrigin::Pep695(decl),
             );
-            self.bind_definition(
-                &name,
+            self.insert_binding(
+                Key::Definition(ShortIdentifier::new(&name)),
                 Binding::TypeParameter(Box::new(TypeParameter {
                     name: name.id.clone(),
                     identity,
                     kind,
                     owner: display_owner.clone(),
                 })),
-                FlowStyle::Other,
             );
         }
     }
@@ -4058,9 +4496,46 @@ impl<'a> BindingsBuilder<'a> {
                     Key::Narrow(Box::new((name.into_key().clone(), *op_range, use_location))),
                     Binding::Narrow(initial_idx, Box::new(op.clone()), use_location),
                 );
-                self.scopes.narrow_in_current_flow(name, narrowed_idx);
+                self.narrow_in_current_flow(name, narrowed_idx);
             }
         }
+    }
+
+    /// Paths that merge into the same entry share its checkpoint and the links to the
+    /// preceding checkpoints (see `MAX_FLOW_NARROW_DEPTH`).
+    pub(crate) fn insert_checkpoint(
+        &mut self,
+        end: Idx<Key>,
+        previous: ThinVec<Idx<Key>>,
+    ) -> Idx<Key> {
+        let key = Key::FlowCheckpoint(Box::new((end, self.idx_to_key(end).range())));
+        if let Some(idx) = self.table.get::<Key>().0.key_to_idx(&key) {
+            return idx;
+        }
+        // The walk to where a read starts before narrowing goes as far as the bindings made so far
+        // let it: it stops at a key whose binding comes later, such as the phi at the head of a
+        // loop the chain is in, where the solver continues. The checkpoints on the way record
+        // their own walks, so this walks at most one stretch of a long chain.
+        let mut before_narrowing = end;
+        while let Some(next) = self
+            .idx_to_binding(before_narrowing)
+            .and_then(Binding::before_narrowing_step)
+        {
+            before_narrowing = next;
+        }
+        self.insert_binding(
+            key,
+            Binding::FlowCheckpoint(Box::new(FlowCheckpoint {
+                target: end,
+                previous: previous.into_iter().collect(),
+                before_narrowing,
+            })),
+        )
+    }
+
+    /// A contextual lambda must be solved and published by its original owner.
+    pub(super) fn owns_lambda_parameters(&self, owner: Idx<Key>) -> bool {
+        self.owned_lambda_params.contains_key(&owner)
     }
 
     pub(crate) fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {
@@ -4259,25 +4734,8 @@ impl<'a> BindingsBuilder<'a> {
         legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
     ) {
         if let (Some(first), Some(last)) = (body.first(), body.last()) {
-            let range = first.range().cover(last.range());
-            let scopes = &self.body_scopes;
-            debug_assert!(
-                scopes
-                    .last()
-                    .is_none_or(|scope| scope.range.start() <= range.start()),
-                "bodies are recorded in source order"
-            );
-            let parent = iter::successors(scopes.len().checked_sub(1), |i| {
-                scopes[*i].parent.map(|p| p as usize)
-            })
-            .find(|i| scopes[*i].range.contains_range(range))
-            .map(|i| i as u32);
-            self.body_scopes.push(BodyScope {
-                range,
-                class,
-                legacy_tparams,
-                parent,
-            });
+            self.body_scopes
+                .push(first.range().cover(last.range()), class, legacy_tparams);
         }
     }
 
@@ -4396,6 +4854,39 @@ impl BindingsBuilder<'_> {
             ShortIdentifier::new(&def.name),
             class_key,
         );
+    }
+}
+
+#[cfg(test)]
+mod read_table_tests {
+    use super::*;
+
+    #[test]
+    fn eager_reads_iterate_first_after_finalization() {
+        let read = |i: u32| ShortIdentifier::from_text_range(TextRange::empty(i.into()));
+        let entry = |i| ReadEntry {
+            target: Idx::new(i),
+            kind: ReadKind::Plain,
+            initialization: ReadInitialization::Set,
+            promote: false,
+        };
+        let mut deferred = ReadTable::default();
+        let mut eager = ReadTable::default();
+        deferred.insert(read(0), 0);
+        eager.insert_unique(read(1), entry(1));
+        deferred.insert(read(2), 2);
+        eager.insert_unique(read(3), entry(3));
+        assert_eq!(eager.insert(read(1), entry(4)).unwrap().target.idx(), 1);
+        let reads = deferred.finalize(&eager, |_, i| entry(i));
+        assert!(reads.iter().map(|(k, v)| (k, v.target.idx())).eq([
+            (read(1), 4),
+            (read(3), 3),
+            (read(0), 0),
+            (read(2), 2),
+        ]));
+        assert_eq!(reads.get(read(1)).unwrap().target.idx(), 4);
+        assert_eq!(reads.get(read(2)).unwrap().target.idx(), 2);
+        assert!(reads.get(read(4)).is_none());
     }
 }
 

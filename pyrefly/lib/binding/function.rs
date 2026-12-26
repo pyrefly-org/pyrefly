@@ -70,7 +70,6 @@ use crate::binding::binding::IsAsync;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
-use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyUndecoratedFunction;
@@ -95,12 +94,13 @@ use crate::binding::scope::FlowStyle;
 use crate::binding::scope::InstanceAttribute;
 use crate::binding::scope::MethodAttribute;
 use crate::binding::scope::NameReadInfo;
-use crate::binding::scope::Scope;
 use crate::binding::scope::UnusedParameter;
 use crate::binding::scope::UnusedVariable;
 use crate::binding::scope::YieldsAndReturns;
+use crate::binding::shape_type::ShapeDeclarationOwner;
 use crate::export::special::SpecialExport;
 
+#[derive(Default)]
 struct Decorators {
     has_no_type_check: bool,
     is_overload: bool,
@@ -108,8 +108,9 @@ struct Decorators {
     is_override: bool,
     is_classmethod: bool,
     is_staticmethod: bool,
+    is_type_shape_dsl: bool,
+    may_declare_shapes: bool,
     decorator_kind: FunctionDecorators,
-    decorators: Box<[Idx<KeyDecorator>]>,
 }
 
 struct SuperMethodCallFinder<'a> {
@@ -625,16 +626,30 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
     ) {
+        let has_positional = !x.posonlyargs.is_empty() || !x.args.is_empty();
         let mut self_name = None;
         for x in x.iter_non_variadic_params() {
-            if has_receiver && self_name.is_none() {
+            let is_first = has_receiver && self_name.is_none();
+            if is_first {
                 self_name = Some(x.parameter.name.clone());
             }
+            let name = x.parameter.name.id.clone();
+            let target = if is_first
+                && has_positional
+                && is_sync_init
+                && method_self_kind == MethodSelfKind::Instance
+                && x.parameter.annotation.is_some()
+            {
+                AnnotationTarget::InitReceiver(name)
+            } else {
+                AnnotationTarget::Param(name)
+            };
             self.bind_function_param(
-                AnnotationTarget::Param(x.parameter.name.id.clone()),
+                target,
                 &x.parameter,
                 undecorated_idx,
                 class_key,
@@ -785,8 +800,8 @@ impl<'a> BindingsBuilder<'a> {
         func_name: &Identifier,
         class_key: Option<Idx<KeyClass>>,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
+        evaluation: Evaluation,
     ) -> (TextRange, Idx<KeyAnnotation>) {
-        let evaluation = self.annotation_evaluation();
         self.with_evaluated_types(|this| this.ensure_type(&mut x, evaluation));
         (
             x.range(),
@@ -811,6 +826,7 @@ impl<'a> BindingsBuilder<'a> {
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         parent: &NestingContext,
         def_index: FuncDefIndex,
+        evaluation: Evaluation,
         ignore_annotations: bool,
     ) -> (
         Option<(TextRange, Idx<KeyAnnotation>)>,
@@ -845,7 +861,6 @@ impl<'a> BindingsBuilder<'a> {
         let mut parameter_annotations = Vec::new();
         for (param, _) in Ast::parameters_iter_mut(&mut x.parameters) {
             if !ignore_annotations && let Some(annotation) = param.annotation.as_deref_mut() {
-                let evaluation = self.annotation_evaluation();
                 self.with_evaluated_types(|this| this.ensure_type(annotation, evaluation));
                 // `bind_function_param` binds the annotation under this key.
                 parameter_annotations.push(
@@ -864,7 +879,15 @@ impl<'a> BindingsBuilder<'a> {
 
         let return_ann_with_range = mem::take(&mut x.returns)
             .filter(|_| !ignore_annotations)
-            .map(|e| self.to_return_annotation_with_range(*e, func_name, class_key, override_func));
+            .map(|e| {
+                self.to_return_annotation_with_range(
+                    *e,
+                    func_name,
+                    class_key,
+                    override_func,
+                    evaluation,
+                )
+            });
 
         // Only a function with annotations can have legacy type parameters. Solving resolves
         // them in the signature and the body from its key. A body without them needs no entry,
@@ -928,6 +951,7 @@ impl<'a> BindingsBuilder<'a> {
         &mut self,
         parameters: &mut Box<Parameters>,
         body: ThinVec<Stmt>,
+        body_kind: BodyKind,
         range: TextRange,
         func_name: &Identifier,
         parent: &NestingContext,
@@ -935,6 +959,7 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
     ) -> (
         YieldsAndReturns,
@@ -950,11 +975,15 @@ impl<'a> BindingsBuilder<'a> {
             class_key,
             method_self_kind,
             has_receiver,
+            is_sync_init,
             override_func,
             false,
         );
-        self.init_static_scope(&body, false);
-        self.seed_captured_variables();
+        // A docstring, `pass`, and `...` cannot define or capture names. The parameter
+        // bindings already describe the entire static scope of such a body.
+        if !matches!(body_kind, BodyKind::Trivial | BodyKind::Ellipsis) {
+            self.init_static_scope(&body, None);
+        }
         if class_key.is_some() && !self.scopes.current_static_contains(&dunder::CLASS) {
             let class_object_idx = self.scopes.enclosing_class_object_idx().unwrap();
             self.bind_dunder_class(range, Some(class_object_idx));
@@ -991,6 +1020,7 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
     ) -> Option<SelfAssignments> {
@@ -1003,6 +1033,7 @@ impl<'a> BindingsBuilder<'a> {
             class_key,
             method_self_kind,
             has_receiver,
+            is_sync_init,
             override_func,
             ignore_annotations,
         );
@@ -1020,8 +1051,26 @@ impl<'a> BindingsBuilder<'a> {
     /// This function must not be called unless the function body statements will be bound;
     /// it relies on that binding to ensure we don't have a dangling `Idx<Key>` (which could lead
     /// to a panic).
-    fn implicit_return(&mut self, body: &[Stmt], func_name: &Identifier) -> Idx<Key> {
-        let last_exprs = function_last_expressions(body, self.sys_info, false).map(|x| {
+    fn implicit_return(
+        &mut self,
+        body: &[Stmt],
+        func_name: &Identifier,
+        validate: bool,
+    ) -> (Idx<Key>, bool) {
+        let paths = function_last_expressions(body, self.sys_info, false);
+        // Treating exits as fall-through can only remove empty clauses, never create one.
+        // A direct exit cannot prove divergence in that second walk either.
+        let diverges_without_exit = validate
+            && !matches!(
+                body.last(),
+                Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Assert(_))
+            )
+            && paths
+                .as_ref()
+                .is_some_and(|p| p.clauses.iter().any(Vec::is_empty))
+            && function_last_expressions(body, self.sys_info, true)
+                .is_some_and(|p| !p.decided_by_environment && p.clauses.iter().any(Vec::is_empty));
+        let last_exprs = paths.map(|x| {
             x.clauses
                 .into_map(|clause| {
                     clause
@@ -1030,10 +1079,11 @@ impl<'a> BindingsBuilder<'a> {
                 })
                 .into_boxed_slice()
         });
-        self.insert_binding(
+        let key = self.insert_binding(
             Key::ReturnImplicit(ShortIdentifier::new(func_name)),
             Binding::ReturnImplicit(ReturnImplicit { last_exprs }),
-        )
+        );
+        (key, diverges_without_exit)
     }
 
     /// Handles both checking yield / return expressions and binding the return type.
@@ -1044,7 +1094,7 @@ impl<'a> BindingsBuilder<'a> {
         is_async: bool,
         yields_and_returns: YieldsAndReturns,
         return_ann_with_range: Option<(TextRange, Idx<KeyAnnotation>)>,
-        implicit_return: Option<Idx<Key>>,
+        implicit_return: Idx<Key>,
         should_infer_return_type: bool,
         is_stub: bool,
         diverges_without_exit: bool,
@@ -1076,8 +1126,7 @@ impl<'a> BindingsBuilder<'a> {
             })
             .into_boxed_slice();
 
-        let infer_send =
-            return_ann.is_none() && should_infer_return_type && implicit_return.is_some();
+        let infer_send = return_ann.is_none() && should_infer_return_type;
         // Collect the keys of yield expressions.
         let yield_keys = yields_and_returns
             .yields
@@ -1111,34 +1160,27 @@ impl<'a> BindingsBuilder<'a> {
             .into_boxed_slice();
 
         let return_type_binding = {
-            let kind = match (return_ann_with_range, implicit_return, is_stub) {
-                (Some((range, annotation)), Some(implicit_return), false) => {
-                    self.insert_binding(
-                        KeyExpect::ValidateImplicitReturn(range),
-                        BindingExpect::ValidateImplicitReturn {
-                            annotation,
-                            implicit_return,
-                            is_async,
-                            is_generator,
-                            has_explicit_return: !return_keys.is_empty(),
-                            diverges_without_exit,
-                        },
-                    );
+            let kind = match return_ann_with_range {
+                Some((range, annotation)) => {
+                    if !is_stub {
+                        self.insert_binding(
+                            KeyExpect::ValidateImplicitReturn(range),
+                            BindingExpect::ValidateImplicitReturn {
+                                annotation,
+                                implicit_return,
+                                is_async,
+                                is_generator,
+                                has_explicit_return: !return_keys.is_empty(),
+                                diverges_without_exit,
+                            },
+                        );
+                    }
                     ReturnTypeKind::ShouldTrustAnnotation {
                         annotation,
                         is_generator,
                     }
                 }
-                // We have an explicit return annotation on a stub function, so we just trust it, ignoring the implicit return.
-                (Some((_, annotation)), Some(_), true)
-                // We have an explicit return annotation and no implicit return.
-                | (Some((_, annotation)), None, _) => {
-                    ReturnTypeKind::ShouldTrustAnnotation {
-                        annotation,
-                        is_generator,
-                    }
-                }
-                (None, Some(implicit_return), _) if should_infer_return_type => {
+                None if should_infer_return_type => {
                     // We don't have an explicit return annotation, but we want to infer it.
                     ReturnTypeKind::ShouldInferType {
                         returns: return_keys,
@@ -1148,12 +1190,10 @@ impl<'a> BindingsBuilder<'a> {
                         is_generator,
                     }
                 }
-                (None, _, _) => {
+                None => {
                     // We don't have an explicit return annotation, or we don't want to infer return type.
                     // Just treat the return type as `Any`.
-                    ReturnTypeKind::ShouldReturnAny {
-                        is_generator,
-                    }
+                    ReturnTypeKind::ShouldReturnAny { is_generator }
                 }
             };
             Binding::ReturnType(Box::new(ReturnType {
@@ -1198,65 +1238,54 @@ impl<'a> BindingsBuilder<'a> {
         );
     }
 
-    fn decorators(&mut self, decorator_list: ThinVec<Decorator>, usage: &mut Usage) -> Decorators {
-        let mut is_overload = false;
-        let mut is_override = false;
-        let mut has_no_type_check = false;
-        let mut is_abstract_method = false;
-        let mut is_classmethod = false;
-        let mut is_staticmethod = false;
-        let mut decorator_kind = FunctionDecorators::Undecorated;
+    /// Classify decorators in the enclosing scope before binding any of their expressions.
+    fn decorators(&self, decorator_list: &[Decorator]) -> Decorators {
+        let mut result = Decorators::default();
         let mut all_receiver_overload = true;
-        for d in &decorator_list {
-            let special_export = self.as_special_export(&d.expression);
+        for d in decorator_list {
             let receiver_special = if self.track_classmethod_uses {
                 self.as_receiver_special_export(&d.expression)
             } else {
                 None
             };
             all_receiver_overload &= receiver_special == Some(SpecialExport::Overload);
-            decorator_kind = if decorator_list.len() == 1 {
+            result.decorator_kind = if decorator_list.len() == 1 {
                 FunctionDecorators::single(receiver_special)
             } else {
                 FunctionDecorators::Other
             };
-            is_overload = is_overload || matches!(special_export, Some(SpecialExport::Overload));
-            is_override = is_override || matches!(special_export, Some(SpecialExport::Override));
-            is_abstract_method = is_abstract_method
-                || matches!(
-                    special_export,
-                    Some(SpecialExport::AbstractMethod | SpecialExport::AbstractClassMethod)
-                );
-            has_no_type_check =
-                has_no_type_check || matches!(special_export, Some(SpecialExport::NoTypeCheck));
-            is_classmethod = is_classmethod
-                || matches!(
-                    special_export,
-                    Some(SpecialExport::ClassMethod | SpecialExport::AbstractClassMethod)
-                );
-            is_staticmethod =
-                is_staticmethod || matches!(special_export, Some(SpecialExport::StaticMethod));
+            // Shape declarations inspect the callee of a call, whereas the other decorators
+            // must be bare references. A bare shape declaration needs a missing-argument error.
+            if d.expression.is_call_expr() {
+                result.may_declare_shapes = true;
+                continue;
+            }
+            match self.as_special_export(&d.expression) {
+                Some(SpecialExport::Overload) => result.is_overload = true,
+                Some(SpecialExport::Override) => result.is_override = true,
+                Some(SpecialExport::AbstractMethod) => result.is_abstract_method = true,
+                Some(SpecialExport::AbstractClassMethod) => {
+                    result.is_abstract_method = true;
+                    result.is_classmethod = true;
+                }
+                Some(SpecialExport::NoTypeCheck) => result.has_no_type_check = true,
+                Some(SpecialExport::ClassMethod) => result.is_classmethod = true,
+                Some(SpecialExport::StaticMethod) => result.is_staticmethod = true,
+                Some(SpecialExport::TypeShapeDslFunction) => result.is_type_shape_dsl = true,
+                Some(SpecialExport::StaticJaxtyping | SpecialExport::ShapeVars) => {
+                    result.may_declare_shapes = true;
+                }
+                _ => {}
+            }
         }
-        if is_overload {
-            decorator_kind = if all_receiver_overload {
+        if result.is_overload {
+            result.decorator_kind = if all_receiver_overload {
                 FunctionDecorators::Overload
             } else {
                 FunctionDecorators::OverloadWithOther
             };
         }
-        let decorators = self
-            .ensure_and_bind_decorators(decorator_list, usage)
-            .into_boxed_slice();
-        Decorators {
-            has_no_type_check,
-            is_overload,
-            is_abstract_method,
-            is_override,
-            is_classmethod,
-            is_staticmethod,
-            decorator_kind,
-            decorators,
-        }
+        result
     }
 
     /// Returns the body kind, whether the body statements were bound, whether the return
@@ -1321,10 +1350,6 @@ impl<'a> BindingsBuilder<'a> {
             is_overload: decorators.is_overload,
             is_in_type_checking_block: self.type_checking_depth > 0,
         };
-        let diverges_without_exit = function_last_expressions(&body, self.sys_info, true)
-            .is_some_and(|paths| {
-                !paths.decided_by_environment && paths.clauses.iter().any(Vec::is_empty)
-            });
         let ignore_unused_parameters = body_kind.is_placeholder_or_trivial()
             || decorators.is_overload
             || decorators.is_override
@@ -1349,6 +1374,7 @@ impl<'a> BindingsBuilder<'a> {
         let override_func =
             (decorators.is_override && class_key.is_some()).then_some(undecorated_idx);
         debug_assert!(override_func.is_none() || class_key.is_some());
+        let is_sync_init = !is_async && func_name.id == dunder::INIT;
         let (is_return_inferred, self_assignments) = if skips_body {
             self.mark_as_returns_any(func_name, class_key, is_async);
             let self_assignments = self.unchecked_function_body_scope(
@@ -1360,44 +1386,23 @@ impl<'a> BindingsBuilder<'a> {
                 class_key,
                 method_self_kind,
                 has_receiver,
+                is_sync_init,
                 override_func,
                 decorators.has_no_type_check,
             );
             (false, self_assignments)
-        } else if is_unannotated {
-            let implicit_return = Some(self.implicit_return(&body, func_name));
-            let (yields_and_returns, self_assignments, _, _) = self.function_body_scope(
-                parameters,
-                body,
-                range,
-                func_name,
-                parent,
-                undecorated_idx,
-                class_key,
-                method_self_kind,
-                has_receiver,
-                override_func,
-            );
-            self.analyze_return_type(
-                func_name,
-                class_key,
-                is_async,
-                yields_and_returns,
-                return_ann_with_range,
-                implicit_return,
-                false,
-                facts.is_stub(),
-                diverges_without_exit,
-            );
-            (false, self_assignments)
         } else {
-            // Compute implicit_return: in this branch the body is always fully analyzed,
-            // so we can always determine whether there's an implicit return.
-            let implicit_return = Some(self.implicit_return(&body, func_name));
+            let is_stub = facts.is_stub();
+            let (implicit_return, diverges_without_exit) = self.implicit_return(
+                &body,
+                func_name,
+                return_ann_with_range.is_some() && !is_stub,
+            );
             let (yields_and_returns, self_assignments, unused_parameters, unused_variables) = self
                 .function_body_scope(
                     parameters,
                     body,
+                    body_kind,
                     range,
                     func_name,
                     parent,
@@ -1405,17 +1410,23 @@ impl<'a> BindingsBuilder<'a> {
                     class_key,
                     method_self_kind,
                     has_receiver,
+                    is_sync_init,
                     override_func,
                 );
-            if !ignore_unused_parameters {
-                self.record_unused_parameters(unused_parameters);
+            // A body bound only for the IDE contributes neither unused-name diagnostics nor
+            // an inferred return type.
+            if !is_unannotated {
+                if !ignore_unused_parameters {
+                    self.record_unused_parameters(unused_parameters);
+                }
+                self.record_unused_variables(unused_variables);
             }
-            self.record_unused_variables(unused_variables);
-            let should_infer = match self.infer_return_types {
-                InferReturnTypes::Checked => true,
-                InferReturnTypes::Annotated => is_annotated(&return_ann_with_range, parameters),
-                InferReturnTypes::Never => false,
-            };
+            let should_infer = !is_unannotated
+                && match self.infer_return_types {
+                    InferReturnTypes::Checked => true,
+                    InferReturnTypes::Annotated => is_annotated(&return_ann_with_range, parameters),
+                    InferReturnTypes::Never => false,
+                };
             self.analyze_return_type(
                 func_name,
                 class_key,
@@ -1424,13 +1435,12 @@ impl<'a> BindingsBuilder<'a> {
                 return_ann_with_range,
                 implicit_return,
                 should_infer,
-                facts.is_stub(),
+                is_stub,
                 diverges_without_exit,
             );
             // Mirror the `ReturnTypeKind::ShouldInferType` arm in `analyze_return_type`:
             // we infer iff there's no return annotation and inference was requested.
-            // `implicit_return` is always `Some` in this branch. We additionally
-            // exclude unannotated `__new__`, whose effective return type is
+            // Exclude unannotated `__new__`, whose effective return type is
             // overridden to `Self` at solve time (see `implicit_dunder_new_self`),
             // not the body-inferred type — so callers should not treat the
             // visible return as derived from the body.
@@ -1469,18 +1479,32 @@ impl<'a> BindingsBuilder<'a> {
 
         let class_key = self.scopes.current_class_key();
         let class_docstring_range = self.scopes.current_class_docstring_range();
-        let enclosing_class = class_key.or_else(|| self.scopes.current_method_context());
-        let shape_metadata = self.record_shape_function_metadata(
-            &x,
-            class_key.is_none() && !parent.has_function_ancestor(),
-            enclosing_class,
-            func_def_index,
-        );
+        let decorators = self.decorators(&x.decorator_list);
+        let type_shape_dsl_def = if decorators.is_type_shape_dsl {
+            self.parse_type_shape_dsl_function(
+                &x,
+                class_key.is_none() && !parent.has_function_ancestor(),
+            )
+        } else {
+            None
+        };
+        if decorators.may_declare_shapes || !self.shape_comments.declarations.is_empty() {
+            let enclosing_class = class_key.or_else(|| self.scopes.current_method_context());
+            self.record_shape_declaration(
+                &x.decorator_list,
+                &x.name,
+                x.range.end(),
+                ShapeDeclarationOwner::Function(enclosing_class),
+                QuantifiedAnchor::Function(func_def_index),
+            );
+        }
 
         self.maybe_record_pytest_fixture_definition(&x, class_key);
 
         let receiver_uses = self.classmethod_receiver_uses(&x);
-        let decorators = self.decorators(mem::take(&mut x.decorator_list), def_idx.usage());
+        let decorator_keys =
+            self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), def_idx.usage());
+        let is_decorated = !decorator_keys.is_empty();
         self.link_shared_parameters(
             &func_name,
             &x.parameters,
@@ -1490,9 +1514,8 @@ impl<'a> BindingsBuilder<'a> {
         );
         // A function can only be an abstract method if a decorator makes it one, if it continues
         // an overload chain, or if it is a protocol member.
-        let may_be_abstract = !decorators.decorators.is_empty()
-            || pred_idx.is_some()
-            || self.scopes.is_in_protocol_class();
+        let may_be_abstract =
+            is_decorated || pred_idx.is_some() || self.scopes.is_in_protocol_class();
         // Method annotations of an `@override` method may be dictated by the base
         // signature; stamping the method lets the solver exempt them.
         let override_func =
@@ -1508,10 +1531,12 @@ impl<'a> BindingsBuilder<'a> {
                 self.ensure_expr_opt(default.as_deref_mut(), def_idx.usage());
             }
         }
+        let evaluation = self.annotation_evaluation();
         let header_in_annotation_scope =
-            x.type_params.is_some() || !matches!(self.annotation_evaluation(), Evaluation::Eager);
+            x.type_params.is_some() || !matches!(evaluation, Evaluation::Eager);
         if header_in_annotation_scope {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes
+                .push_annotation(x.range, x.type_params.is_some());
         }
         let (return_ann_with_range, legacy_tparams) = self.function_header(
             &mut x,
@@ -1521,10 +1546,12 @@ impl<'a> BindingsBuilder<'a> {
             override_func,
             parent,
             func_def_index,
+            evaluation,
             decorators.has_no_type_check,
         );
         if !header_in_annotation_scope {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes
+                .push_annotation(x.range, x.type_params.is_some());
         }
 
         let docstring_range = Docstring::range_from_stmts(x.body.as_slice());
@@ -1550,7 +1577,6 @@ impl<'a> BindingsBuilder<'a> {
         self.scopes
             .record_self_assignments_if_applicable(self_assignments);
         self.record_classmethod_function(undecorated_idx, decorators.decorator_kind, receiver_uses);
-        let is_decorated = !decorators.decorators.is_empty();
         let undecorated_idx = self.insert_binding_idx(
             undecorated_idx,
             BindingUndecoratedFunction {
@@ -1561,12 +1587,12 @@ impl<'a> BindingsBuilder<'a> {
                 is_return_inferred,
                 calls_super_method,
                 class_key,
-                decorators: decorators.decorators,
+                decorators: decorator_keys.into_boxed_slice(),
                 legacy_tparams,
                 parent: parent.dupe(),
                 // The solver validates a type-level DSL function by inferring expressions in
                 // its body, which only have bindings if the body was bound.
-                type_shape_dsl_def: shape_metadata.type_shape_dsl_def.filter(|_| is_body_bound),
+                type_shape_dsl_def: type_shape_dsl_def.filter(|_| is_body_bound),
             },
         );
 
@@ -1613,7 +1639,7 @@ impl<'a> BindingsBuilder<'a> {
         );
 
         self.scopes
-            .set_last_func_def(Some((func_name.id.clone(), decorators.is_overload)));
+            .set_last_func_def(Some((func_name.id, decorators.is_overload)));
     }
 }
 
@@ -1657,6 +1683,15 @@ fn and_dnf<'a>(
 ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
     match (a, b) {
         (None, _) | (_, None) => None,
+        // With one clause on each side there is no cross product to copy. Keep the
+        // order of the endings, and reuse the other side for the AND identity.
+        (Some(mut a), Some(mut b)) if a.len() == 1 && b.len() == 1 => {
+            if a[0].is_empty() {
+                return Some(b);
+            }
+            a[0].append(&mut b[0]);
+            Some(a)
+        }
         (Some(a), Some(b)) => {
             let mut out = Vec::with_capacity(a.len() * b.len());
             for ca in &a {
@@ -1732,7 +1767,7 @@ pub(crate) fn function_last_expressions<'a>(
                 let test_value = sys_info.evaluate_bool(&x.test);
                 *environment |= SysInfo::depends_on_sys_info(&x.test);
                 let mut has_break = false;
-                if test_value != Some(false) {
+                if test_value == Some(true) || (test_value.is_none() && !x.orelse.is_empty()) {
                     x.body
                         .visit(&mut |stmt| loop_body_has_break_statement(stmt, &mut has_break));
                 }
@@ -1745,10 +1780,13 @@ pub(crate) fn function_last_expressions<'a>(
                 }
             }
             Stmt::For(x) => {
+                if x.orelse.is_empty() {
+                    return None;
+                }
                 let mut has_break = false;
                 x.body
                     .visit(&mut |stmt| loop_body_has_break_statement(stmt, &mut has_break));
-                if has_break || x.orelse.is_empty() {
+                if has_break {
                     None
                 } else {
                     f(sys_info, &x.orelse, guards, environment, exits_fall_through)

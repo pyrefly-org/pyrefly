@@ -605,6 +605,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .as_ref()
             .map(|m| m.pydantic_model_kind.clone());
 
+        let has_type_lookup_marker = decorators.iter().any(|(decorator, _)| {
+            matches!(
+                decorator.ty.callee_kind(self),
+                Some(CalleeKind::Function(FunctionKind::Def(id)))
+                    if id.has_toplevel_qname(self, "shape_extensions", "type_lookup")
+            )
+        });
+
         ClassMetadata::new(
             bases,
             calculated_metaclass,
@@ -632,6 +640,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             is_marshmallow_schema,
             is_factory_boy_factory,
             is_metaclass,
+            has_type_lookup_marker,
             explicit_slots,
         )
     }
@@ -1701,11 +1710,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             && let Some(quantified) = quantified
                             && quantified.is_type_var()
                             && matches!(
-                                quantified.restriction(self),
+                                &*quantified.restriction(self),
                                 Restriction::Unrestricted
                             )
                             && let Some(tparam) = forall.tparams.as_vec().first()
-                            && *quantified == *tparam
+                            && quantified == *tparam
                             && let [argument] = Ast::unpack_slice(slice)
                             && let Some(subscript_base_expr) =
                                 BaseClassExpr::from_expr(argument) =>

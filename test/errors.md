@@ -38,12 +38,12 @@ $ touch $TMPDIR/pyrefly.toml && \
  WARN _codecs.pyi:114:5-11: Overload 1 overlaps overload 5 with an incompatible return type [overlapping-overload]
  WARN ast.pyi:1230:16-21: `slice` is deprecated [deprecated]
  WARN ast.pyi:1234:13-18: `slice` is deprecated [deprecated]
- WARN ast.pyi:2176:36-44: `ExtSlice` is deprecated [deprecated]
- WARN ast.pyi:2177:33-38: `Index` is deprecated [deprecated]
- WARN ast.pyi:2178:33-38: `Suite` is deprecated [deprecated]
- WARN ast.pyi:2179:35-42: `AugLoad` is deprecated [deprecated]
- WARN ast.pyi:2180:36-44: `AugStore` is deprecated [deprecated]
- WARN ast.pyi:2181:33-38: `Param` is deprecated [deprecated]
+ WARN ast.pyi:2180:36-44: `ExtSlice` is deprecated [deprecated]
+ WARN ast.pyi:2181:33-38: `Index` is deprecated [deprecated]
+ WARN ast.pyi:2182:33-38: `Suite` is deprecated [deprecated]
+ WARN ast.pyi:2183:35-42: `AugLoad` is deprecated [deprecated]
+ WARN ast.pyi:2184:36-44: `AugStore` is deprecated [deprecated]
+ WARN ast.pyi:2185:33-38: `Param` is deprecated [deprecated]
  WARN builtins.pyi:1564:9-15: Overload 1 overlaps overload 2 with an incompatible return type [overlapping-overload]
  WARN builtins.pyi:1618:9-14: Overload 1 overlaps overload 2 with an incompatible return type [overlapping-overload]
  WARN builtins.pyi:1663:9-19: Overload 1 overlaps overload 2 with an incompatible return type [overlapping-overload]
@@ -445,7 +445,6 @@ $ "$JQ" -r '.errors[] | "\(.line) \(.severity) \(.name)"' "$TMPDIR/variance.json
 34 error invalid-variance
 41 error invalid-variance
 50 warn invalid-variance-data-field
-57 warn invalid-variance-data-field
 ```
 
 ```scrut
@@ -461,7 +460,6 @@ ERROR */variance.py:13:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:21:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:30:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:50:* [invalid-variance-data-field] (glob)
-ERROR */variance.py:57:* [invalid-variance-data-field] (glob)
 [1]
 ```
 

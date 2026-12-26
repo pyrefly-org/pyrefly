@@ -244,6 +244,25 @@ fn concat<P, T>(parts: &mut [P], field: impl Fn(&mut P) -> &mut Vec<T>) -> Vec<T
 }
 
 impl CollectedErrors {
+    /// The ordinary diagnostics and the hints, borrowed at their own severities.
+    pub(crate) fn shown(&self) -> impl Iterator<Item = CollectedDiagnostic<'_>> {
+        self.ordinary
+            .iter()
+            .chain(&self.hints)
+            .map(|error| CollectedDiagnostic::new(error, error.severity()))
+    }
+
+    /// The diagnostics of every category.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Error> {
+        self.ordinary
+            .iter()
+            .chain(&self.hints)
+            .chain(&self.directives)
+            .chain(&self.suppressed)
+            .chain(&self.disabled)
+            .chain(&self.baseline)
+    }
+
     /// Concatenate each category of `parts`.
     pub(crate) fn concat(mut parts: Vec<Self>) -> Self {
         Self {
@@ -312,6 +331,7 @@ impl<'a> CollectedDiagnostic<'a> {
 
     pub(crate) fn into_error(self) -> Error {
         self.error
+            .clone()
             .with_severity(self.severity)
             .with_baseline_status(self.baseline_status)
     }
@@ -410,8 +430,9 @@ impl ErrorCollector {
         ModuleDiagnostics(errors.items.into())
     }
 
-    pub(crate) fn extend(&self, other: ErrorCollector) {
-        if self.is_active() {
+    pub(crate) fn extend(&self, mut other: ErrorCollector) {
+        // Most of the collectors that a check of a call or an expression creates stay empty.
+        if self.is_active() && !other.errors.get_mut().is_empty() {
             self.errors.lock().extend(other.errors.into_inner());
         }
     }
@@ -471,6 +492,7 @@ impl ErrorCollector {
             annotations: Vec::new(),
             quick_fixes: Vec::new(),
             deprecated_tag: true,
+            regardless_of_reachability: false,
         }
     }
 
@@ -670,23 +692,19 @@ impl ErrorCollector {
         borrowed.into_owned(result);
     }
 
-    /// Classify the finalized `snapshots` of one module together, so that an error in
-    /// one can explain an `unknown-from-error` error in another. Each category of
-    /// `result` receives the module's diagnostics sorted by range.
-    pub(crate) fn collect_snapshots_into<'a>(
+    /// Classify the finalized diagnostics of one module together, so that an error from
+    /// one phase can explain an `unknown-from-error` error from another. `errors` holds the
+    /// snapshot of each phase in turn, each sorted by range. Each category of `result`
+    /// receives the module's diagnostics sorted by range.
+    pub(crate) fn collect_module_into<'a>(
         module_info: &Module,
-        snapshots: &[&'a ModuleDiagnostics],
+        mut errors: Vec<&'a Error>,
         error_config: &ErrorConfig,
         fstring_ranges: &[(LineNumber, LineNumber)],
         ignore_all: &[Suppression],
         result: &mut BorrowedCollectedErrors<'a>,
     ) {
-        let mut errors: Vec<&'a Error> = snapshots
-            .iter()
-            .flat_map(|snapshot| snapshot.iter())
-            .collect();
-        // Each snapshot is sorted by range and the sort is stable, so diagnostics at an
-        // equal range keep the order of `snapshots`.
+        // The sort is stable, so diagnostics at an equal range keep the order of the phases.
         errors.sort_by_key(|error| (error.range().start(), error.range().end()));
         Self::collect_sorted(
             module_info,
@@ -809,6 +827,7 @@ pub(crate) struct ErrorBuilder<'a> {
     annotations: Vec<(TextRange, String)>,
     quick_fixes: Vec<ErrorQuickFix>,
     deprecated_tag: bool,
+    regardless_of_reachability: bool,
 }
 
 /// An `ErrorContext` rendered to text, so that emitting the error needs no `TypeEnv`.
@@ -861,6 +880,26 @@ impl ErrorBuilder<'_> {
         self
     }
 
+    /// Adds the errors from `collector` as detail lines, keeping each error's own detail lines
+    /// nested below its header.
+    pub(crate) fn with_errors_as_nested_details(mut self, collector: ErrorCollector) -> Self {
+        if self.active {
+            for error in collector.errors.into_inner().iter() {
+                self.details.push(error.msg_header().to_owned());
+                // `msg_details` is already indented relative to the header and `Error::new`
+                // indents every detail once more, so push one detail per line.
+                self.details.extend(
+                    error
+                        .msg_details()
+                        .into_iter()
+                        .flat_map(str::lines)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        self
+    }
+
     /// Append a diagnostic's details and editor metadata without repeating its header.
     /// Duplicate details, annotations, and fixes are included once.
     pub(crate) fn with_error_details(mut self, error: &Error) -> Self {
@@ -901,6 +940,12 @@ impl ErrorBuilder<'_> {
     /// [`Error::without_deprecated_tag`].
     pub(crate) fn without_deprecated_tag(mut self) -> Self {
         self.deprecated_tag = false;
+        self
+    }
+
+    /// Report the error in dead code too. See [`Error::regardless_of_reachability`].
+    pub(crate) fn regardless_of_reachability(mut self) -> Self {
+        self.regardless_of_reachability = true;
         self
     }
 
@@ -967,6 +1012,9 @@ impl ErrorBuilder<'_> {
         }
         if !self.deprecated_tag {
             err = err.without_deprecated_tag();
+        }
+        if self.regardless_of_reachability {
+            err = err.regardless_of_reachability();
         }
         self.collector.errors.lock().push(err);
     }

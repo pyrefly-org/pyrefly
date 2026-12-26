@@ -4091,8 +4091,8 @@ fn test_tparams_pep695_constraints_change_propagates() {
 #[test]
 fn test_tparams_pep695_default_change_propagates() {
     assert_tparams_rebuild_matches_clean(
-        "class Foo[T = int]: ...",
-        "class Foo[T = str]: ...",
+        "class Foo[T = int]:\n    value: T",
+        "class Foo[T = str]:\n    value: T",
         StaleModules::NONE,
     );
 }
@@ -6403,5 +6403,23 @@ fn test_cancelled_run_keeps_the_modules_it_queued() {
         &[("foo", "x: str = ''")],
         "foo",
         &[("foo", "x: str = ''")],
+    );
+}
+
+/// The bound of the `cls` that a class's `__new__` takes is read from the class's type parameters,
+/// so changing those rechecks the modules that read `__new__`, however they get it.
+#[test]
+fn test_new_of_class_with_changed_type_parameters() {
+    let files = [
+        ("foo", "class Foo[T]: ...\n"),
+        ("bar", "from foo import Foo\nnew = Foo.__new__\n"),
+        ("main", "from bar import new\nnew(int)\n"),
+    ];
+    let edits = [("foo", "class Foo[T, **P]: ...\n")];
+    assert_rebuild_matches_clean(&files, &edits, &[]);
+    let errors = rebuilt_errors(&files, &edits, "main").join("\n");
+    assert!(
+        errors.contains("upper bound `Foo[Unknown, ...]`"),
+        "{errors}"
     );
 }

@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::hint::spin_loop;
+use std::iter;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::ops::Deref;
@@ -19,6 +20,7 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
@@ -37,6 +39,7 @@ use pyrefly_python::module::Module;
 use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
+use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassDef;
@@ -66,8 +69,10 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
+use ruff_text_size::TextSize;
 use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::alt::alias_expansion::TupleAliasCost;
@@ -83,6 +88,7 @@ use crate::alt::class::class_field::ClassField;
 use crate::alt::class::class_field::DataclassMember;
 use crate::alt::traits::Solve;
 use crate::binding::binding::AnyIdx;
+use crate::binding::binding::Binding;
 use crate::binding::binding::Exported;
 use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
@@ -94,6 +100,8 @@ use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::table::TableKeyed;
+use crate::binding::use_def::DefUseIndex;
+use crate::binding::use_def::UseDefWalk;
 use crate::dispatch_anyidx;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
@@ -122,6 +130,12 @@ pub struct Index {
     /// A map from (import specifier (ModuleName), imported symbol (Name)) to all references to it
     /// in the current module.
     pub renamed_imports: SmallMap<(ModuleName, Name), Vec<TextRange>>,
+    /// A map from a module, by its absolute name, to the references to it in the current module: its
+    /// name in the `import` and `from` statements, as `b` for the module `a.b` and `a` for its
+    /// package `a` in `import a.b`, and the reads and `__all__` entries of the name that an
+    /// `import` binds to it. A submodule that `from a import b` or `a.b` finds is recorded as a
+    /// name of `a` instead, in `externally_defined_variable_references`.
+    pub module_references: SmallMap<ModuleName, Vec<TextRange>>,
     /// A map from (attribute definition module) to the references in the current module to
     /// attributes defined there.
     pub externally_defined_attribute_references:
@@ -163,6 +177,66 @@ pub struct IndexedAttributeReference {
 pub struct IndexedAttribute {
     pub(crate) cls: ClassDefId,
     pub(crate) name: Name,
+}
+
+impl Index {
+    /// Fills `module_references`.
+    fn record_module_references(&mut self, bindings: &Bindings, walk: &mut UseDefWalk<'_>) {
+        let source = bindings.module();
+        // Python allows whitespace and line continuations around the dots of a module's name.
+        let is_space = |c: char| c.is_whitespace() || c == '\\';
+        // The first component of each module's name, which is the name that `import a.b` binds.
+        let mut packages = SmallSet::new();
+        for (module, range) in bindings.imported_modules() {
+            packages.insert(module.first_component());
+            // From the last component to the first, `a.b` names the modules `a.b` and `a`.
+            let mut end = range.end();
+            for (module, component) in iter::successors(Some(*module), ModuleName::parent)
+                .zip(source.code_at(*range).rsplit('.'))
+            {
+                let start = end - TextSize::of(component.trim_start_matches(is_space));
+                let len = TextSize::of(component.trim_matches(is_space));
+                self.module_references
+                    .entry(module)
+                    .or_default()
+                    .push(TextRange::at(start, len));
+                end -= TextSize::of(component) + TextSize::of('.');
+            }
+        }
+        let reads = bindings
+            .reads()
+            .map(|(read, entry)| (entry.target, read.range()))
+            // A name in a docstring, or in a string whose escapes or parts shift the ranges of its
+            // names, is not a name in the source.
+            .filter(|(_, range)| {
+                !bindings.in_docstring_type(*range) && !bindings.in_inexact_string(*range)
+            });
+        let exports = bindings.dunder_all_entries().iter().filter_map(|entry| {
+            let key = bindings.dunder_all_binding(&entry.id)?;
+            Some((bindings.key_to_idx(key), entry.range))
+        });
+        for (target, range) in reads.chain(exports) {
+            // Most names are not of a package. Python normalizes names that are not ASCII, so such
+            // a name can be spelled unlike the package that it refers to.
+            let name = source.code_at(range);
+            if name.is_ascii() && !packages.contains(name) {
+                continue;
+            }
+            // Every import that a read of the name can reach without `as` finds the same module.
+            let _ = walk.walk(target, |end| {
+                match (bindings.idx_to_key(end), bindings.get(end)) {
+                    (Key::Import(import), Binding::Module(_)) => {
+                        self.module_references
+                            .entry(ModuleName::from_name(&import.0))
+                            .or_default()
+                            .push(range);
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                }
+            });
+        }
+    }
 }
 
 impl IndexedAttribute {
@@ -364,6 +438,8 @@ struct Traces {
     invoked_properties: SmallMap<TextRange, Arc<Type>>,
     /// A map from expression range to expected type at that position (for type checking)
     expected_types: SmallMap<TextRange, Arc<Type>>,
+    /// The ranges of the definitions whose types the solver inferred from their first uses.
+    first_use_inferences: SmallSet<TextRange>,
 }
 
 impl Traces {
@@ -381,6 +457,8 @@ impl Traces {
         for (k, v) in side_effects.expected_types {
             self.expected_types.insert(k, v);
         }
+        self.first_use_inferences
+            .extend(side_effects.first_use_inferences);
     }
 }
 
@@ -392,6 +470,7 @@ pub(crate) struct TraceSideEffects {
     pub(crate) overloaded_callees: SmallMap<TextRange, OverloadedCallee>,
     pub(crate) invoked_properties: SmallMap<TextRange, Arc<Type>>,
     pub(crate) expected_types: SmallMap<TextRange, Arc<Type>>,
+    pub(crate) first_use_inferences: SmallSet<TextRange>,
 }
 
 impl VisitMut<Type> for TraceSideEffects {
@@ -438,6 +517,7 @@ impl TraceSideEffects {
                 }
             }
         }
+        self.first_use_inferences.extend(other.first_use_inferences);
     }
 }
 
@@ -467,6 +547,8 @@ pub(crate) struct Answers {
     lambda_param_types: CachePadded<Mutex<SmallMap<LambdaParamId, Type>>>,
     /// Validated costs refer only to published raw rows in this exact module and answer epoch.
     tuple_alias_costs: Mutex<SmallMap<TypeAliasIndex, TupleAliasCost>>,
+    /// The uses of each definition of the module, built when an IDE request first asks for them.
+    def_use_index: OnceLock<DefUseIndex>,
 }
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1052,6 +1134,9 @@ pub struct Solutions {
     module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
+    /// The unchecked code that the binder found, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    unchecked: Arc<[TextRange]>,
     solve_errors: ModuleDiagnostics,
     data: Arc<SolutionsData>,
     metadata: Arc<BindingsMetadata>,
@@ -1167,6 +1252,10 @@ impl Solutions {
 
     pub(crate) fn binding_errors(&self) -> &ModuleDiagnostics {
         &self.binding_errors
+    }
+
+    pub(crate) fn unchecked(&self) -> &Arc<[TextRange]> {
+        &self.unchecked
     }
 
     pub(crate) fn solve_errors(&self) -> &ModuleDiagnostics {
@@ -1632,6 +1721,7 @@ impl Answers {
             trace,
             lambda_param_types: CachePadded::new(Mutex::new(SmallMap::new())),
             tuple_alias_costs: Mutex::new(SmallMap::new()),
+            def_use_index: OnceLock::new(),
         }
     }
 
@@ -1657,6 +1747,12 @@ impl Answers {
 
     pub(crate) fn bindings(&self) -> &Bindings {
         &self.bindings
+    }
+
+    /// The uses of each definition of the module (see `DefUseIndex`), built on the first call.
+    pub(crate) fn def_use_index(&self) -> &DefUseIndex {
+        self.def_use_index
+            .get_or_init(|| self.bindings.def_use_index())
     }
 
     fn answer_slot<K: Keyed>(&self, idx: Idx<K>) -> &AnswerSlot<K::Answer>
@@ -1813,9 +1909,13 @@ impl Answers {
                 // No point doing anything here.
                 return;
             }
+            // One scope serves every key, cleared between them: a new scope per key costs an
+            // allocation and the zeroing of its inline storage.
+            let mut answer_scope = AnswerScope::new();
             for idx in answers.bindings().keys::<K>() {
-                let answer_scope = AnswerScope::new();
+                debug_assert!(answer_scope.is_empty());
                 answers.for_answer_scope(&answer_scope).get_idx(idx);
+                answer_scope.clear();
             }
         }
         let recurser = &VarRecurser::new();
@@ -1867,11 +1967,13 @@ impl Answers {
         }
         if let Some(index) = &self.index {
             let mut index = index.lock();
+            let mut walk = bindings.use_def();
+            index.record_module_references(bindings, &mut walk);
             // Retain export occurrences so unopened reverse dependencies need no AST or answers.
             for entry in bindings.dunder_all_entries() {
                 if let Some(key) = bindings.dunder_all_binding(&entry.id)
                     && let Some(IntermediateDefinition::NamedImport(_, module, name, alias)) =
-                        key_to_intermediate_definition(bindings, bindings.key_to_idx(key))
+                        key_to_intermediate_definition(&mut walk, bindings.key_to_idx(key))
                     && !matches!(alias, ImportAlias::Renamed(_))
                 {
                     index
@@ -1882,14 +1984,22 @@ impl Answers {
                 }
             }
             // Index bindings with external definitions: the keys of the main table, at their
-            // ranges, and the reads, at theirs. A key computed for reads is indexed by them.
+            // ranges, and the reads, at theirs. A key computed for reads is indexed by them. An
+            // `Anywhere` is at one of the definitions that it joins and can find another one, so it
+            // is not indexed if it is at the name in an import, which the import's own key indexes.
+            let is_import = |range: TextRange| {
+                let key = Key::Definition(ShortIdentifier::from_text_range(range));
+                let import = bindings.key_to_idx_hashed_opt(Hashed::new(&key));
+                import.is_some_and(|idx| {
+                    matches!(bindings.get(idx), Binding::Import(x) if matches!(x.alias, ImportAlias::NoAlias))
+                })
+            };
             let references = bindings
                 .keys::<Key>()
-                .filter(|idx| {
-                    !matches!(
-                        bindings.idx_to_key(*idx),
-                        Key::ComputedRead(_) | Key::PromotedRead(_)
-                    )
+                .filter(|idx| match bindings.idx_to_key(*idx) {
+                    Key::ComputedRead(_) | Key::PromotedRead(_) => false,
+                    Key::Anywhere(x) => !is_import(x.1),
+                    _ => true,
                 })
                 .map(|idx| (idx, bindings.idx_to_key(idx).range()))
                 .chain(
@@ -1899,10 +2009,13 @@ impl Answers {
                 );
             for (idx, reference_range) in references {
                 let (imported_module_name, imported_name) =
-                    match key_to_intermediate_definition(bindings, idx) {
+                    match key_to_intermediate_definition(&mut walk, idx) {
                         None => continue,
-                        Some(IntermediateDefinition::Local(_)) => continue,
-                        Some(IntermediateDefinition::Module(..)) => continue,
+                        Some(
+                            IntermediateDefinition::Local(_)
+                            | IntermediateDefinition::Module(..)
+                            | IntermediateDefinition::Rebinding(..),
+                        ) => continue,
                         Some(IntermediateDefinition::NamedImport(
                             _import_key,
                             module_name,
@@ -1951,6 +2064,7 @@ impl Answers {
             module_info: bindings.module().dupe(),
             parse_errors: bindings.parse_errors().dupe(),
             binding_errors: bindings.binding_errors().dupe(),
+            unchecked: bindings.unchecked().dupe(),
             solve_errors: self.errors.take(),
             data: self.solutions.dupe(),
             metadata: bindings.metadata().dupe(),
@@ -2153,6 +2267,15 @@ impl Answers {
     pub(crate) fn get_type_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         Some(lock.types.get(&range)?.as_ref().clone())
+    }
+
+    /// Whether the solver inferred the type of the definition at `range` from its first use: the
+    /// value of an unannotated assignment had a partial type, as `[]` does, which the first use of
+    /// the name pins. Only a module solved with traces records this.
+    pub(crate) fn inferred_from_first_use(&self, range: TextRange) -> bool {
+        self.trace
+            .as_ref()
+            .is_some_and(|trace| trace.lock().first_use_inferences.contains(&range))
     }
 
     pub(crate) fn get_expected_type_trace(&self, range: TextRange) -> Option<Type> {
@@ -2413,6 +2536,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if self.current().trace.is_some() && !loc.is_empty() {
             self.trace_state()
                 .record_type_trace(loc, Arc::new(ty.clone()));
+        }
+    }
+
+    /// Record that the type of the definition at `range` was inferred from its first use (see
+    /// `Answers::inferred_from_first_use`).
+    pub(crate) fn record_first_use_inference(&self, range: TextRange) {
+        if self.current().trace.is_some() {
+            self.trace_state().record_first_use_inference(range);
         }
     }
 }

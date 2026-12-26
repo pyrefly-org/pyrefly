@@ -14,6 +14,7 @@ use std::sync::Arc;
 use anstream::eprintln;
 use anyhow::Context as _;
 use dupe::Dupe;
+use itertools::Itertools;
 use pyrefly_config::config::BaselineFormat;
 use pyrefly_config::config::BaselineMatchingMode;
 use pyrefly_config::config::ConfigFile;
@@ -33,6 +34,7 @@ use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::thread_pool::in_thread_pool;
 use pyrefly_util::visit::Visit;
 use rayon::prelude::*;
+use regex::Regex;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::visitor::Visitor;
@@ -43,6 +45,7 @@ use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
+use crate::binding::bindings::ranges_contain;
 use crate::error::baseline::BaselineProcessor;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::TrackedBaselineProcessor;
@@ -55,6 +58,7 @@ use crate::error::collector::ModuleDiagnostics;
 use crate::error::error::BaselineStatus;
 use crate::error::error::Error;
 use crate::error::error::ReportedError;
+use crate::error::error::print_errors;
 use crate::error::expectation::Expectation;
 use crate::error::legacy::BaselineErrors;
 use crate::error::style::ErrorStyle;
@@ -293,10 +297,29 @@ pub(crate) struct LoadErrors {
     pub(crate) load: Arc<Load>,
     pub(crate) parse_errors: Option<ModuleDiagnostics>,
     pub(crate) binding_errors: Option<ModuleDiagnostics>,
+    /// The module's unchecked code, as merged ranges. See `BindingsBuilder::record_unchecked`.
+    pub(crate) unchecked: Option<Arc<[TextRange]>>,
     pub(crate) solve_errors: Option<ModuleDiagnostics>,
     pub(crate) import_cycle_errors: Option<ModuleDiagnostics>,
     pub(crate) module_ranges: Option<Arc<ModuleRanges>>,
     pub(crate) config: ArcId<ConfigFile>,
+}
+
+/// Whether `error` depends on the code running, so that unchecked code does not report it.
+/// Unchecked code drops only such errors. The diagnostics of the load and parse phases do not
+/// depend on it, nor do syntax errors, which CPython reports at compile time wherever the code is,
+/// nor the diagnostics that label the unchecked code itself, nor the errors reported
+/// `regardless_of_reachability`, such as the binder's checks of `global` and `nonlocal`
+/// declarations, which CPython also makes at compile time.
+fn depends_on_running(error: &Error) -> bool {
+    !error.is_regardless_of_reachability()
+        && !matches!(
+            error.error_kind(),
+            ErrorKind::ParseError
+                | ErrorKind::InvalidSyntax
+                | ErrorKind::Unreachable
+                | ErrorKind::InactiveCode
+        )
 }
 
 /// Below this many modules, `Errors` collates on the calling thread, where the work is
@@ -449,7 +472,7 @@ impl Errors {
     /// diagnostics, which each module works out from its own diagnostics as it collates them.
     pub(crate) fn collect_error_refs_with_unused_ignores(
         &self,
-    ) -> (BorrowedCollectedErrors<'_>, Vec<Error>) {
+    ) -> (BorrowedCollectedErrors<'_>, CollectedErrors) {
         let (errors, unused): (Vec<_>, Vec<_>) = self
             .map_modules(|module| {
                 let module_errors = Self::collect_module_error_refs(module).unwrap_or_default();
@@ -468,23 +491,23 @@ impl Errors {
             .unzip();
         (
             BorrowedCollectedErrors::concat(errors),
-            unused.into_iter().flatten().collect(),
+            CollectedErrors::concat(unused),
         )
     }
 
     /// Collate one module's diagnostics, or `None` if the module does not report any.
     /// Each category of the result is sorted by range.
-    fn collect_module_error_refs(
-        LoadErrors {
+    fn collect_module_error_refs(module: &LoadErrors) -> Option<BorrowedCollectedErrors<'_>> {
+        let LoadErrors {
             load,
             parse_errors,
             binding_errors,
+            unchecked,
             solve_errors,
             import_cycle_errors,
             module_ranges,
             config,
-        }: &LoadErrors,
-    ) -> Option<BorrowedCollectedErrors<'_>> {
+        } = module;
         if load.error_style == ErrorStyle::Never {
             return None;
         }
@@ -495,24 +518,33 @@ impl Errors {
         let parse_errors = parse_errors
             .as_ref()
             .expect("a module with module_ranges must have parse diagnostics");
-        // Collect in the order the phases run, so diagnostics at an equal range
-        // stay in phase order.
-        let snapshots: Vec<&ModuleDiagnostics> = [&load.load_errors, parse_errors]
-            .into_iter()
-            .chain(binding_errors)
+        let unchecked = unchecked.as_deref().unwrap_or_default();
+        let checked = binding_errors
+            .iter()
             .chain(solve_errors)
             .chain(import_cycle_errors)
+            .flat_map(ModuleDiagnostics::iter)
+            .filter(|error| {
+                !depends_on_running(error) || !ranges_contain(unchecked, error.range())
+            });
+        // Collect in the order the phases run, so diagnostics at an equal range
+        // stay in phase order.
+        let errors: Vec<&Error> = load
+            .load_errors
+            .iter()
+            .chain(parse_errors.iter())
+            .chain(checked)
             .collect();
-        let mut errors = BorrowedCollectedErrors::default();
-        ErrorCollector::collect_snapshots_into(
+        let mut collected = BorrowedCollectedErrors::default();
+        ErrorCollector::collect_module_into(
             &load.module_info,
-            &snapshots,
+            errors,
             &error_config,
             &ranges.multi_line,
             &ranges.ignore_all,
-            &mut errors,
+            &mut collected,
         );
-        Some(errors)
+        Some(collected)
     }
 
     /// Match the diagnostics of `group` against its baseline file, moving the matched ones to
@@ -600,7 +632,7 @@ impl Errors {
     /// back to the baseline file's own directory.
     #[cfg(test)]
     pub(crate) fn collect_lsp_errors_with_baselines(&self) -> (Vec<Error>, Vec<Error>) {
-        let mut unused = Vec::new();
+        let mut unused = CollectedErrors::default();
         let (normal, baselined) = self.collect_lsp_error_refs_with_baselines(&mut unused);
         let owned = |errors: Vec<CollectedDiagnostic<'_>>| {
             errors
@@ -616,17 +648,17 @@ impl Errors {
     /// stored in `unused`.
     pub(crate) fn collect_lsp_error_refs_with_baselines<'a>(
         &'a self,
-        unused: &'a mut Vec<Error>,
+        unused: &'a mut CollectedErrors,
     ) -> (Vec<CollectedDiagnostic<'a>>, Vec<CollectedDiagnostic<'a>>) {
         let (collected, unused_ignores) = self.collect_error_refs_with_unused_ignores();
         *unused = unused_ignores;
-        let unused: &'a [Error] = unused;
+        let unused: &'a CollectedErrors = unused;
         let (mut normal, groups) = self.group_by_config_baseline(
             collected
                 .ordinary
                 .into_iter()
                 .chain(collected.hints)
-                .chain(self.shown_unused_ignore_errors(unused)),
+                .chain(unused.shown()),
         );
         normal.extend(collected.directives);
         let mut baselined = Vec::new();
@@ -675,7 +707,11 @@ impl Errors {
                 groups.insert(config, group);
             }
         }
-        let config_by_path = self.config_by_path();
+        let config_by_path: SmallMap<&ModulePath, &ArcId<ConfigFile>> = self
+            .loads
+            .iter()
+            .map(|module| (module.load.module_info.path(), &module.config))
+            .collect();
         let mut ungrouped = Vec::new();
         for error in errors {
             match config_by_path
@@ -689,71 +725,6 @@ impl Errors {
         (ungrouped, groups.into_values().collect())
     }
 
-    fn config_by_path(&self) -> SmallMap<&ModulePath, &ArcId<ConfigFile>> {
-        self.loads
-            .iter()
-            .map(|module| (module.load.module_info.path(), &module.config))
-            .collect()
-    }
-
-    /// The diagnostics in `unused` that their module's config shows, at the severity it
-    /// gives them.
-    pub(crate) fn shown_unused_ignore_errors<'a>(
-        &self,
-        unused: &'a [Error],
-    ) -> Vec<CollectedDiagnostic<'a>> {
-        if unused.is_empty() {
-            return Vec::new();
-        }
-        let config_by_path = self.config_by_path();
-        let self_suppressed = self.self_suppressed_unused_ignore_ranges();
-        unused
-            .iter()
-            .filter_map(|error| {
-                if error.error_kind() == ErrorKind::UnusedIgnore
-                    && self_suppressed.contains(&(error.path(), error.range()))
-                {
-                    return None;
-                }
-                let config = config_by_path.get(&error.path())?;
-                let severity = config
-                    .get_error_config(error.path())
-                    .display_config
-                    .severity(error.error_kind());
-                (severity != Severity::Ignore).then(|| CollectedDiagnostic::new(error, severity))
-            })
-            .collect()
-    }
-
-    /// The exact comment ranges that suppress their own unused-ignore diagnostics.
-    fn self_suppressed_unused_ignore_ranges(&self) -> SmallSet<(&ModulePath, TextRange)> {
-        // Match exact comment ranges so one directive cannot hide another directive's diagnostic.
-        self.loads
-            .iter()
-            .flat_map(|LoadErrors { load, .. }| {
-                let module = &load.module_info;
-                module
-                    .ignore()
-                    .iter()
-                    .flat_map(|(_, suppressions)| suppressions)
-                    .filter(|supp| {
-                        supp.tool() == Tool::Pyrefly
-                            && supp
-                                .error_codes()
-                                .iter()
-                                .any(|code| code == ErrorKind::UnusedIgnore.to_name())
-                    })
-                    .map(|supp| {
-                        (
-                            module.path(),
-                            supp.removal_edit(module.lined_buffer(), None).range,
-                        )
-                    })
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
     pub(crate) fn collect_display_errors(&self) -> Vec<Error> {
         let errors = self.collect_errors();
         Self::merge_display_errors(errors.ordinary, errors.directives)
@@ -767,63 +738,66 @@ impl Errors {
         Self::merge_display_errors(ordinary, collected.directives)
     }
 
-    /// Collects errors for unused ignore comments.
-    /// Returns a vector of errors with ErrorKind::UnusedIgnore for each
-    /// suppression comment that doesn't suppress any actual error.
-    /// Accepts pre-collected errors to avoid redundant error collection.
+    /// Every unused-suppression diagnostic, whether or not it is shown.
+    #[cfg(test)]
     pub(crate) fn collect_unused_ignore_errors(&self, collected: &CollectedErrors) -> Vec<Error> {
-        self.collect_unused_ignore_errors_from(
-            collected
-                .suppressed
-                .iter()
-                .chain(&collected.ordinary)
-                .chain(&collected.hints),
-        )
+        self.collect_unused_ignore_errors_for_display(collected)
+            .all()
+            .cloned()
+            .collect()
     }
 
-    fn collect_unused_ignore_errors_from<'a>(
+    /// Collects a diagnostic for each suppression comment that doesn't suppress any actual
+    /// error, categorized as `collect_unused_ignore_errors_for_module` describes.
+    /// Accepts pre-collected errors to avoid redundant error collection.
+    pub(crate) fn collect_unused_ignore_errors_for_display(
         &self,
-        affected: impl Iterator<Item = &'a Error>,
-    ) -> Vec<Error> {
+        collected: &CollectedErrors,
+    ) -> CollectedErrors {
         let mut affected_by_suppression_by_module: SmallMap<&ModulePath, Vec<&Error>> =
             SmallMap::new();
-        for error in affected {
+        for error in collected
+            .suppressed
+            .iter()
+            .chain(&collected.ordinary)
+            .chain(&collected.hints)
+        {
             affected_by_suppression_by_module
                 .entry(error.path())
                 .or_default()
                 .push(error);
         }
-        self.map_modules(|module| {
+        CollectedErrors::concat(self.map_modules(|module| {
             let path = module.load.module_info.path();
             let affected = affected_by_suppression_by_module
                 .get(path)
                 .into_iter()
                 .flat_map(|errors| errors.iter().copied());
             Self::collect_unused_ignore_errors_for_module(module, affected)
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+        }))
     }
 
     /// Collects errors for the unused ignore comments of one module, given the module's
-    /// diagnostics that a suppression affects.
+    /// diagnostics that a suppression affects. Each has the severity that the module's config
+    /// gives it, which decides its category, except that a comment that suppresses its own
+    /// `unused-ignore` diagnostic puts it in `suppressed`.
     fn collect_unused_ignore_errors_for_module<'a>(
-        LoadErrors {
+        load_errors: &LoadErrors,
+        affected: impl Iterator<Item = &'a Error>,
+    ) -> CollectedErrors {
+        let LoadErrors {
             load,
             module_ranges,
             config,
             ..
-        }: &LoadErrors,
-        affected: impl Iterator<Item = &'a Error>,
-    ) -> Vec<Error> {
+        } = load_errors;
         if load.error_style == ErrorStyle::Never {
-            return Vec::new();
+            return CollectedErrors::default();
         }
         let module = &load.module_info;
         let error_config = config.get_error_config(module.path());
         if module.is_generated() && error_config.ignore_errors_in_generated_code {
-            return Vec::new();
+            return CollectedErrors::default();
         }
         let enabled_ignores = &error_config.enabled_ignores;
         let type_ignore_unknown_tag_behavior = error_config.type_ignore_unknown_tag_behavior;
@@ -903,8 +877,23 @@ impl Errors {
             }
         }
 
-        let mut unused_errors = Vec::new();
+        // A suppression in unchecked code may be needed under another configuration, and nothing
+        // it could suppress is reported under this one, so it is never reported as unused. A
+        // suppression applies to the errors that start on its line, so it is in unchecked code
+        // when the code on its line starts there.
+        let unchecked = load_errors.unchecked.as_deref().unwrap_or_default();
+        let contents = module.lined_buffer().contents();
+        let mut result = CollectedErrors::default();
         for (applies_to_line, suppressions) in module.ignore().iter() {
+            let line_start = module.lined_buffer().line_start(*applies_to_line);
+            let indent = contents[line_start.to_usize()..]
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t' | '\x0c'))
+                .count();
+            let code_start = line_start + TextSize::try_from(indent).expect("indent fits in u32");
+            if ranges_contain(unchecked, TextRange::empty(code_start)) {
+                continue;
+            }
             for supp in suppressions {
                 if !module.ignore().malformed().is_empty() {
                     let start = module.lined_buffer().line_start(supp.comment_line())
@@ -923,14 +912,8 @@ impl Errors {
                     continue;
                 }
                 let tool = supp.tool();
-                // Only check tools that are enabled and that we support
-                // reporting unused ignores for (Pyrefly and Pyre).
                 if !enabled_ignores.contains(&tool) {
                     continue;
-                }
-                match tool {
-                    Tool::Pyrefly | Tool::Pyre | Tool::Type => {}
-                    _ => continue,
                 }
 
                 // Get the error codes actually suppressed on this line
@@ -938,133 +921,58 @@ impl Errors {
                     .get(applies_to_line)
                     .cloned()
                     .unwrap_or_default();
-                // For Tool::Pyre, error code filtering is not enforced
-                // (any Pyre suppression suppresses all errors on the line),
-                // so we only report it as unused when no errors at all were
-                // suppressed on its line.
-                if tool == Tool::Pyre {
-                    if !used_codes.is_empty() {
-                        continue; // Pyre suppression is used
+                let (msg, codes_to_remove) = match tool {
+                    // Any Pyre or `# type: ignore` suppression that has an effect suppresses
+                    // all errors on its line, so it is used if any error is.
+                    Tool::Pyre | Tool::Type if !used_codes.is_empty() => continue,
+                    Tool::Pyre => ("Unused pyre-fixme comment".to_owned(), None),
+                    Tool::Type => ("Unused `# type: ignore` comment".to_owned(), None),
+                    Tool::Pyrefly if supp.error_codes().is_empty() => {
+                        if !used_codes.is_empty() {
+                            continue;
+                        }
+                        ("Unused `# pyrefly: ignore` comment".to_owned(), None)
                     }
-                    let edit = supp.removal_edit(module.lined_buffer(), None);
-                    unused_errors.push(
-                        Error::new(
-                            module.dupe(),
-                            edit.range,
-                            "Unused pyre-fixme comment".to_owned(),
-                            Vec::new(),
-                            ErrorKind::UnusedIgnore,
-                        )
-                        .with_quick_fix(edit.into()),
-                    );
-                    continue;
-                }
-
-                // For `# type: ignore`, line-wide bookkeeping considers it unused
-                // only if no suppression effect applies to any diagnostic on this line.
-                if tool == Tool::Type {
-                    if !used_codes.is_empty() {
-                        continue; // type: ignore is used
+                    Tool::Pyrefly => {
+                        let (used, unused): (SmallSet<String>, SmallSet<String>) = supp
+                            .error_codes()
+                            .iter()
+                            .cloned()
+                            .partition(|code| used_codes.contains(code));
+                        if unused.is_empty() {
+                            continue;
+                        }
+                        let codes = unused.iter().join(", ");
+                        if used.is_empty() {
+                            let msg =
+                                format!("Unused `# pyrefly: ignore` comment for code(s): {codes}");
+                            (msg, None)
+                        } else {
+                            let msg =
+                                format!("Unused error code(s) in `# pyrefly: ignore`: {codes}");
+                            (msg, Some(unused))
+                        }
                     }
-                    let edit = supp.removal_edit(module.lined_buffer(), None);
-                    unused_errors.push(
-                        Error::new(
-                            module.dupe(),
-                            edit.range,
-                            "Unused `# type: ignore` comment".to_owned(),
-                            Vec::new(),
-                            ErrorKind::UnusedTypeIgnore,
-                        )
-                        .with_quick_fix(edit.into()),
-                    );
-                    continue;
-                }
-
-                // Tool::Pyrefly: check individual error codes
-                let declared_codes: SmallSet<String> = supp.error_codes().iter().cloned().collect();
-
-                // Determine if the suppression is unused
-                let unused_codes: SmallSet<String> = if declared_codes.is_empty() {
-                    // Blanket ignore - unused if no errors were suppressed
-                    if used_codes.is_empty() {
-                        SmallSet::new() // Mark as unused (empty set signals blanket unused)
-                    } else {
-                        continue; // Used, skip
-                    }
+                    // Unused suppressions of other tools are not reported.
+                    _ => continue,
+                };
+                let kind = if tool == Tool::Type {
+                    ErrorKind::UnusedTypeIgnore
                 } else {
-                    // Specific codes - find which are unused
-                    let unused: SmallSet<String> = declared_codes
+                    ErrorKind::UnusedIgnore
+                };
+                let edit = supp.removal_edit(module.lined_buffer(), codes_to_remove.as_ref());
+                let severity = error_config.display_config.severity(kind);
+                let error = Error::new(module.dupe(), edit.range, msg, Vec::new(), kind)
+                    .with_quick_fix(edit.into())
+                    .with_severity(severity);
+                let suppresses_itself = tool == Tool::Pyrefly
+                    && supp
+                        .error_codes()
                         .iter()
-                        .filter(|code| !used_codes.contains(*code))
-                        .cloned()
-                        .collect();
-                    if unused.is_empty() {
-                        continue; // All codes used, skip
-                    }
-                    unused
-                };
-
-                let msg = if declared_codes.is_empty() {
-                    "Unused `# pyrefly: ignore` comment".to_owned()
-                } else if unused_codes.len() == declared_codes.len() {
-                    format!(
-                        "Unused `# pyrefly: ignore` comment for code(s): {}",
-                        unused_codes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    )
-                } else {
-                    format!(
-                        "Unused error code(s) in `# pyrefly: ignore`: {}",
-                        unused_codes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    )
-                };
-
-                let partially_unused =
-                    !declared_codes.is_empty() && unused_codes.len() != declared_codes.len();
-                let edit = supp.removal_edit(
-                    module.lined_buffer(),
-                    partially_unused.then_some(&unused_codes),
-                );
-                unused_errors.push(
-                    Error::new(
-                        module.dupe(),
-                        edit.range,
-                        msg,
-                        Vec::new(),
-                        ErrorKind::UnusedIgnore,
-                    )
-                    .with_quick_fix(edit.into()),
-                );
-            }
-        }
-
-        unused_errors
-    }
-
-    /// Collects unused ignore errors for display, respecting severity configuration.
-    /// Accepts pre-collected errors to avoid redundant error collection.
-    pub(crate) fn collect_unused_ignore_errors_for_display(
-        &self,
-        collected: &CollectedErrors,
-    ) -> CollectedErrors {
-        let unused_errors = self.collect_unused_ignore_errors(collected);
-        if unused_errors.is_empty() {
-            return CollectedErrors::default();
-        }
-        let mut result = CollectedErrors::default();
-        let config_by_path = self.config_by_path();
-        let self_suppressed = self.self_suppressed_unused_ignore_ranges();
-
-        for error in unused_errors {
-            if error.error_kind() == ErrorKind::UnusedIgnore
-                && self_suppressed.contains(&(error.path(), error.range()))
-            {
-                continue;
-            }
-            if let Some(config) = config_by_path.get(&error.path()) {
-                let error_config = config.get_error_config(error.path());
-                let severity = error_config.display_config.severity(error.error_kind());
-                let error = error.with_severity(severity);
+                        .any(|code| code == ErrorKind::UnusedIgnore.to_name());
                 match severity {
+                    _ if suppresses_itself => result.suppressed.push(error),
                     Severity::Ignore => result.disabled.push(error),
                     Severity::Hint => result.hints.push(error),
                     Severity::Info | Severity::Warn | Severity::Error => {
@@ -1090,6 +998,34 @@ impl Errors {
         }
         Ok(())
     }
+}
+
+impl Errors {
+    pub(crate) fn check_var_leak(&self) -> anyhow::Result<()> {
+        // Match variable ids such as `@12`, but not source locations such as
+        // `@128:7-21` that qualified names in messages can carry.
+        let regex = Regex::new(r"@\d+(?:$|[^0-9:])").unwrap();
+        let errors = self.collect_errors();
+        for error in errors.all() {
+            let msg = error.msg();
+            if regex.is_match(&msg) {
+                return Err(anyhow::anyhow!(
+                    "{}:{}: variable ids leaked into error message: {}",
+                    error.path(),
+                    error.display_range(),
+                    msg,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the expectations and diagnostic invariants of a `testcase!` invocation.
+pub fn check_testcase(errors: Errors) -> anyhow::Result<()> {
+    print_errors(Path::new(""), &errors.collect_display_errors());
+    errors.check_against_expectations()?;
+    errors.check_var_leak()
 }
 
 #[cfg(test)]
@@ -1118,7 +1054,6 @@ mod tests {
     use pyrefly_util::arc_id::ArcId;
     use pyrefly_util::fs_anyhow;
     use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
-    use regex::Regex;
     use ruff_text_size::Ranged;
     use tempfile::TempDir;
 
@@ -1134,34 +1069,6 @@ mod tests {
     use crate::state::require::Require;
     use crate::state::state::State;
     use crate::test::util::TestEnv;
-
-    impl Errors {
-        pub(crate) fn check_var_leak(&self) -> anyhow::Result<()> {
-            // Match variable ids such as `@12`, but not source locations such as
-            // `@128:7-21` that qualified names in messages can carry.
-            let regex = Regex::new(r"@\d+(?:$|[^0-9:])").unwrap();
-            let errors = self.collect_errors();
-            for error in errors
-                .ordinary
-                .iter()
-                .chain(&errors.hints)
-                .chain(&errors.directives)
-                .chain(&errors.suppressed)
-                .chain(&errors.disabled)
-            {
-                let msg = error.msg();
-                if regex.is_match(&msg) {
-                    return Err(anyhow::anyhow!(
-                        "{}:{}: variable ids leaked into error message: {}",
-                        error.path(),
-                        error.display_range(),
-                        msg,
-                    ));
-                }
-            }
-            Ok(())
-        }
-    }
 
     fn get_path(tdir: &TempDir) -> PathBuf {
         tdir.path().join("test.py")
@@ -1281,7 +1188,7 @@ def f() -> int:
                 let unused = errors.collect_unused_ignore_errors(&collected);
                 assert_eq!(unused.len(), 1, "{preset:?}: {comment}");
                 let (_, borrowed_unused) = errors.collect_error_refs_with_unused_ignores();
-                assert_eq!(borrowed_unused.len(), 1);
+                assert_eq!(borrowed_unused.all().count(), 1);
                 assert_eq!(
                     errors
                         .collect_unused_ignore_errors_for_display(&collected)
@@ -1328,7 +1235,7 @@ def f() -> int:
             assert!(collected.disabled.is_empty());
             assert!(errors.collect_unused_ignore_errors(&collected).is_empty());
             let (_, borrowed_unused) = errors.collect_error_refs_with_unused_ignores();
-            assert!(borrowed_unused.is_empty());
+            assert_eq!(borrowed_unused.all().count(), 0);
         }
     }
 
@@ -1350,7 +1257,7 @@ value: int = f(0)  # pyrefly: ignore[bad-assignment, bad-argument-type]
         let unused = errors.collect_unused_ignore_errors(&collected);
         assert_eq!(unused.len(), 1);
         let (_, borrowed_unused) = errors.collect_error_refs_with_unused_ignores();
-        assert_eq!(borrowed_unused.len(), 1);
+        assert_eq!(borrowed_unused.all().count(), 1);
         let serialized = unused
             .iter()
             .filter_map(SerializedError::from_error)
@@ -1486,6 +1393,46 @@ def f() -> int:
         assert!(unused[0].msg().contains("bad-return"));
     }
 
+    // A suppression in unchecked code may be needed under another configuration, but one on a
+    // line whose code starts before the unchecked code is checked like any other.
+    #[test]
+    fn test_ignores_in_unchecked_code_are_never_unused() {
+        let contents = r#"
+import sys
+
+def f() -> None:
+    return
+    x: int = "foo"  # pyrefly: ignore[bad-assignment]
+
+if sys.platform == "win32":
+    y: int = "foo"  # pyrefly: ignore[bad-assignment]
+
+z: int = 1  # pyrefly: ignore[bad-assignment]
+w = True or len(1)  # pyrefly: ignore[bad-argument-type]
+"#;
+        let (errors, _tdir) = get_errors(contents);
+        let collected = errors.collect_errors();
+        let unused = errors.collect_unused_ignore_errors(&collected);
+        assert_eq!(
+            unused
+                .iter()
+                .map(|error| error.display_range().start.line_within_file().get())
+                .collect::<Vec<_>>(),
+            vec![11, 12],
+            "only the suppressions whose lines start in checked code are unused"
+        );
+    }
+
+    // A form feed may start the indentation of a line, as Python allows.
+    #[test]
+    fn test_ignore_in_unchecked_code_after_form_feed_is_never_unused() {
+        let contents = "def f() -> None:\n    return\n\x0c    x: int = \"foo\"  # pyrefly: ignore[bad-assignment]\n";
+        let (errors, _tdir) = get_errors(contents);
+        let collected = errors.collect_errors();
+        let unused = errors.collect_unused_ignore_errors(&collected);
+        assert!(unused.is_empty(), "the suppression is in unchecked code");
+    }
+
     #[test]
     fn test_unused_specific_code_ignore() {
         // An ignore comment with a specific code that doesn't match any error
@@ -1550,6 +1497,11 @@ def f() -> int:
             );
             let display = errors.collect_unused_ignore_errors_for_display(&collected);
             assert_eq!(display.ordinary.len(), visible_count, "{contents}");
+            assert_eq!(
+                display.suppressed.len(),
+                raw_count - visible_count,
+                "{contents}"
+            );
             // `ignore-without-code` defaults to `Ignore` and stays in `disabled`
             // when a bare `# pyrefly: ignore` is present; this test is about
             // `unused-ignore` self-suppression, so only allow that kind there.
@@ -1810,6 +1762,23 @@ def f(some_condition: bool):
         assert!(unused.is_empty());
     }
 
+    // An error in a multi-line f-string in a lambda default is reported on the string's first line.
+    #[test]
+    fn test_used_ignore_multiline_fstring_in_lambda_default() {
+        let contents = r#"
+def f(some_condition: bool):
+    if some_condition:
+        foo = 1
+    # pyrefly: ignore[unbound-name]
+    bar = lambda p=f"""The result is:
+{foo}""": p
+"#;
+        let (errors, _tdir) = get_errors(contents);
+        let collected = errors.collect_errors();
+        let unused = errors.collect_unused_ignore_errors(&collected);
+        assert!(unused.is_empty());
+    }
+
     #[test]
     fn test_invalid_ignore_plain_collection() {
         let (errors, _tdir) = get_errors("x = 1  # pyrefly: ignoree\n");
@@ -1970,7 +1939,14 @@ def f(some_condition: bool):
                 .is_empty()
         );
         assert!(errors.collect_lsp_errors_with_baselines().0.is_empty());
-        assert!(errors.collect_error_refs_with_unused_ignores().1.is_empty());
+        assert_eq!(
+            errors
+                .collect_error_refs_with_unused_ignores()
+                .1
+                .all()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -2007,7 +1983,14 @@ def f(some_condition: bool):
                 .is_empty()
         );
         assert!(errors.collect_lsp_errors_with_baselines().0.is_empty());
-        assert!(errors.collect_error_refs_with_unused_ignores().1.is_empty());
+        assert_eq!(
+            errors
+                .collect_error_refs_with_unused_ignores()
+                .1
+                .all()
+                .count(),
+            0
+        );
     }
 
     #[test]

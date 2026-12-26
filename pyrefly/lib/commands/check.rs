@@ -85,7 +85,8 @@ use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::files::FilesArgs;
 use crate::commands::files::UpsellDecision;
 use crate::commands::files::get_config_finder_for_snippet;
-use crate::commands::only_introduced::write_introduced_errors;
+use crate::commands::filter_errors::FilterOutputFormat;
+use crate::commands::filter_errors::write_live_comparison;
 use crate::commands::util::CommandExitStatus;
 use crate::commands::util::VersionMismatch;
 use crate::error::baseline::StaleRowScope;
@@ -102,6 +103,7 @@ use crate::error::error::print_error_counts;
 use crate::error::legacy::BaselineErrors;
 use crate::error::legacy::LegacyError;
 use crate::error::legacy::LegacyErrors;
+use crate::error::legacy::SuppressedCount;
 use crate::error::legacy::severity_to_str;
 use crate::error::summarize::print_error_summary;
 use crate::error::suppress;
@@ -113,6 +115,7 @@ use crate::module::typeshed_third_party::typeshed_third_party;
 use crate::report;
 use crate::state::errors::BaselineGroup;
 use crate::state::load::FileContents;
+use crate::state::module_timings::ModuleTimings;
 use crate::state::require::Require;
 use crate::state::require::RequireLevels;
 use crate::state::state::CommittingTransaction;
@@ -129,6 +132,9 @@ pub struct CheckResult {
     pub legacy_errors: Vec<LegacyError>,
     /// Number of CLI-visible diagnostics, including those beyond `legacy_errors`.
     pub error_count: usize,
+    /// Errors that ignore comments or a baseline suppress. `None` when the check did not
+    /// report them.
+    pub suppressed_counts: Option<Vec<SuppressedCount>>,
     /// Number of files (modules) that were checked.
     pub checked_file_count: usize,
 }
@@ -140,6 +146,7 @@ impl CheckResult {
 
     fn new(
         errors: &[CollectedDiagnostic<'_>],
+        suppressed: &[CollectedDiagnostic<'_>],
         relative_to: &Path,
         checked_file_count: usize,
     ) -> Self {
@@ -147,6 +154,7 @@ impl CheckResult {
         Self {
             legacy_errors: LegacyErrors::from_errors(relative_to, logged).errors,
             error_count: errors.len(),
+            suppressed_counts: Some(SuppressedCount::from_suppressed(relative_to, suppressed)),
             checked_file_count,
         }
     }
@@ -187,6 +195,17 @@ fn preload_bundled_stubs() {
 }
 
 impl FullCheckArgs {
+    /// Construct the default check that supplies the comparison source for `filter-errors`.
+    pub(crate) fn for_error_filter(
+        report: PathBuf,
+        format: FilterOutputFormat,
+    ) -> anyhow::Result<Self> {
+        let mut args = Self::try_parse_from(["check"])?;
+        args.args.output.filter_report = Some((report, format));
+        args.args.output.summary = Summary::None;
+        Ok(args)
+    }
+
     pub(crate) async fn run(
         self,
         version: &str,
@@ -314,9 +333,13 @@ struct OutputArgs {
     /// Experimental: generate a JSON dependency graph of all modules to the specified file. This is unstable and should only be used for debugging.
     #[arg(long, value_name = "OUTPUT_FILE")]
     dependency_graph: Option<PathBuf>,
-    /// Process each module individually to figure out how long each step takes.
+    /// Write how long the check spent on each step of each module.
     #[arg(long, value_name = "OUTPUT_FILE")]
     report_timings: Option<PathBuf>,
+    /// Write what each thread did over time, in the Chrome trace event format, which Perfetto
+    /// (https://ui.perfetto.dev) displays.
+    #[arg(long, value_name = "OUTPUT_FILE")]
+    report_timeline: Option<PathBuf>,
     /// Generate a Glean-compatible JSON file for each module
     #[arg(long, value_name = "OUTPUT_FILE")]
     report_glean: Option<PathBuf>,
@@ -459,16 +482,9 @@ struct OutputArgs {
     #[arg(long, group = "baseline_action")]
     error_stale_baseline: bool,
 
-    /// Print only the errors in this output of `pyrefly check --output-format json` that the
-    /// current check does not report, and exit with a non-zero status if there are any. The
-    /// errors that a baseline suppressed in either check are left out.
-    #[arg(
-        long,
-        value_name = "ERRORS_FILE",
-        group = "baseline_action",
-        conflicts_with = "output"
-    )]
-    only_introduced_in: Option<PathBuf>,
+    /// Saved report and output format for `filter-errors --against-current-check`.
+    #[arg(skip)]
+    filter_report: Option<(PathBuf, FilterOutputFormat)>,
 
     /// Minimum severity level for errors to be displayed and to cause a nonzero exit code.
     /// When unset, warnings and errors are displayed, and only errors cause a nonzero exit code.
@@ -546,6 +562,7 @@ impl OutputArgs {
             report_trace,
             dependency_graph,
             report_timings,
+            report_timeline,
             report_glean,
             report_glean_ownership,
             glean_stdlib_root,
@@ -570,7 +587,7 @@ impl OutputArgs {
             update_baseline,
             prune_baseline,
             error_stale_baseline,
-            only_introduced_in,
+            filter_report,
             min_severity: _,
             max_errors: _,
             show_all_errors: _,
@@ -597,6 +614,7 @@ impl OutputArgs {
             || report_trace.is_some()
             || dependency_graph.is_some()
             || report_timings.is_some()
+            || report_timeline.is_some()
             || report_glean.is_some()
             || *report_glean_ownership
             || glean_stdlib_root.is_some()
@@ -621,7 +639,7 @@ impl OutputArgs {
             || *update_baseline
             || *prune_baseline
             || *error_stale_baseline
-            || only_introduced_in.is_some()
+            || filter_report.is_some()
     }
 
     /// Validate invariants across all requested output destinations.
@@ -1466,6 +1484,8 @@ struct Timings {
     list_files: Duration,
     type_check: Duration,
     report_errors: Duration,
+    /// For `--report-timings` and `--report-timeline`, recorded from the start.
+    module_timings: Option<Arc<ModuleTimings>>,
 }
 
 impl Display for Timings {
@@ -1503,12 +1523,14 @@ impl Display for Timings {
 }
 
 impl Timings {
-    fn new() -> Self {
+    fn new(output: &OutputArgs) -> Self {
         Self {
             start: Instant::now(),
             list_files: Duration::ZERO,
             type_check: Duration::ZERO,
             report_errors: Duration::ZERO,
+            module_timings: (output.report_timings.is_some() || output.report_timeline.is_some())
+                .then(|| Arc::new(ModuleTimings::new(output.report_timeline.is_some()))),
         }
     }
 
@@ -1858,8 +1880,8 @@ impl IncrementalCheckCommand {
         events: &CategorizedEvents,
         upsell: UpsellDecision,
     ) -> anyhow::Result<CommandExitStatus> {
-        let timings = Timings::new();
         let args = &self.args;
+        let timings = Timings::new(&args.output);
         let mut check = self.checker.prepare_check(events, &[]);
         let transaction = check.transaction.as_mut();
         let handles = &check.handles;
@@ -1880,7 +1902,7 @@ impl IncrementalCheckCommand {
                 &defaults,
                 sourcedb_errors,
                 upsell,
-                |_, _| (),
+                |_, _, _| (),
             );
             transaction.discard_queued_steps();
             result.map(|(status, ())| status)
@@ -2038,7 +2060,7 @@ impl CheckArgs {
             config_finder,
             upsell,
             thread_count,
-            |errors, relative_to| CheckResult::new(errors, relative_to, 0),
+            |errors, suppressed, relative_to| CheckResult::new(errors, suppressed, relative_to, 0),
         )?;
         Ok((
             status,
@@ -2050,8 +2072,8 @@ impl CheckArgs {
     }
 
     /// Run a one-shot type check. Returns the exit status, the number of files checked,
-    /// and what `inspect` makes of the displayed diagnostics, given the path they are
-    /// displayed relative to.
+    /// and what `inspect` makes of the displayed diagnostics and of those that ignore
+    /// comments or a baseline suppress, given the path they are displayed relative to.
     pub(crate) fn run_once_with<R>(
         self,
         version: &str,
@@ -2059,14 +2081,17 @@ impl CheckArgs {
         config_finder: ConfigFinder,
         upsell: UpsellDecision,
         thread_count: ThreadCount,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, usize, R)> {
         self.output.validate_outputs()?;
-        let mut timings = Timings::new();
+        let mut timings = Timings::new(&self.output);
+        let module_timings = timings.module_timings.dupe();
         let list_files_start = Instant::now();
+        let list_files = module_timings.as_deref().map(|t| t.phase("List files"));
         let expanded_file_list = config_finder.checkpoint(files_to_check.files_iter())?;
         timings.list_files = list_files_start.elapsed();
         let handles = Handles::new(expanded_file_list);
+        drop(list_files);
         debug!(
             "Checking {} files (listing took {})",
             handles.len(),
@@ -2074,9 +2099,14 @@ impl CheckArgs {
         );
         if handles.is_empty() {
             let relative_to = resolve_relative_to(self.output.relative_to.as_ref());
-            return Ok((CommandExitStatus::Success, 0, inspect(&[], &relative_to)));
+            return Ok((
+                CommandExitStatus::Success,
+                0,
+                inspect(&[], &[], &relative_to),
+            ));
         }
 
+        let create_state = module_timings.as_deref().map(|t| t.phase("Create state"));
         let state = Forgetter::new(State::new(config_finder, thread_count), true);
         let require_levels = self.get_required_levels();
         // A one-shot transaction does not record the dependencies between modules. The dependency
@@ -2091,6 +2121,8 @@ impl CheckArgs {
                     .new_one_shot_transaction(require_levels.default)
             };
         let mut transaction = Forgetter::new(transaction, true);
+        drop(create_state);
+        let find_modules = module_timings.as_deref().map(|t| t.phase("Find modules"));
         let (loaded_handles, _, sourcedb_errors) = handles.all(state.as_ref().config_finder());
 
         // With several files to check, config errors are not fatal when the configs are found,
@@ -2114,6 +2146,7 @@ impl CheckArgs {
         let defaults = self.output.resolve(config.as_deref());
 
         let checked_file_count = loaded_handles.len();
+        drop(find_modules);
         let (status, inspected) = self.run_inner(
             timings,
             transaction.as_mut(),
@@ -2171,7 +2204,7 @@ impl CheckArgs {
         )]);
 
         let (status, check_result) = self.run_inner(
-            Timings::new(),
+            Timings::new(&self.output),
             transaction.as_mut(),
             version,
             &[handle],
@@ -2180,7 +2213,7 @@ impl CheckArgs {
             require_levels.specified,
             // Snippet checks are interactive ad-hoc inputs — never upsell.
             UpsellDecision::Skip,
-            |errors, relative_to| CheckResult::new(errors, relative_to, 1),
+            |errors, suppressed, relative_to| CheckResult::new(errors, suppressed, relative_to, 1),
         )?;
         Ok((status, check_result))
     }
@@ -2223,7 +2256,7 @@ impl CheckArgs {
         sourcedb_errors: Vec<ConfigError>,
         require: Require,
         upsell: UpsellDecision,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, R)> {
         let run = self.prepare_cli_run(timings, transaction, version, handles)?;
         transaction.run(handles, require, None);
@@ -2246,6 +2279,10 @@ impl CheckArgs {
         version: &str,
         handles: &[Handle],
     ) -> anyhow::Result<PreparedCliRun> {
+        let module_timings = timings.module_timings.dupe();
+        let _phase = module_timings
+            .as_deref()
+            .map(|t| t.phase("Prepare reports"));
         // Baseline maintenance actions are mutually exclusive.
         let baseline_action = if self.output.update_baseline {
             Some("--update-baseline")
@@ -2292,6 +2329,7 @@ impl CheckArgs {
         }
         let memory_trace = MemoryUsageTrace::start(Duration::from_secs_f32(0.1));
 
+        transaction.set_module_timings(timings.module_timings.dupe());
         if let Some(pysa_directory) = &self.output.report_pysa {
             let reporter = report::pysa::PysaReporter::new(
                 pysa_directory,
@@ -2365,7 +2403,8 @@ impl CheckArgs {
     }
 
     /// Report the diagnostics of a run, and return what `inspect` makes of the diagnostics
-    /// it displays, given the path they are displayed relative to.
+    /// it displays and of those that ignore comments or a baseline suppress, given the path
+    /// they are displayed relative to.
     fn finish_cli_run<R>(
         &self,
         run: PreparedCliRun,
@@ -2375,7 +2414,7 @@ impl CheckArgs {
         defaults: &OutputDefaults,
         mut sourcedb_errors: Vec<ConfigError>,
         upsell: UpsellDecision,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, R)> {
         let PreparedCliRun {
             mut timings,
@@ -2384,6 +2423,8 @@ impl CheckArgs {
             type_check_start,
             scip,
         } = run;
+        let module_timings = timings.module_timings.dupe();
+        let phase = module_timings.as_deref().map(|t| t.phase("Collect errors"));
         transaction.set_subscriber(None);
 
         let loads = if self.behavior.check_all {
@@ -2393,6 +2434,8 @@ impl CheckArgs {
         };
         timings.type_check = type_check_start.elapsed();
 
+        drop(phase);
+        let phase = module_timings.as_deref().map(|t| t.phase("Report errors"));
         let report_errors_start = Instant::now();
         let mut config_errors = transaction.get_config_errors();
         config_errors.append(&mut sourcedb_errors);
@@ -2412,12 +2455,14 @@ impl CheckArgs {
         // finished with, so that they can work in parallel on the configured threads.
         let (collected, unused_ignores) =
             transaction.install(|| loads.collect_error_refs_with_unused_ignores());
-        let shown_unused_ignores = loads.shown_unused_ignore_errors(&unused_ignores);
         let mut diagnostics = collected.ordinary;
         diagnostics.reserve_exact(
-            shown_unused_ignores.len() + collected.hints.len() + collected.directives.len(),
+            unused_ignores.ordinary.len()
+                + unused_ignores.hints.len()
+                + collected.hints.len()
+                + collected.directives.len(),
         );
-        diagnostics.extend(shown_unused_ignores);
+        diagnostics.extend(unused_ignores.shown());
         // Hints go through baselines and `--min-severity` like other diagnostics.
         diagnostics.extend(collected.hints);
         diagnostics.extend(collected.directives);
@@ -2481,6 +2526,7 @@ impl CheckArgs {
         // stale rather than merely out of scope.
         let stale_rows = (self.output.prune_baseline || self.output.error_stale_baseline)
             .then_some(StaleRowScope::CheckedOrMissing);
+        let mut suppressed = collected.suppressed.clone();
         let mut ordinary_errors = Vec::new();
         let mut baseline_errors = Vec::new();
         let mut unused_baseline_entries = 0;
@@ -2501,6 +2547,10 @@ impl CheckArgs {
                 .baseline_error_level
                 .or(group.error_level)
                 .unwrap_or(Severity::Ignore);
+            // At level `error`, a matched error is still shown as an error.
+            if error_level < Severity::Error {
+                suppressed.extend(matched.iter().copied());
+            }
             if error_level != Severity::Ignore {
                 baseline_errors.extend(matched.iter().filter(|e| shown_kind(e)).map(|e| {
                     e.with_severity(e.severity().min(error_level))
@@ -2529,29 +2579,22 @@ impl CheckArgs {
         ));
         let baseline_prune_blocked = self.output.prune_baseline && new_errors_remain;
 
-        if let Some(path) = &self.output.only_introduced_in {
-            let introduced = write_introduced_errors(
+        if let Some((path, format)) = &self.output.filter_report {
+            let remaining = write_live_comparison(
                 path,
                 &ordinary_errors,
                 &relative_to,
                 defaults.baseline_matching_mode,
                 min_severity,
-                output_format,
+                *format,
             )?;
             memory_trace.stop();
-            if self.output.summary != Summary::None {
-                info!(
-                    "{} introduced in `{}`",
-                    count(introduced, "error"),
-                    path.display()
-                );
-            }
-            let status = if introduced > 0 {
+            let status = if remaining > 0 {
                 CommandExitStatus::UserError
             } else {
                 CommandExitStatus::Success
             };
-            return Ok((status, inspect(&[], &relative_to)));
+            return Ok((status, inspect(&[], &suppressed, &relative_to)));
         }
 
         // Filter by the shown severity. Directives are not subject to this
@@ -2581,7 +2624,7 @@ impl CheckArgs {
         }
         if let Some(kind) = self.behavior.remove_unused_ignores {
             // TODO: Deprecate this in favor of `pyrefly suppress`
-            suppress::remove_unused_ignores(&unused_ignores, kind)?;
+            suppress::remove_unused_ignores(unused_ignores.all(), kind)?;
         }
 
         // We update the baseline file if requested, after reporting any new
@@ -2703,6 +2746,8 @@ impl CheckArgs {
             print_error_summary(&output_errors);
         }
         timings.report_errors = report_errors_start.elapsed();
+        drop(phase);
+        let phase = module_timings.as_deref().map(|t| t.phase("Finish"));
 
         if self.output.summary != Summary::None {
             // A suppressed hint was never going to be shown, so it isn't counted either.
@@ -2849,12 +2894,6 @@ impl CheckArgs {
         {
             let _ = write_unconfigured_upsell(reason, &mut std::io::stderr());
         }
-        if let Some(output_path) = &self.output.report_timings {
-            eprintln!("Computing timing information");
-            transaction.set_subscriber(self.output.progress_bar_style().make_subscriber());
-            transaction.report_timings(output_path)?;
-            transaction.set_subscriber(None);
-        }
         if let Some(debug_info) = &self.output.debug_info {
             let is_javascript = debug_info.extension() == Some("js".as_ref());
             fs_anyhow::write(
@@ -2931,7 +2970,18 @@ impl CheckArgs {
         } else {
             CommandExitStatus::Success
         };
-        Ok((status, inspect(&output_errors, &relative_to)))
+        let inspected = inspect(&output_errors, &suppressed, &relative_to);
+        drop(phase);
+        transaction.set_module_timings(None);
+        if let Some(module_timings) = &module_timings {
+            if let Some(output_path) = &self.output.report_timings {
+                module_timings.report(output_path)?;
+            }
+            if let Some(output_path) = &self.output.report_timeline {
+                module_timings.report_timeline(output_path)?;
+            }
+        }
+        Ok((status, inspected))
     }
 }
 
@@ -2952,8 +3002,12 @@ mod tests {
     use pyrefly_python::module::Module;
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
+    use pyrefly_util::globs::FilteredGlobs;
+    use pyrefly_util::globs::Globs;
+    use pyrefly_util::globs::HiddenDirFilter;
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
+    use serde_json::Value;
     use tempfile::TempDir;
 
     use super::*;
@@ -3065,6 +3119,87 @@ mod tests {
             Vec::new(),
             ErrorKind::BadAssignment,
         )
+    }
+
+    /// Check `source` with the extra `args`, and return the number of errors and the
+    /// suppressed counts of the result.
+    fn count_suppressed(root: &Path, source: &str, args: &[&str]) -> (usize, Value) {
+        let path = root.join("main.py");
+        fs::write(&path, source).unwrap();
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        config.configure();
+
+        let mut argv = vec![
+            "check",
+            "--summary=none",
+            "--relative-to",
+            root.to_str().unwrap(),
+        ];
+        argv.extend(args);
+        let (_, check_result) = CheckArgs::parse_from(argv)
+            .run_once(
+                "test",
+                Box::new(FilteredGlobs::new(
+                    Globs::new(vec![path.display().to_string()]).unwrap(),
+                    Globs::default(),
+                    None,
+                    HiddenDirFilter::Disabled,
+                )),
+                ConfigFinder::new_constant(ArcId::new(config)),
+                UpsellDecision::Skip,
+                ThreadCount::Inline,
+            )
+            .unwrap();
+        (
+            check_result.error_count,
+            serde_json::to_value(check_result.suppressed_counts).unwrap(),
+        )
+    }
+
+    #[test]
+    fn check_result_counts_suppressed_errors() {
+        let temp = TempDir::new().unwrap();
+        let source = "x: int = ''  # pyrefly: ignore[bad-assignment]\ny: int = ''  # type: ignore\nz: int = ''\n";
+        assert_eq!(
+            count_suppressed(temp.path(), source, &[]),
+            (
+                1,
+                serde_json::json!([{"path": "main.py", "name": "bad-assignment", "count": 2}])
+            ),
+        );
+    }
+
+    #[test]
+    fn check_result_counts_baselined_errors() {
+        let temp = TempDir::new().unwrap();
+        let baseline = temp.path().join("baseline.json");
+        let baseline = baseline.to_str().unwrap();
+        let source = "x: int = ''  # type: ignore\ny: int = ''\n";
+        let counts = |count: usize| serde_json::json!([{"path": "main.py", "name": "bad-assignment", "count": count}]);
+
+        assert_eq!(
+            count_suppressed(
+                temp.path(),
+                source,
+                &["--baseline", baseline, "--update-baseline"]
+            ),
+            (1, counts(1)),
+            "The run that adds an error to the baseline still reports it",
+        );
+        assert_eq!(
+            count_suppressed(temp.path(), source, &["--baseline", baseline]),
+            (0, counts(2)),
+        );
+        assert_eq!(
+            count_suppressed(
+                temp.path(),
+                source,
+                &["--baseline", baseline, "--baseline-error-level=error"]
+            ),
+            (1, counts(1)),
+            "A baselined error that is still shown as an error is not suppressed",
+        );
     }
 
     #[test]
@@ -3273,6 +3408,79 @@ def go(p: Platform) -> None:
             facts.contains("copies.__future__.annotations\""),
             "the copy should be named after its path"
         );
+    }
+
+    /// The timeline records the phases of the run, from listing the files to writing the
+    /// reports, on the thread that runs the check, and they enclose the steps that they run.
+    #[test]
+    fn check_writes_timeline_with_phases() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let main = root.join("main.py");
+        fs::write(&main, "x: int = 1\n").unwrap();
+        let timeline = temp.path().join("timeline.json");
+
+        let args =
+            CheckArgs::parse_from(["check", "--report-timeline", timeline.to_str().unwrap()]);
+        args.run_once(
+            "test",
+            Box::new(TestIncludes {
+                root: root.clone(),
+                initial_files: vec![main],
+            }),
+            test_config_finder(&root),
+            UpsellDecision::Skip,
+            ThreadCount::Inline,
+        )
+        .unwrap();
+
+        let trace: Value = serde_json::from_str(&fs::read_to_string(&timeline).unwrap()).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let time = |event: &Value, field: &str| event[field].as_f64().unwrap();
+        let interval = |event: &Value| (time(event, "ts"), time(event, "ts") + time(event, "dur"));
+        let mut phases = events
+            .iter()
+            .filter(|event| event["cat"] == "Phase")
+            .collect::<Vec<_>>();
+        // An enclosing phase comes before the phases that it encloses, even if they start at the
+        // same time.
+        phases.sort_by(|a, b| {
+            let ((a_start, a_end), (b_start, b_end)) = (interval(a), interval(b));
+            a_start.total_cmp(&b_start).then(b_end.total_cmp(&a_end))
+        });
+        assert_eq!(
+            phases
+                .iter()
+                .map(|event| event["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "List files",
+                "Create state",
+                "Find modules",
+                "Prepare reports",
+                "Check",
+                "Stdlib",
+                "Queue modules",
+                "Import cycles",
+                "Collect errors",
+                "Report errors",
+                "Finish",
+            ]
+        );
+        assert!(phases.iter().all(|event| event["tid"] == phases[0]["tid"]));
+        let phase =
+            |name: &str| interval(phases.iter().find(|event| event["name"] == name).unwrap());
+        let encloses = |(outer_start, outer_end): (f64, f64), (start, end): (f64, f64)| {
+            outer_start <= start && end <= outer_end
+        };
+        assert!(encloses(phase("Check"), phase("Stdlib")));
+        assert!(encloses(phase("Check"), phase("Import cycles")));
+        let main_solutions = events
+            .iter()
+            .find(|event| event["name"] == "main Solutions")
+            .unwrap();
+        assert!(encloses(phase("Check"), interval(main_solutions)));
     }
 
     #[test]
@@ -4524,5 +4732,76 @@ def go(w: Widget) -> int:
     fn upsell_is_silent_for_user_override() {
         let s = upsell_string(SynthesizedPresetReason::UserOverride);
         assert!(s.is_empty(), "expected no upsell, got {s:?}");
+    }
+
+    #[test]
+    fn check_single_file_resolves_imports_inside_bundled_third_party_stubs() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let pkg_dir = root.join("pkg");
+        let site_packages = root.join("sp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(site_packages.join("sklearn")).unwrap();
+        fs::create_dir_all(site_packages.join("numpy")).unwrap();
+
+        fs::write(
+            root.join(ConfigFile::PYPROJECT_FILE_NAME),
+            "[tool.pyrefly]\n\
+             python-version = \"3.12\"\n\
+             project-includes = [\"pkg\"]\n\
+             site-packages-path = [\"sp\"]\n\
+             skip-interpreter-query = true\n\
+             [tool.pyrefly.errors]\n\
+             untyped-import = false\n",
+        )
+        .unwrap();
+        fs::write(site_packages.join("sklearn/__init__.py"), "").unwrap();
+        fs::write(site_packages.join("sklearn/dummy.py"), "").unwrap();
+        fs::write(site_packages.join("numpy/py.typed"), "").unwrap();
+        fs::write(
+            site_packages.join("numpy/__init__.pyi"),
+            "class ndarray: ...\n",
+        )
+        .unwrap();
+        fs::write(
+            site_packages.join("numpy/random.pyi"),
+            "class RandomState: ...\n",
+        )
+        .unwrap();
+
+        let repro = pkg_dir.join("repro.py");
+        fs::write(
+            &repro,
+            "from typing import assert_type\n\
+             from numpy import ndarray\n\
+             from sklearn.dummy import DummyClassifier\n\
+             \n\
+             assert_type(DummyClassifier().predict(None), ndarray)\n",
+        )
+        .unwrap();
+
+        let full_args =
+            FullCheckArgs::try_parse_from(["check", "--summary=none", repro.to_str().unwrap()])
+                .unwrap();
+        let (files_to_check, config_finder, upsell) = full_args
+            .files
+            .resolve(full_args.config_override, None)
+            .unwrap();
+        let (status, check_result) = full_args
+            .args
+            .run_once(
+                "test",
+                files_to_check,
+                config_finder,
+                upsell,
+                ThreadCount::Inline,
+            )
+            .unwrap();
+        assert!(
+            matches!(status, CommandExitStatus::Success),
+            "expected single-file check to succeed, got {status:?} with {} errors",
+            check_result.error_count
+        );
+        assert_eq!(check_result.error_count, 0);
     }
 }

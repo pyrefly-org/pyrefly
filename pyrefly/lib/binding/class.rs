@@ -281,9 +281,10 @@ impl<'a> BindingsBuilder<'a> {
         let pydantic_before_validator_fields = self.extract_field_validator_fields(&body);
         let mut attrs_decorators = AttrsDecoratorMethods::default();
         collect_attrs_decorator_methods(&body, &mut attrs_decorators);
-        // This uses the full statement range; see `ShapeDeclarations::enclosing_class`.
-        self.shape_declarations
-            .push_class(x.range, class_indices.class_idx);
+        // The class's row covers its whole statement, so shape declarations resolve in its
+        // decorators and bases (see `ShapeDeclarations::enclosing`).
+        self.scopes
+            .reserve_class_row(x.range, class_indices.class_idx);
         self.record_shape_declaration(
             &x.decorator_list,
             &x.name,
@@ -306,7 +307,7 @@ impl<'a> BindingsBuilder<'a> {
         // annotation scope, where the type parameters are bound.
         let is_generic = x.type_params.is_some();
         if is_generic {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes.push_annotation(x.range, true);
         }
 
         if let Some(tp) = x.type_params.as_mut() {
@@ -323,8 +324,12 @@ impl<'a> BindingsBuilder<'a> {
         // use a type variable.
         let mut may_have_legacy_tparams = false;
         let bases_range = x.arguments.as_ref().map(|arguments| arguments.range);
-        let bases = x.bases().map(|base| {
-            let mut base = base.clone();
+        let (bases, mut keywords) = x
+            .arguments
+            .take()
+            .map(|args| (args.args, args.keywords))
+            .unwrap_or_default();
+        let bind_base = |mut base: Expr| {
             if self.shape_comments.annotations.contains_key(&base.range())
                 && !matches!(
                     self.base_class_of(base.clone(), BaseClassSite::ClassStatement),
@@ -413,7 +418,8 @@ impl<'a> BindingsBuilder<'a> {
                 );
             }
             base_class
-        });
+        };
+        let bases: Arc<[BaseClass]> = bases.into_iter().map(bind_base).collect();
 
         let mut has_protocol_base = false;
         for base in bases.iter() {
@@ -434,34 +440,28 @@ impl<'a> BindingsBuilder<'a> {
             }
         }
 
-        let mut keywords = Vec::new();
-        if let Some(args) = &mut x.arguments {
-            args.keywords.iter_mut().for_each(|keyword| {
-                if keyword
-                    .arg
-                    .as_ref()
-                    .is_some_and(|name| name.id == "extra_items")
-                {
-                    // TypedDict's `extra_items` keyword is a type expression.
-                    may_have_legacy_tparams = true;
-                    self.with_evaluated_types(|this| {
-                        this.ensure_type(&mut keyword.value, Evaluation::Eager)
-                    });
-                } else {
-                    self.ensure_expr(&mut keyword.value, class_object.usage());
-                }
-                keywords.push(keyword.clone());
-            });
+        for keyword in &mut keywords {
+            if keyword
+                .arg
+                .as_ref()
+                .is_some_and(|name| name.id == "extra_items")
+            {
+                // TypedDict's `extra_items` keyword is a type expression.
+                may_have_legacy_tparams = true;
+                self.with_evaluated_types(|this| {
+                    this.ensure_type(&mut keyword.value, Evaluation::Eager)
+                });
+            } else {
+                self.ensure_expr(&mut keyword.value, class_object.usage());
+            }
         }
         // Once its bases and keywords are evaluated, a class statement runs its body and calls its
         // metaclass, either of which may raise before the class's name is bound. The body runs in
         // the state here, since it stores its names in a namespace of its own.
         self.scopes.raise_point(Op::MetaclassCall);
         if !is_generic {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes.push_annotation(x.range, false);
         }
-        let bases: Arc<[BaseClass]> = Arc::from(bases.into_boxed_slice());
-
         self.insert_binding_idx(
             class_indices.base_type_idx,
             BindingClassBaseType {
@@ -512,7 +512,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_body_scope(&body, Some(class_indices.class_idx), legacy_tparams);
         let django_queryset_only = collect_django_queryset_only(&body);
-        self.init_static_scope(&body, false);
+        self.init_static_scope(&body, None);
         self.stmts(
             body,
             &NestingContext::class(
@@ -522,8 +522,11 @@ impl<'a> BindingsBuilder<'a> {
             ),
         );
         self.finish_classmethod_receivers();
-        let (mut field_definitions, nn_module_registrations, redefinitions) =
+        let (mut field_definitions, nn_module_registrations, redefinitions, captured_writes) =
             self.scopes.finish_class_and_get_field_definitions();
+        if !captured_writes.is_empty() {
+            self.define_class_captured_writes(captured_writes, x.range);
+        }
         for name in helper_initialized_attributes {
             if let Some((
                 ClassFieldDefinition::DeclaredByAnnotation {
@@ -762,7 +765,7 @@ impl<'a> BindingsBuilder<'a> {
             BindingClassMetadata {
                 class_idx: class_indices.class_idx,
                 bases,
-                keywords: keywords.into_boxed_slice(),
+                keywords: keywords.into(),
                 decorators: decorators.into_boxed_slice(),
                 is_new_type: false,
                 pydantic_config_dict,
@@ -787,13 +790,15 @@ impl<'a> BindingsBuilder<'a> {
         for (i, stmt) in body.iter().enumerate() {
             if let Stmt::FunctionDef(func_def) = stmt {
                 let first_range = *first_function_ranges
-                    .entry(func_def.name.id.clone())
+                    .entry(&func_def.name.id)
                     .or_insert(func_def.name.range);
                 let doc_ranges = function_doc_ranges(func_def);
                 if !doc_ranges.is_empty() {
-                    field_docstrings.insert(func_def.name.range, doc_ranges.clone());
                     // Class field metadata points at the first declaration in an overload chain,
                     // while its documentation belongs to the implementation.
+                    if first_range != func_def.name.range {
+                        field_docstrings.insert(func_def.name.range, doc_ranges.clone());
+                    }
                     field_docstrings.insert(first_range, doc_ranges);
                 }
                 // A field defined in a method is keyed by its first assignment there.

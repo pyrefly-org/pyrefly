@@ -76,7 +76,6 @@ use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::error::error::ErrorQuickFix;
-use crate::error::style::ErrorStyle;
 use crate::solver::solver::SubsetError;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
@@ -546,8 +545,10 @@ enum AttributeBase1 {
     LiteralString,
     LiteralAlias(Box<Type>),
     ClassInstance(ClassType),
-    /// A function with a precise `__wrapped__` attribute and ordinary function behavior.
-    WrappedFunction(ClassType, Type),
+    /// An instance of a class with one attribute that the class does not declare. For example, a
+    /// function with a precise `__wrapped__` attribute has ordinary function behavior plus
+    /// `__wrapped__`.
+    WithAttribute(ClassType, Name, Type),
     ClassObject(ClassBase),
     Module(ModuleType),
     /// Attribute access on a type parameter in a value position.
@@ -656,21 +657,6 @@ impl ClassBase {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct AttributeAccessRange {
-    pub(crate) expression: TextRange,
-    pub(crate) missing_member: Option<TextRange>,
-}
-
-impl From<TextRange> for AttributeAccessRange {
-    fn from(expression: TextRange) -> Self {
-        Self {
-            expression,
-            missing_member: None,
-        }
-    }
-}
-
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Compute the get (i.e. read) type of an attribute. If the attribute cannot be found or read,
     /// error and return `Any`. Use this to infer the type of a direct attribute fetch.
@@ -678,16 +664,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         base: &Type,
         attr_name: &Name,
-        range: impl Into<AttributeAccessRange>,
+        range: TextRange,
         errors: &ErrorCollector,
         error_kind: ErrorKind,
         context: Option<&dyn Fn() -> ErrorContext>,
         todo_ctx: &str,
     ) -> Type {
-        let AttributeAccessRange {
-            expression: range,
-            missing_member,
-        } = range.into();
         let attr_base = self.as_attribute_base(base.clone());
         let lookup_result = attr_base.clone().map_or_else(
             || LookupResult::internal_error(InternalError::AttributeBaseUndefined(base.clone())),
@@ -763,19 +745,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 details.push(format!("Did you mean `{suggestion}`?"));
             }
-            let diagnostic_range = match missing_member {
-                Some(member) if kind == ErrorKind::MissingAttribute => {
-                    let display = self.module().display_range(range);
-                    if display.start.line_within_file() != display.end.line_within_file() {
-                        member
-                    } else {
-                        range
-                    }
-                }
-                _ => range,
-            };
             let mut builder = errors
-                .error_builder(diagnostic_range, kind, header)
+                .error_builder(range, kind, header)
                 .with_details(details)
                 .with_context(self, context);
             if can_narrow_none {
@@ -812,9 +783,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::ClassInstance(class) => {
                 self.add_class_fields(class.class_object(), candidates);
             }
-            AttributeBase1::WrappedFunction(class, _) => {
+            AttributeBase1::WithAttribute(class, name, _) => {
                 self.add_class_fields(class.class_object(), candidates);
-                candidates.insert(Name::new_static("__wrapped__"));
+                candidates.insert(name.clone());
             }
             AttributeBase1::ClassObject(class_base) => {
                 self.add_class_fields(class_base.class_object(), candidates);
@@ -907,36 +878,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return lookup_result.internal_error.is_empty() && !lookup_result.found.is_empty();
         }
         false
-    }
-
-    /// Compute the narrowed attribute type for `hasattr` narrowing.
-    /// Returns `None` if the attribute exists on all union members (no narrowing needed).
-    /// Otherwise returns `Some(ty)` where `ty` is the union of attribute types from
-    /// members that have the attribute, plus `Any` for members that don't. This
-    /// preserves specific type information and ensures fixpoint convergence when
-    /// `hasattr` is used in loops with reassignment.
-    pub(crate) fn hasattr_narrow_type(
-        &self,
-        base: &Type,
-        attr_name: &Name,
-        range: TextRange,
-        errors: &ErrorCollector,
-    ) -> Option<Type> {
-        let attr_base = self.as_attribute_base(base.clone())?;
-        let lookup_result = self.lookup_attr(attr_base, attr_name);
-        if lookup_result.internal_error.is_empty() && lookup_result.not_found.is_empty() {
-            return None;
-        }
-        let suppress_errors = ErrorCollector::new(errors.module().clone(), ErrorStyle::Never);
-        let mut types = vec![self.heap.mk_any_implicit()];
-        for (found_attr, _, _) in lookup_result.found {
-            if let Ok(ty) =
-                self.resolve_get_access(attr_name, found_attr, range, &suppress_errors, None)
-            {
-                types.push(ty);
-            }
-        }
-        Some(self.unions(types))
     }
 
     /// Compute the get (i.e., read) type of a magic dunder attribute, if it can
@@ -1036,6 +977,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
+    /// Record the getter that a read of a narrowed property runs. The narrowed type is the type
+    /// of the read, so inferring it does not look up the property.
+    pub(crate) fn record_narrowed_property_getter(
+        &self,
+        base: &Type,
+        attr_name: &Name,
+        range: TextRange,
+    ) {
+        let Some(attr_base) = self.as_attribute_base(base.clone()) else {
+            return;
+        };
+        let (found, _, _) = self.lookup_attr(attr_base, attr_name).decompose();
+        for (attr, _, _) in found {
+            if let Attribute::ClassAttribute(ClassAttribute::Property(getter, _, _)) = attr {
+                self.record_property_getter(range, &getter);
+            }
+        }
+    }
+
     /// If `attr_name` on `base_type` resolves to a property or descriptor with a setter,
     /// returns the getter type for hover display if the property/descriptor is asymmetric
     /// compared to `setter_type`.
@@ -1125,14 +1085,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn check_delattr(
         &self,
         attr_name: &Name,
-        not_found: NotFoundOn,
-        report_missing: bool,
+        base: AttributeBase1,
+        missing_attribute: Option<NotFoundOn>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         let (delattr_found, delattr_not_found, delattr_error) = self
-            .lookup_magic_dunder_attr(not_found.attr_base1().to_attr_base(), &dunder::DELATTR)
+            .lookup_magic_dunder_attr(base.to_attr_base(), &dunder::DELATTR)
             .decompose();
         for (delattr_attr, _, _) in delattr_found {
             let result = self
@@ -1160,7 +1120,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
         }
-        if report_missing && !(delattr_not_found.is_empty() && delattr_error.is_empty()) {
+        if let Some(not_found) = missing_attribute
+            && !(delattr_not_found.is_empty() && delattr_error.is_empty())
+        {
             self.error_with_context(
                 errors,
                 range,
@@ -1605,41 +1567,52 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .add_to(self, errors, range, attr_name, todo_ctx);
             return;
         };
-        let (lookup_found, lookup_not_found, lookup_error) =
-            self.lookup_attr(attr_base, attr_name).decompose();
-        for not_found in lookup_not_found {
-            self.check_delattr(
-                attr_name,
-                not_found,
-                !narrowed_present,
-                range,
-                errors,
-                context,
-            );
-        }
-        for error in lookup_error {
-            error.add_to(self, errors, range, attr_name, todo_ctx);
-        }
-        for (attr, _, _) in lookup_found {
-            match attr {
-                // Attribute deletion bypasses `__getattr__` lookup and checks `__delattr__`
-                // If the attribute is not found, we fall back to `__delattr__`
-                Attribute::GetAttr(not_found, _, _)
-                | Attribute::ModuleFallback(not_found, _, _) => {
-                    self.check_delattr(
-                        attr_name,
-                        not_found,
-                        !narrowed_present,
-                        range,
-                        errors,
-                        context,
-                    );
-                }
-                Attribute::Simple(_) => {
-                    // Allow deleting most attributes for now, for compatibility with mypy.
-                }
-                Attribute::ClassAttribute(class_attr) => {
-                    self.check_class_attr_delete(class_attr, attr_name, range, errors, context);
+        // Look up each union member on its own, so that `__delattr__` is checked on the member
+        // that does not declare the attribute.
+        for base1 in attr_base.0 {
+            let (lookup_found, lookup_not_found, lookup_error) = self
+                .lookup_attr(base1.clone().to_attr_base(), attr_name)
+                .decompose();
+            for not_found in lookup_not_found {
+                self.check_delattr(
+                    attr_name,
+                    not_found.attr_base1(),
+                    (!narrowed_present).then_some(not_found),
+                    range,
+                    errors,
+                    context,
+                );
+            }
+            for error in lookup_error {
+                error.add_to(self, errors, range, attr_name, todo_ctx);
+            }
+            for (attr, found_on, _) in lookup_found {
+                match attr {
+                    // Attribute deletion bypasses `__getattr__` lookup and checks `__delattr__`
+                    // If the attribute is not found, we fall back to `__delattr__`
+                    Attribute::GetAttr(not_found, _, _)
+                    | Attribute::ModuleFallback(not_found, _, _) => {
+                        self.check_delattr(
+                            attr_name,
+                            not_found.attr_base1(),
+                            (!narrowed_present).then_some(not_found),
+                            range,
+                            errors,
+                            context,
+                        );
+                    }
+                    // The class does not declare this attribute, so deleting it calls `__delattr__`.
+                    Attribute::Simple(_)
+                        if matches!(found_on, AttributeBase1::WithAttribute(..)) =>
+                    {
+                        self.check_delattr(attr_name, base1.clone(), None, range, errors, context);
+                    }
+                    Attribute::Simple(_) => {
+                        // Allow deleting most attributes for now, for compatibility with mypy.
+                    }
+                    Attribute::ClassAttribute(class_attr) => {
+                        self.check_class_attr_delete(class_attr, attr_name, range, errors, context);
+                    }
                 }
             }
         }
@@ -1989,7 +1962,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let projected;
             let attribute = if let Attribute::ClassAttribute(ClassAttribute::Descriptor(
                 desc,
-                DescriptorBase::Instance(_) | DescriptorBase::SelfInstance(_),
+                DescriptorBase::Instance(_)
+                | DescriptorBase::SelfInstance(_)
+                | DescriptorBase::MetaclassInstance { .. },
             )) = attribute
             {
                 projected = Attribute::class_attribute(self.descriptor_as_attribute(desc)?);
@@ -2206,9 +2181,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.lookup_attr_static1((**protocol_base).clone(), attr_name, acc)
                 }
             }
-            AttributeBase1::WrappedFunction(class, wrapped) => {
-                if attr_name.as_str() == "__wrapped__" {
-                    acc.found_type(wrapped.clone(), base);
+            AttributeBase1::WithAttribute(class, name, ty) => {
+                if attr_name == name {
+                    acc.found_type(ty.clone(), base);
                 } else {
                     self.lookup_attr_static1(
                         AttributeBase1::ClassInstance(class.clone()),
@@ -2573,7 +2548,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             AttributeBase1::ClassInstance(cls)
-            | AttributeBase1::WrappedFunction(cls, _)
+            | AttributeBase1::WithAttribute(cls, ..)
             | AttributeBase1::SelfType(cls)
             | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. })
             | AttributeBase1::Quantified(_, cls)
@@ -2938,7 +2913,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.as_attribute_base1(self.get_type_alias(&ta).as_value(self.stdlib), acc)
             }
             Type::UntypedAlias(ta) => self.as_attribute_base1(self.untype_alias(&ta), acc),
-            Type::QuantifiedValue(q) => acc.push(AttributeBase1::QuantifiedValue(*q)),
+            Type::QuantifiedValue(q) => acc.push(AttributeBase1::QuantifiedValue(q)),
             Type::Module(module) => acc.push(AttributeBase1::Module(module)),
             Type::TypeVar(_) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.type_var().clone(),
@@ -3006,7 +2981,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     self.stdlib.function_type().clone()
                 };
-                acc.push(AttributeBase1::WrappedFunction(class, (**wrapped).clone()));
+                acc.push(AttributeBase1::WithAttribute(
+                    class,
+                    Name::new_static("__wrapped__"),
+                    (**wrapped).clone(),
+                ));
             }
             Type::Callable(_) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.function_type().clone(),
@@ -3045,13 +3024,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.as_attribute_base1(ty, acc)
                 }
             }
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Bound(ty) => {
                     let mut use_fallback = false;
                     if let Some(base) = self.as_attribute_base(ty.clone()) {
                         for base1 in base.0 {
                             if let Some(quantified_base) = self
-                                .attribute_base_for_bounded_quantified((*quantified).clone(), base1)
+                                .attribute_base_for_bounded_quantified(quantified.clone(), base1)
                             {
                                 acc.push(quantified_base);
                             } else {
@@ -3061,7 +3040,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         ));
                     }
@@ -3073,7 +3052,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             for base1 in base.0 {
                                 if let Some(quantified_base) = self
                                     .attribute_base_for_bounded_quantified(
-                                        (*quantified).clone(),
+                                        quantified.clone(),
                                         base1,
                                     )
                                 {
@@ -3086,7 +3065,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         ));
                     }
@@ -3101,7 +3080,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         for base1 in base.0 {
                             acc.push(
                                 self.attribute_base_for_bounded_quantified(
-                                    (*quantified).clone(),
+                                    quantified.clone(),
                                     base1,
                                 )
                                 .expect(
@@ -3112,7 +3091,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
                 Restriction::Unrestricted => acc.push(AttributeBase1::Quantified(
-                    (*quantified).clone(),
+                    quantified.clone(),
                     self.stdlib.object().clone(),
                 )),
             },
@@ -3155,7 +3134,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::Annotated(_, _) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.generic_alias().clone(),
             )),
-            Type::TypeForm(_) => {
+            Type::TypeForm(_) | Type::TypeLookupApplication(_) => {
                 acc.push(AttributeBase1::ClassInstance(self.stdlib.object().clone()))
             }
             // TODO: check to see which ones should have class representations
@@ -3169,6 +3148,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Type::Falsy
             | Type::Truthy
             | Type::Ellipsis => {}
+            Type::HasAttr(name) => acc.push(AttributeBase1::WithAttribute(
+                self.stdlib.object().clone(),
+                name,
+                self.heap.mk_any_implicit(),
+            )),
         }
     }
 
@@ -3213,14 +3197,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .clone();
                 acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(metaclass)))
             }
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Bound(ty) => {
                     let mut use_fallback = false;
                     if let Some(base) = self.as_attribute_base(ty.clone()) {
                         for base1 in base.0 {
                             if let Some(quantified_base) = self
                                 .attribute_base_for_type_of_bounded_quantified(
-                                    (*quantified).clone(),
+                                    quantified.clone(),
                                     base1,
                                 )
                             {
@@ -3232,7 +3216,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         )));
                     }
@@ -3244,7 +3228,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             for base1 in base.0 {
                                 if let Some(quantified_base) = self
                                     .attribute_base_for_type_of_bounded_quantified(
-                                        (*quantified).clone(),
+                                        quantified.clone(),
                                         base1,
                                     )
                                 {
@@ -3257,7 +3241,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         )));
                     }
@@ -3274,14 +3258,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 "shape-extension upper-bound members have class-instance bases",
                             );
                             acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                                (*quantified).clone(),
+                                quantified.clone(),
                                 cls,
                             )));
                         }
                     }
                 }
                 Restriction::Unrestricted => acc.push(AttributeBase1::ClassObject(
-                    ClassBase::Quantified((*quantified).clone(), self.stdlib.object().clone()),
+                    ClassBase::Quantified(quantified.clone(), self.stdlib.object().clone()),
                 )),
             },
             Type::Any(style) => acc.push(AttributeBase1::TypeAny(style)),
@@ -3921,7 +3905,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             AttributeBase1::LiteralString
             | AttributeBase1::LiteralAlias(_)
-            | AttributeBase1::WrappedFunction(..)
+            | AttributeBase1::WithAttribute(..)
             | AttributeBase1::Module(_)
             | AttributeBase1::QuantifiedValue(_)
             | AttributeBase1::Any(_)
@@ -3960,12 +3944,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | AttributeBase1::Quantified(_, class) => {
                 self.completions_class_type(class, expected_attribute_name, res)
             }
-            AttributeBase1::WrappedFunction(class, _) => {
+            AttributeBase1::WithAttribute(class, name, _) => {
                 self.completions_class_type(class, expected_attribute_name, res);
-                let name = Name::new_static("__wrapped__");
-                if expected_attribute_name.is_none_or(|expected| *expected == name) {
+                if expected_attribute_name.is_none_or(|expected| expected == name) {
                     res.push(AttrInfo {
-                        name,
+                        name: name.clone(),
                         ty: None,
                         is_deprecated: false,
                         definition: AttrDefinition::Synthetic,

@@ -1280,7 +1280,7 @@ cast()
 4 | cast()
          ^
 Signature Help Result: active=0
-- def cast[_T](typ: type[_T], val: Any) -> _T: ...
+- def cast[_T](typ: type[_T], val: Any) -> _T: ..., parameters=[typ: type[_T], val: Any], active parameter = 0
 - def cast(typ: str, val: Any) -> Any: ..., parameters=[typ: str, val: Any], active parameter = 0
 - def cast(typ: object, val: Any) -> Any: ..., parameters=[typ: object, val: Any], active parameter = 0
 "#
@@ -1851,6 +1851,29 @@ alias()
 **Args:**  
 - **`name`**: The name.
   - name: str: The name.
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// A call in a lambda default has signature help, as it does elsewhere.
+#[test]
+fn call_in_lambda_default_test() {
+    let code = r#"
+def foo(a: int) -> int: ...
+
+g = lambda p=foo(): p
+#                ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+4 | g = lambda p=foo(): p
+                     ^
+Signature Help Result: active=0
+- def foo(a: int) -> int: ..., parameters=[a: int], active parameter = 0
 "#
         .trim(),
         report.trim(),

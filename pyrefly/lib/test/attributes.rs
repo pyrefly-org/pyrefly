@@ -2287,6 +2287,31 @@ callbacks.append(lambda: None)
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6019
+testcase!(
+    test_reassign_inherited_instance_callbacks,
+    r#"
+def first(left: object, right: int) -> int:
+    return right
+
+class Parent:
+    def __init__(self) -> None:
+        self.function_callback = first
+        self.lambda_callback = lambda left, right: right
+
+class Child(Parent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.function_callback = first
+        self.lambda_callback = first
+
+Parent().function_callback(1, 2)
+Parent().lambda_callback(1, 2)
+Child().function_callback(1, 2)
+Child().lambda_callback(1, 2)
+"#,
+);
+
 // Make sure we treat `callable_attr` as a bare instance attribute, not a bound method.
 testcase!(
     test_callable_instance_only_attribute,
@@ -5084,6 +5109,46 @@ def f[T](x: T) -> T:
     "#,
 );
 
+// See https://github.com/pyrefly-org/pyrefly/issues/5807
+testcase!(
+    test_getitem_on_type_of_class,
+    r#"
+from typing import Any, Self, assert_type
+
+class Meta(type):
+    def __getitem__[T](cls: type[T], key: int) -> list[T]: ...
+
+class A(metaclass=Meta):
+    @classmethod
+    def make(cls) -> None:
+        assert_type(cls[0], list[Self])
+
+class B(A): ...
+
+class HasClassGetitem:
+    def __class_getitem__(cls, key: int) -> str: ...
+
+class C: ...
+
+def test[T: A](
+    a: type[A],
+    union: type[A] | type[B],
+    var: type[T],
+    has_class_getitem: type[HasClassGetitem],
+    gradual: type[Any],
+    c: type[C],
+) -> None:
+    assert_type(A[0], list[A])
+    assert_type(a[0], list[A])
+    assert_type(union[0], list[A] | list[B])
+    assert_type(var[0], list[T])
+    assert_type(has_class_getitem[0], str)
+    assert_type(gradual[0], Any)
+    a[""]  # E: Cannot index into `type[A]`
+    c[0]  # E: `type[C]` is not subscriptable
+    "#,
+);
+
 testcase!(
     test_getitem_on_constrained_typevar,
     r#"
@@ -6669,7 +6734,7 @@ class AnnotationOnly:
     def __init__(self) -> None:
         class Local:
             self: Other
-            self.x = 1
+            self.x = 1  # E: Could not find name `self`
         self.x = 2  # E: Cannot set field `x`
 
 assert_type(C().x, int)

@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
@@ -14,10 +15,8 @@ use pyrefly_graph::index::Idx;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePathDetails;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_util::gas::Gas;
-use ruff_python_ast::Expr;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtImportFrom;
@@ -27,6 +26,7 @@ use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 use starlark_map::smallmap;
 
 use crate::binding::binding::Binding;
@@ -36,8 +36,7 @@ use crate::binding::binding::ClassBinding;
 use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
 use crate::binding::bindings::Bindings;
-use crate::binding::narrow::identifier_and_chain_for_expr;
-use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
+use crate::binding::use_def::UseDefWalk;
 use crate::export::definitions::is_final_annotation;
 use crate::export::doc_ranges::doc_ranges_from_parts;
 use crate::export::exports::Export;
@@ -50,6 +49,11 @@ pub(crate) enum IntermediateDefinition {
     NamedImport(TextRange, ModuleName, Name, ImportAlias),
     /// The flag records whether the module was bound to an explicit alias.
     Module(TextRange, ModuleName, bool),
+    /// An assignment that rebinds the name of a class in the scope of the class, as `C = decorate(C)`
+    /// does after `class C`, with the range of the name and the key of the class. The solver keeps the
+    /// class as the type that later assignments must match, so the name still stands for the class:
+    /// like an import, the assignment leads to another definition.
+    Rebinding(TextRange, Idx<Key>),
 }
 
 /// An edit that imports a single name into a module.
@@ -69,83 +73,78 @@ pub(crate) struct ImportEdit {
     pub(crate) module_name: String,
 }
 
-/// The definition the key `idx` (a key of the main table, or a read's target) leads to.
+/// The definition the key `idx` (a key of the main table, or a read's target) leads to, by `walk`.
 pub(crate) fn key_to_intermediate_definition(
-    bindings: &Bindings,
+    walk: &mut UseDefWalk<'_>,
     idx: Idx<Key>,
 ) -> Option<IntermediateDefinition> {
-    let def_key = find_definition_key_from(bindings, idx)?;
-    create_intermediate_definition_from(bindings, def_key)
+    let def_key = find_definition_key_from(walk, idx)?;
+    create_intermediate_definition_from(walk.bindings(), def_key)
 }
 
-/// If the key `idx` is already a definition, return it.
-/// Otherwise, follow the use-def chain in bindings, and return non-None if we could reach a definition.
-pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Option<&Key> {
-    let mut gas = KEY_TO_DEFINITION_INITIAL_GAS;
-    let mut current_idx = idx;
-    // The read of the name an assignment to an attribute or item of it starts from.
-    let base_read_of_assign_target = |expr: &Expr| {
-        let id = identifier_and_chain_for_expr(expr)
-            .map(|(id, _)| id)
-            .or_else(|| identifier_and_chain_prefix_for_expr(expr).map(|(id, _)| id))?;
-        bindings.read_target(ShortIdentifier::new(&id))
-    };
-    while !gas.stop() {
-        let current_key = bindings.idx_to_key(current_idx);
-        match current_key {
-            Key::Definition(..) | Key::Import(..) | Key::ImplicitGlobal(..) => {
-                // These keys signal that we've reached a definition within the current module.
-                // An implicit global, such as `__name__`, is synthesized, so it has no source
-                // range to go to.
-                return Some(current_key);
-            }
-            _ => {}
-        }
-        match bindings.get(current_idx) {
-            // TypeAliasRef is a terminal binding — the name directly references
-            // another type alias. Treat it as a definition for IDE purposes.
-            Binding::TypeAliasRef(..) => {
-                return Some(current_key);
-            }
-            Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
-                return Some(current_key);
-            }
-            Binding::Narrow(k, _, _) => {
-                current_idx = *k;
-            }
-            binding if let Some(k) = binding.forward_target() => {
-                current_idx = k;
-            }
-            Binding::LoopPhi(phi) => current_idx = phi.entering,
-            // A value that a join takes only where its path is live is defined where the value is.
-            Binding::Gated(x) => current_idx = x.1,
-            // A `Key::ModuleAlias` binding's `prev` leads back to the original
-            // `import foo as x`, one link per submodule import. Each link points to an earlier
-            // binding, so the chain can't loop and following it doesn't spend gas.
-            Binding::Module(x) if let (Key::ModuleAlias(..), Some(prev)) = (current_key, x.2) => {
-                gas.restore();
-                current_idx = prev;
-            }
-            Binding::Phi(_, branches, _) if !branches.is_empty() => {
-                current_idx = branches[0].value_key
-            }
-            Binding::AssignToSubscript(x)
-                if let Some(idx) = base_read_of_assign_target(&Expr::Subscript(x.0.clone())) =>
-            {
-                current_idx = idx;
-            }
-            Binding::AssignToAttribute(x)
-                if let Some(idx) = base_read_of_assign_target(&Expr::Attribute(x.attr.clone())) =>
-            {
-                current_idx = idx;
-            }
+/// The definition in this module that IDE features take for the key `idx`: `idx` itself if it is a
+/// definition, an import or an implicit global, or else the nearest end that `walk` finds from it
+/// (see `UseDefWalk::walk`), if that is one. An implicit global, such as `__name__`, is
+/// synthesized, so it has no source range to go to. An import that extends an earlier import of
+/// its module, such as `import foo.bar` after `import foo`, and a module alias, the binding of `f`
+/// that `import foo.bar` makes after `import foo as f`, go on to the first import of the module.
+pub(crate) fn find_definition_key_from<'a>(
+    walk: &mut UseDefWalk<'a>,
+    idx: Idx<Key>,
+) -> Option<&'a Key> {
+    let bindings = walk.bindings();
+    let mut start = idx;
+    // The imports whose links lead on to the first import of their module, in the order reached.
+    let mut imports = SmallSet::new();
+    loop {
+        // Most keys that the IDE index looks up are definitions, which need no walk.
+        let found = match bindings.idx_to_key(start) {
+            Key::Definition(..)
+            | Key::Import(..)
+            | Key::ImplicitGlobal(..)
+            | Key::ModuleAlias(..) => Some(start),
             _ => {
-                // We have reached the end of the forwarding chain, and did not find any definitions
-                break;
+                let mut nearest = None;
+                let _ = walk.walk(start, |end| {
+                    nearest = Some(end);
+                    ControlFlow::Break(())
+                });
+                nearest
             }
+        };
+        if let Some(last) = imports.last() {
+            // A link is the value of the name before the import, which the binder links only when
+            // it is an import of the module or a join of such imports, and the walk takes the value
+            // entering a loop before those of its back edges. So a link leads to an earlier import,
+            // and the chain of imports ends. Should that break, the last import reached is the
+            // definition.
+            let earlier_import = found.filter(|found| {
+                !imports.contains(found) && matches!(bindings.get(*found), Binding::Module(_))
+            });
+            debug_assert!(
+                earlier_import.is_some(),
+                "a link to an earlier import leads elsewhere"
+            );
+            if earlier_import.is_none() {
+                return Some(bindings.idx_to_key(*last));
+            }
+        }
+        let found = found?;
+        let key = bindings.idx_to_key(found);
+        match (key, bindings.get(found)) {
+            (Key::Import(..) | Key::ModuleAlias(..), Binding::Module(module))
+                if let Some(earlier) = module.2 =>
+            {
+                imports.insert(found);
+                start = earlier;
+            }
+            (Key::Definition(..) | Key::Import(..) | Key::ImplicitGlobal(..), _)
+            | (_, Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..)) => {
+                return Some(key);
+            }
+            _ => return imports.last().map(|last| bindings.idx_to_key(*last)),
         }
     }
-    None
 }
 
 /// Given a `def_key` which is guaranteed to point to a definition, do our best to construct a
@@ -240,24 +239,20 @@ pub(crate) fn create_intermediate_definition_from(
                     special_export: None,
                 }));
             }
-            // A receiver-constrained class assignment is a same-scope
-            // rebind whose visible result is class-shaped. The first patch
-            // resolves navigation/metadata through the original class
-            // receiver: even on a compatible refining write, jumping to
-            // definition from the LHS lands on the original class, since
-            // that is the binding the receiver semantics treat as the
-            // canonical identity for future writes. (The refined RHS class
-            // is still reachable by hovering or jumping from the RHS
-            // expression itself.) The same applies to receiver-bearing
-            // multi-target and unpacked rebinds.
-            Binding::NameAssign(na) if let Some(receiver_idx) = na.receiver_idx => {
-                current_binding = bindings.get(receiver_idx);
+            Binding::NameAssign(assign) if let Some(class) = assign.receiver_idx => {
+                return Some(IntermediateDefinition::Rebinding(def_key.range(), class));
             }
             Binding::MultiTargetAssign(_, _, _, Some(receiver)) => {
-                current_binding = bindings.get(receiver.idx);
+                return Some(IntermediateDefinition::Rebinding(
+                    def_key.range(),
+                    receiver.idx,
+                ));
             }
             Binding::UnpackedValue(value) if let Some(receiver) = &value.receiver => {
-                current_binding = bindings.get(receiver.idx);
+                return Some(IntermediateDefinition::Rebinding(
+                    def_key.range(),
+                    receiver.idx,
+                ));
             }
             // An implicit global has no source range, so it has no intermediate definition.
             Binding::Global(_) => return None,

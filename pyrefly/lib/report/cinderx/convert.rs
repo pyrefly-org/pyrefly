@@ -11,7 +11,6 @@
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
 use pyrefly_types::env::TypeEnv;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::type_alias::TypeAliasData;
@@ -211,10 +210,9 @@ pub(crate) fn type_to_structured(
                 let inner_idx = if non_none.len() == 1 {
                     type_to_structured(env, non_none[0], table, pending_class_traits)
                 } else {
-                    let inner_union = Type::Union(Box::new(Union {
-                        members: non_none.into_iter().cloned().collect(),
-                        display_name: IdentityIgnored(None),
-                    }));
+                    let inner_union = Type::Union(Box::new(Union::new(
+                        non_none.into_iter().cloned().collect(),
+                    )));
                     type_to_structured(env, &inner_union, table, pending_class_traits)
                 };
                 insert_wrapper_other_form("typing.Optional", inner_idx, table)
@@ -421,8 +419,8 @@ pub(crate) fn type_to_structured(
         // Variable kinds
         Type::Quantified(q) | Type::QuantifiedValue(q) => variable_to_structured(
             env,
-            q.name.to_string(),
-            q.restriction(env),
+            q.name().to_string(),
+            &q.restriction(env),
             table,
             pending_class_traits,
         ),
@@ -459,6 +457,7 @@ pub(crate) fn type_to_structured(
         Type::Materialization
         | Type::Falsy
         | Type::Truthy
+        | Type::HasAttr(_)
         | Type::Var(_)
         | Type::Intersect(_)
         | Type::SpecialForm(_)
@@ -479,6 +478,7 @@ pub(crate) fn type_to_structured(
         | Type::DataFrame(_)
         | Type::Series(_)
         | Type::Int(_)
-        | Type::TypeLevelDslCall(_) => insert_simple_other_form("typing.Any", table),
+        | Type::TypeLevelDslCall(_)
+        | Type::TypeLookupApplication(_) => insert_simple_other_form("typing.Any", table),
     }
 }

@@ -432,17 +432,29 @@ impl Params {
                 keyword: ArgCount::any_allowed(),
                 overall: ArgCount::any_allowed(),
             },
-            Self::ParamSpec(prefix, _) => ArgCounts {
-                positional: ArgCount {
-                    min: prefix.len(),
-                    max: None,
-                },
-                keyword: ArgCount::any_allowed(),
-                overall: ArgCount {
-                    min: prefix.len(),
-                    max: None,
-                },
-            },
+            Self::ParamSpec(prefix, _) => {
+                let required = prefix
+                    .iter()
+                    .filter(|param| {
+                        matches!(
+                            param,
+                            PrefixParam::PosOnly(_, _, Required::Required)
+                                | PrefixParam::Pos(_, _, Required::Required)
+                        )
+                    })
+                    .count();
+                ArgCounts {
+                    positional: ArgCount {
+                        min: required,
+                        max: None,
+                    },
+                    keyword: ArgCount::any_allowed(),
+                    overall: ArgCount {
+                        min: required,
+                        max: None,
+                    },
+                }
+            }
         }
     }
 }
@@ -1201,7 +1213,7 @@ mod tests {
             QuantifiedKind::TypeVar,
             PreInferenceVariance::Invariant,
         );
-        let quantified_ty = Type::Quantified(Box::new(q));
+        let quantified_ty = Type::Quantified(q);
         let default = DefaultValue::with_display(quantified_ty.clone(), "default".to_owned());
 
         // Visit should yield the inner type from ty, not the display metadata.
@@ -1235,8 +1247,7 @@ mod tests {
             QuantifiedKind::TypeVar,
             PreInferenceVariance::Invariant,
         );
-        let mut default =
-            DefaultValue::with_display(Type::Quantified(Box::new(q)), "default".to_owned());
+        let mut default = DefaultValue::with_display(Type::Quantified(q), "default".to_owned());
 
         // VisitMut should be able to mutate the inner type.
         default.visit_mut(&mut |ty: &mut Type| {

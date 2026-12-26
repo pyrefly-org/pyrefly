@@ -43,7 +43,6 @@ use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
-use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
 use pyrefly_types::type_output::DisplayOutput;
 use pyrefly_types::type_output::TypeOutput;
 use pyrefly_types::type_var::Restriction;
@@ -72,6 +71,7 @@ use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::callable::contains_argument_bindings;
 use crate::alt::expr::TypeOrExpr;
 use crate::alt::unwrap::HintRef;
@@ -99,7 +99,7 @@ struct CalledOverload<'f> {
     arg_errors: ErrorCollector,
     call_errors: ErrorCollector,
     specialization_errors: Vec<TypeVarSpecializationError>,
-    return_type_errors: Vec<ShapeDslDiagnostic>,
+    return_type_errors: Vec<ReturnTypeResolutionError>,
     defaults_used: SmallSet<Quantified>,
     /// Maps each argument's position to the parameter it was matched against.
     argmap: ArgMap,
@@ -287,7 +287,7 @@ impl<'a, Ans: LookupAnswer> ArgsExpander<'a, Ans> {
             }
 
             // a constraind typevar argument is one of its constraints, so expand like a union ie try each constraint against overloads + union the matched returns
-            Type::Quantified(q) => match q.restriction(self.solver) {
+            Type::Quantified(q) => match &*q.restriction(self.solver) {
                 Restriction::Constraints(constraints) => constraints.clone(),
                 _ => Vec::new(),
             },
@@ -303,19 +303,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         overload_table: &OverloadTable,
         t: Type,
-    ) -> (Type, Vec<ShapeDslDiagnostic>) {
+        range: TextRange,
+    ) -> (Type, Vec<ReturnTypeResolutionError>) {
         let per_row = self.solver().per_row(overload_table, || {
-            self.solver().for_return_boundary(t.clone(), self)
+            let (mut ty, shape_errors) = self.solver().for_return_boundary(t.clone(), self);
+            let has_lookup = ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_)));
+            if has_lookup {
+                self.prepare_type_lookups(&mut ty);
+            }
+            (ty, shape_errors, has_lookup)
         });
-        let shape_diagnostics = if per_row.len() == 1 {
-            per_row.first().1.clone()
+        let single_row = per_row.len() == 1;
+        let mut errors = if single_row {
+            per_row
+                .first()
+                .1
+                .iter()
+                .cloned()
+                .map(ReturnTypeResolutionError::Shape)
+                .collect()
         } else {
             Vec::new()
         };
-        let per_row = per_row.mapped(|(result, _)| result);
+        // A synthesized lookup call can itself finish returns. Evaluate it only
+        // after the row-local solver answers have been restored.
+        let per_row = per_row.mapped(|(mut ty, _, has_lookup)| {
+            if has_lookup {
+                let lookup_errors = self.normalize_type_lookups(&mut ty, range);
+                // Like shape evaluation, a failure in one of several potential
+                // solutions must not become a selected-call diagnostic.
+                if single_row {
+                    errors.extend(
+                        lookup_errors
+                            .into_iter()
+                            .map(ReturnTypeResolutionError::TypeLookup),
+                    );
+                }
+            }
+            ty
+        });
         (
             self.combine_overload_results(per_row, overload_table),
-            shape_diagnostics,
+            errors,
         )
     }
 
@@ -330,7 +359,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return first.clone();
         }
         if overload_table.is_ambiguous() {
-            return match self.disambiguate_overload_results(&per_row) {
+            let vars: Vec<Var> = per_row
+                .iter()
+                .flat_map(Type::collect_maybe_placeholder_vars)
+                .collect();
+            return match self.disambiguate_overload_results(&per_row, &vars) {
                 Some(index) => per_row[index].clone(),
                 None => self.heap.mk_any_implicit(),
             };
@@ -962,7 +995,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             builder = builder.with_detail(arity_mismatch);
         } else {
-            builder = builder.with_errors_as_details(closest_overload_call_errors);
+            builder = builder.with_errors_as_nested_details(closest_overload_call_errors);
         }
         builder.emit();
     }
@@ -1086,22 +1119,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     false
                 };
+                let materialize_agreed_lambda = |position, value: CallValue<'_>| {
+                    if !matches!(value.as_type_or_expr(), TypeOrExpr::Expr(Expr::Lambda(_))) {
+                        return None;
+                    }
+                    let mut inferred_types = matched_overloads.iter().map(|overload| {
+                        overload.argmap.arg_to_param.get(&position)?.arg_ty.as_ref()
+                    });
+                    let first = inferred_types.next()??;
+                    if first.may_contain_placeholder_var()
+                        || !inferred_types.all(|ty| ty == Some(first))
+                    {
+                        return None;
+                    }
+                    let materialized = first.materialize(self);
+                    let changed = &materialized != first;
+                    Some((owner.push(materialized), changed))
+                };
                 let self_offset = usize::from(self_obj.is_some());
-                // Materializing re-infers arguments kept as expressions, such as lambdas, without
-                // the parameter type as a hint. Each matched overload has already inferred them
-                // with its hint and recorded those errors, so errors from this inference would
-                // only be unhinted duplicates.
+                // Re-inferring an expression without a hint can manufacture gradual ambiguity.
+                // Use an agreed lambda type when available, but materialize any genuine `Any`.
+                // Suppress diagnostics from the fallback probe: each candidate was already
+                // checked with its own hint.
                 let materialize_errors = self.error_swallower();
                 let materialized_args = args
                     .iter()
                     .enumerate()
                     .map(|(i, arg)| {
-                        let (materialized_arg, arg_changed) =
-                            if should_materialize(ArgumentKey::Positional(self_offset + i)) {
-                                arg.materialize(self, &materialize_errors, &owner, self)
-                            } else {
-                                (arg.clone(), false)
-                            };
+                        let position = ArgumentKey::Positional(self_offset + i);
+                        let (materialized_arg, arg_changed) = if !should_materialize(position) {
+                            (arg.clone(), false)
+                        } else if let CallArg::Arg(value) = arg
+                            && let Some((ty, changed)) = materialize_agreed_lambda(position, *value)
+                        {
+                            (CallArg::ty(ty, arg.range()), changed)
+                        } else {
+                            arg.materialize(self, &materialize_errors, &owner, self)
+                        };
                         changed |= arg_changed;
                         materialized_arg
                     })
@@ -1110,13 +1164,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .iter()
                     .enumerate()
                     .map(|(i, kw)| {
-                        let (materialized_kw, kw_changed) =
-                            if should_materialize(ArgumentKey::Keyword(i)) {
-                                kw.materialize(self, &materialize_errors, &owner, self)
-                            } else {
-                                (kw.clone(), false)
-                            };
-                        changed |= kw_changed;
+                        let position = ArgumentKey::Keyword(i);
+                        let (materialized_kw, arg_changed) = if !should_materialize(position) {
+                            (kw.clone(), false)
+                        } else if kw.arg.is_some()
+                            && let Some((ty, changed)) =
+                                materialize_agreed_lambda(position, kw.value)
+                        {
+                            (
+                                CallKeyword {
+                                    value: CallValue::Plain(TypeOrExpr::Type(ty, kw.value.range())),
+                                    ..kw.clone()
+                                },
+                                changed,
+                            )
+                        } else {
+                            kw.materialize(self, &materialize_errors, &owner, self)
+                        };
+                        changed |= arg_changed;
                         materialized_kw
                     })
                     .collect::<Vec<_>>();
@@ -1175,6 +1240,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .iter()
                     .map(|o| o.res.clone())
                     .collect::<Vec<_>>(),
+                &placeholder_vars,
             );
             if let Some(idx) = selected_overload {
                 let overload = matched_overloads
@@ -1221,28 +1287,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn disambiguate_overload_results(&self, results: &[Type]) -> Option<usize> {
+    /// `vars` are the vars that `results` share with code outside the overloads.
+    fn disambiguate_overload_results(&self, results: &[Type], vars: &[Var]) -> Option<usize> {
+        if results.len() == 1 {
+            return Some(0); // avoid making `vars` opaque when there is nothing to compare
+        }
         // Step 6: does there exist a return type that is consistent with all materializations of
         // every other return type? If so, use this return type. Else, return Any.
         //
         // We check materializations so that we end up with the most "general" return type. E.g.,
         // if the candidates are `A[None]` and `A[Any]`, we want to select `A[Any]`.
         //
-        // First, find a candidate return type.
-        let mut candidate = 0;
-        for (i, result) in results.iter().enumerate().skip(1) {
-            if !self.is_consistent(&result.materialize(self), &results[candidate]) {
-                candidate = i;
-            }
-        }
-        // We've already checked every return type after the candidate.
-        // Check every return type before the candidate.
-        for result in results.iter().take(candidate) {
-            if !self.is_consistent(&result.materialize(self), &results[candidate]) {
-                return None;
-            }
-        }
-        Some(candidate)
+        // That several overloads match is no evidence for the type of an unsolved var, so these
+        // checks must not solve `vars`. E.g., indexing an empty list with `Any` has the candidates
+        // `T` and `list[T]`, and solving `T` to make them consistent would infer a list that
+        // contains itself.
+        self.solver()
+            .with_opaque_vars(vars, self.module().key(), || {
+                // First, find a candidate return type.
+                let mut candidate = 0;
+                for (i, result) in results.iter().enumerate().skip(1) {
+                    if !self.is_consistent(&result.materialize(self), &results[candidate]) {
+                        candidate = i;
+                    }
+                }
+                // We've already checked every return type after the candidate.
+                // Check every return type before the candidate.
+                for result in results.iter().take(candidate) {
+                    if !self.is_consistent(&result.materialize(self), &results[candidate]) {
+                        return None;
+                    }
+                }
+                Some(candidate)
+            })
     }
 
     /// Collect placeholder vars from self_obj and Type-valued arguments.

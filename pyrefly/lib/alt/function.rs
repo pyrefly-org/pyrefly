@@ -53,6 +53,7 @@ use pyrefly_types::quantified::QuantifiedIdentity;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
+use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::BoundMethod;
@@ -181,7 +182,7 @@ impl OverrideCorrespondence {
             AnnotationTarget::Return(_) => Some(Self::Return),
             AnnotationTarget::ArgsParam(_) => Some(Self::Varargs),
             AnnotationTarget::KwargsParam(_) => Some(Self::Kwargs),
-            AnnotationTarget::Param(name) => {
+            AnnotationTarget::Param(name) | AnnotationTarget::InitReceiver(name) => {
                 let params = &def.parameters;
                 if let Some(index) = params.posonlyargs.iter().position(|p| &p.name().id == name) {
                     return Some(Self::PositionalOnly(index));
@@ -668,23 +669,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .next()
                 .is_some_and(|p| !p.is_variadic() && p.annotation().is_none())
         {
-            if let Some(cls) = &defining_cls {
+            if defining_cls.is_some() {
                 // An earlier alias can bind an instance while classmethod binds a class.
                 // Quantify the receiver so each call retains its own return type.
-                let mut instance = self.heap.mk_class_type(self.as_class_type_unchecked(cls));
-                // The bound accepts every specialization of the defining class.
-                instance.subst_mut_fn(&mut |q| {
-                    Some(Quantified::as_gradual_type_helper(q.kind(), None, self))
-                });
-                let class = self.heap.mk_type_of(instance.clone());
-                let receiver = Quantified::receiver(
+                let receiver = Quantified::type_var(
+                    Name::new_static("Receiver"),
                     QuantifiedIdentity::new(
                         self.module().key(),
                         AnchorIndex::first(QuantifiedAnchor::Function(def_index)),
                         QuantifiedOrigin::MethodReceiver,
                     ),
-                    Name::new_static("Receiver"),
-                    self.unions(vec![instance, class]),
+                    PreInferenceVariance::Undefined,
                 );
                 self_type = Some(self.heap.mk_quantified(receiver.clone()));
                 receiver_tparam = Some(receiver);
@@ -1562,7 +1557,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let owner = Owner::new();
                     let upper_mp = qs
                         .iter()
-                        .map(|q| (*q, owner.push(q.upper_bound(self, self.heap))))
+                        .map(|q| (q.id(), owner.push(q.upper_bound(self, self.heap))))
                         .collect();
                     let upper_ty = expected_ty.clone().subst(&upper_mp);
                     let default_errors = self.error_collector();
@@ -1820,8 +1815,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 resolved_param_types.insert(x.name.id.clone(), ty.clone());
             }
             if let Type::Args(q) = &ty {
-                let range = x.annotation.as_deref().map_or(x.name.range, Ranged::range);
-                paramspec_args = Some((q.clone(), range));
+                paramspec_args = Some(q.clone());
             }
             Param::Varargs(Some(x.name.id.clone()), ty)
         }));
@@ -1880,8 +1874,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 resolved_param_types.insert(x.name.id.clone(), ty.clone());
             }
             if let Type::Kwargs(q) = &ty {
-                let range = x.annotation.as_deref().map_or(x.name.range, Ranged::range);
-                paramspec_kwargs = Some((q.clone(), range));
+                paramspec_kwargs = Some(q.clone());
             }
 
             if let Type::Unpack(unpack, UnpackKind::Kwargs) = &ty
@@ -1928,36 +1921,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             errors,
         );
 
-        let (paramspec, invalid_paramspec) = match (paramspec_args, paramspec_kwargs) {
-            (Some((args, _)), Some((kwargs, _))) if args == kwargs => {
-                (Some((*args).clone()), false)
-            }
-            (Some((_, range)), None) | (None, Some((_, range))) => {
+        let paramspec = if let Some(q) = &paramspec_args
+            && paramspec_args == paramspec_kwargs
+        {
+            Some(q.clone())
+        } else if paramspec_args != paramspec_kwargs {
+            if paramspec_args.is_some() != paramspec_kwargs.is_some() {
                 self.error(
                     errors,
-                    range,
+                    def.range,
                     ErrorKind::InvalidParamSpec,
                     "`ParamSpec` *args and **kwargs must be used together".to_owned(),
                 );
-                (None, true)
+            } else {
+                self.error(
+                    errors,
+                    def.range,
+                    ErrorKind::InvalidParamSpec,
+                    "*args and **kwargs must come from the same `ParamSpec`".to_owned(),
+                );
             }
-            (Some((_, args_range)), Some((_, kwargs_range))) => {
-                errors
-                    .error_builder(
-                        kwargs_range,
-                        ErrorKind::InvalidParamSpec,
-                        "*args and **kwargs must come from the same `ParamSpec`".to_owned(),
-                    )
-                    .with_annotation(
-                        args_range,
-                        "`*args` uses a different `ParamSpec`".to_owned(),
-                    )
-                    .emit();
-                (None, true)
-            }
-            (None, None) => (None, false),
-        };
-        if invalid_paramspec {
             // If ParamSpec args and kwargs are invalid, fall back to Any
             params = params
                 .into_iter()
@@ -1971,7 +1954,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     _ => p,
                 })
                 .collect();
-        } else if paramspec.is_none() {
+            None
+        } else {
             params = params
                 .into_iter()
                 .filter_map(|p| match p {
@@ -1979,7 +1963,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     _ => Some(p),
                 })
                 .collect();
-        }
+            None
+        };
         FunctionParamsResult {
             params,
             paramspec,
@@ -2141,7 +2126,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if matches!(
                     q.identity().origin,
                     QuantifiedOrigin::SelfOf | QuantifiedOrigin::UnboundMethodSelf
-                ) && let Restriction::Bound(bound) = q.restriction(self) =>
+                ) && let Restriction::Bound(bound) = &*q.restriction(self) =>
             {
                 Some(bound.clone())
             }
@@ -2325,7 +2310,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // the type isn't callable.
             let substitution_map: SmallMap<_, _> = new_tparams
                 .iter()
-                .map(|p| (p, p.as_gradual_type(self)))
+                .map(|p| (p.id(), p.as_gradual_type(self)))
                 .collect();
             return inferred_ty.subst(&substitution_map.iter().map(|(k, v)| (*k, v)).collect());
         }
@@ -2475,9 +2460,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 n
             };
 
-            let is_q = |ty: &Type| matches!(ty, Type::Quantified(x) if **x == *q);
+            let is_q = |ty: &Type| matches!(ty, Type::Quantified(x) if *x == *q);
             if q.kind() == QuantifiedKind::TypeVar
-                && !matches!(q.restriction(self), Restriction::Constraints(_))
+                && !matches!(*q.restriction(self), Restriction::Constraints(_))
                 && signature_types().map(&occurrences).sum::<usize>() == 1
                 && signature_types().any(|ty| match ty {
                     Type::Union(union) => union.members.iter().any(is_q),
@@ -2490,7 +2475,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::UnnecessaryTypeVar,
                     format!(
                         "Type variable `{}` appears only once in the signature of `{name}`",
-                        q.name
+                        q.name()
                     ),
                 );
             }
@@ -2517,7 +2502,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::PossiblyUnsolvedTypeVar,
                     format!(
                         "Type variable `{}` may go unsolved if a call to `{name}` omits argument `{}`",
-                        q.name,
+                        q.name(),
                         first
                             .name()
                             .expect("parameters of a function definition are named"),
@@ -3327,7 +3312,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn subst_function(&self, tparams: &TParams, func: Function) -> Function {
         let mp = tparams
             .as_vec()
-            .map(|p| (p, p.upper_bound(self, self.heap)));
+            .map(|p| (p.id(), p.upper_bound(self, self.heap)));
         match self
             .heap
             .mk_function(func)

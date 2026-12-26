@@ -68,6 +68,7 @@ use crate::module::typeshed::typeshed;
 use crate::state::load::FileContents;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
+use crate::state::module_timings::ModuleTimings;
 use crate::state::require::Require;
 use crate::state::require::RequireLevels;
 use crate::state::state::State;
@@ -809,6 +810,114 @@ fn test_one_shot_transaction_rejects_export_changes() {
         ))),
     )]);
     transaction.run(&handles, Require::Errors, None);
+}
+
+/// The `(module, step)` rows of `timings`' report for the modules in `modules`.
+fn timing_rows(timings: &ModuleTimings, modules: &[&str]) -> Vec<(String, String)> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("timings.csv");
+    timings.report(&path).unwrap();
+    let mut rows = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let [module, step, _] = line.split(',').collect::<Vec<_>>()[..] else {
+                panic!("malformed row: {line}");
+            };
+            modules
+                .contains(&module)
+                .then(|| (module.to_owned(), step.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+fn memory_handle(env: &TestEnv, name: &str) -> Handle {
+    Handle::new(
+        ModuleName::from_str(name),
+        ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+        env.sys_info(),
+    )
+}
+
+/// The `(module, step)` rows of the timing report of checking `main`, for `main` and `foo`.
+fn report_timings_rows(main: &str, foo: &str) -> Vec<(String, String)> {
+    let mut env = TestEnv::new();
+    env.add("main", main);
+    env.add("foo", foo);
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_one_shot_transaction(Require::Exports);
+    transaction.set_memory(env.get_memory());
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "main")], Require::Errors, None);
+    timing_rows(&timings, &["main", "foo"])
+}
+
+fn rows(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.map(|(module, step)| ((*module).to_owned(), (*step).to_owned()))
+}
+
+/// https://github.com/pyrefly-org/pyrefly/issues/6039
+#[test]
+fn test_report_timings_of_dependency_importing_itself() {
+    assert_eq!(
+        report_timings_rows("import foo\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Load"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A key of a dependency that is solved on demand is timed as work of the dependency's
+/// Solutions step, although the dependency never runs that step.
+#[test]
+fn test_report_timings_of_key_solved_on_demand() {
+    assert_eq!(
+        report_timings_rows("import foo\nfoo.x\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Answers"),
+            ("foo", "Ast"),
+            ("foo", "Exports"),
+            ("foo", "Load"),
+            ("foo", "Solutions"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A star import forces the wildcard calculation of the imported module, whose Exports step ran in
+/// an earlier transaction. That is timed as work of the imported module's Exports step.
+#[test]
+fn test_report_timings_of_exports_forced_later() {
+    let mut env = TestEnv::new();
+    env.add("main", "from foo import x\n");
+    env.add("star", "from foo import *\n");
+    env.add("foo", "x = 1\n");
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_committable_transaction(Require::Exports, None);
+    transaction.as_mut().set_memory(env.get_memory());
+    transaction
+        .as_mut()
+        .run(&[memory_handle(&env, "main")], Require::Errors, None);
+    state.commit_transaction(transaction, None);
+
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "star")], Require::Errors, None);
+    assert_eq!(timing_rows(&timings, &["foo"]), rows(&[("foo", "Exports")]));
 }
 
 #[test]
@@ -3151,12 +3260,12 @@ fn test_environment_outside_any_config() {
     assert!(errors.is_empty(), "expected no errors, got {errors:?}");
 
     let app_dep = import_handle(&transaction, &main, "dep");
-    assert!(app_dep.importer_site_package_path().is_some());
+    assert!(app_dep.importer_environment().is_some());
     assert_eq!(
         import_handle(&transaction, &app_dep, "dep2"),
         import_handle(&transaction, &main, "dep2")
     );
-    assert_eq!(dep.importer_site_package_path(), None);
+    assert_eq!(dep.importer_environment(), None);
     assert_eq!(app_dep.path(), dep.path());
 }
 
@@ -3241,10 +3350,7 @@ fn test_library_all_errors_reported_once() {
             .filter(|handle| handle.path().as_path() == lib_path)
             .collect::<Vec<_>>();
         assert_eq!(lib_handles.len(), 1, "{lib_handles:?}");
-        assert_eq!(
-            lib_handles[0].importer_site_package_path().is_none(),
-            own_handle
-        );
+        assert_eq!(lib_handles[0].importer_environment().is_none(), own_handle);
         let errors = transaction
             .get_all_errors()
             .collect_display_errors()
@@ -3256,4 +3362,215 @@ fn test_library_all_errors_reported_once() {
     check(&transaction, false);
     transaction.run(&[mylib], Require::Errors, None);
     check(&transaction, true);
+}
+
+#[test]
+fn test_bundled_third_party_stub_uses_importer_environment() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+
+    for (app, env, field, field_type) in [
+        ("app_a", "env_a", "tag_a", "int"),
+        ("app_b", "env_b", "tag_b", "str"),
+    ] {
+        let app_dir = root.join(app);
+        let env_dir = root.join(env);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(env_dir.join("sklearn")).unwrap();
+        fs::create_dir_all(env_dir.join("numpy")).unwrap();
+        fs::create_dir_all(env_dir.join("docker/transport")).unwrap();
+        fs::create_dir_all(env_dir.join("requests")).unwrap();
+        fs::create_dir_all(env_dir.join("urllib3")).unwrap();
+
+        fs::write(
+            app_dir.join(ConfigFile::PYREFLY_FILE_NAME),
+            format!(
+                "python-version = '3.12'\nsite-packages-path = ['../{env}']\nskip-interpreter-query = true\n[errors]\nuntyped-import = false\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(env_dir.join("sklearn/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("sklearn/dummy.py"), "").unwrap();
+
+        fs::write(env_dir.join("numpy/py.typed"), "").unwrap();
+        fs::write(
+            env_dir.join("numpy/__init__.pyi"),
+            format!("class ndarray:\n    {field}: {field_type}\n"),
+        )
+        .unwrap();
+        fs::write(env_dir.join("numpy/random.pyi"), "class RandomState: ...\n").unwrap();
+
+        fs::write(env_dir.join("docker/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("docker/transport/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("docker/transport/basehttpadapter.py"), "").unwrap();
+
+        fs::write(env_dir.join("requests/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("requests/adapters.py"), "").unwrap();
+
+        fs::write(env_dir.join("urllib3/py.typed"), "").unwrap();
+        fs::write(env_dir.join("urllib3/__init__.pyi"), "").unwrap();
+        fs::write(
+            env_dir.join("urllib3/connectionpool.pyi"),
+            format!("class HTTPConnectionPool:\n    {field}: {field_type}\n"),
+        )
+        .unwrap();
+
+        fs::write(
+            app_dir.join("main.py"),
+            format!(
+                "from typing import assert_type\n\
+                 from docker.transport.basehttpadapter import BaseHTTPAdapter\n\
+                 from numpy import ndarray\n\
+                 from sklearn.dummy import DummyClassifier\n\
+                 from urllib3.connectionpool import HTTPConnectionPool\n\
+                 \n\
+                 arr = DummyClassifier().predict(None)\n\
+                 assert_type(arr, ndarray)\n\
+                 assert_type(arr.{field}, {field_type})\n\
+                 \n\
+                 pool = BaseHTTPAdapter().get_connection_with_tls_context(None, None)\n\
+                 assert_type(pool, HTTPConnectionPool)\n\
+                 assert_type(pool.{field}, {field_type})\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let main_a =
+        handle_from_module_path(&state, ModulePath::filesystem(root.join("app_a/main.py")));
+    let main_b =
+        handle_from_module_path(&state, ModulePath::filesystem(root.join("app_b/main.py")));
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.run(&[main_a.dupe(), main_b.dupe()], Require::Everything, None);
+    let errors = transaction
+        .get_errors([&main_a, &main_b])
+        .collect_display_errors();
+    assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+}
+
+/// Two apps share a Python environment, and each has its own `numpy` in its `search-path`. A
+/// bundled third-party stub that they import still resolves `numpy` in the environment.
+///
+/// This is currently intentional. A stub takes the importer's site-package path, because that path
+/// describes the Python environment that both run in. A `search-path` belongs to the project whose
+/// config sets it, and does not apply to the modules that the project imports. Checking the
+/// project's directory or passing `--config` are options for using one config for every module.
+#[test]
+fn test_bundled_third_party_stub_ignores_importer_search_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let write_numpy = |dir: &str, field: &str| {
+        let numpy = root.join(dir).join("numpy");
+        fs::create_dir_all(&numpy).unwrap();
+        fs::write(numpy.join("py.typed"), "").unwrap();
+        fs::write(
+            numpy.join("__init__.pyi"),
+            format!("class ndarray:\n    {field}: int\n"),
+        )
+        .unwrap();
+        fs::write(numpy.join("random.pyi"), "class RandomState: ...\n").unwrap();
+    };
+    write_numpy("env", "installed");
+    fs::create_dir_all(root.join("env/sklearn")).unwrap();
+    fs::write(root.join("env/sklearn/__init__.py"), "").unwrap();
+    fs::write(root.join("env/sklearn/dummy.py"), "").unwrap();
+    for (app, field) in [("app_a", "tag_a"), ("app_b", "tag_b")] {
+        write_numpy(&format!("{app}/stubs"), field);
+        fs::write(
+            root.join(app).join(ConfigFile::PYREFLY_FILE_NAME),
+            "search-path = ['stubs']\nsite-packages-path = ['../env']\nskip-interpreter-query = true\n[errors]\nuntyped-import = false\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(app).join("main.py"),
+            format!(
+                "from typing import assert_type\n\
+                 from numpy import ndarray\n\
+                 from sklearn.dummy import DummyClassifier\n\
+                 arr = DummyClassifier().predict(None)\n\
+                 assert_type(arr, ndarray)\n\
+                 assert_type(arr.{field}, int)\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let mains = ["app_a", "app_b"].map(|app| {
+        handle_from_module_path(
+            &state,
+            ModulePath::filesystem(root.join(app).join("main.py")),
+        )
+    });
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.run(&mains, Require::Everything, None);
+    for main in &mains {
+        let stub = import_handle(&transaction, main, "sklearn.dummy");
+        assert_ne!(
+            import_handle(&transaction, &stub, "numpy"),
+            import_handle(&transaction, main, "numpy")
+        );
+        let errors = transaction.get_errors([main]).collect_display_errors();
+        assert!(!errors.is_empty());
+    }
+}
+
+/// A notebook's cells can run separately, so an exit in one cell leaves the code of the next cells
+/// checked, with the names that the earlier cells bound. The defaults of a named tuple may be set in
+/// the cell after the one that defines it.
+#[test]
+fn test_notebook_exit_in_cell_leaves_later_cells_checked() {
+    let temp_dir = TempDir::new().unwrap();
+    let notebook_path = temp_dir.path().join("test.ipynb");
+    let cell = |source: &str| {
+        format!(
+            r#"{{"cell_type": "code", "execution_count": null, "metadata": {{}}, "outputs": [], "source": {}}}"#,
+            serde_json::to_string(source).unwrap()
+        )
+    };
+    let cells = [
+        cell("import sys\nx: int = 1\nraise ValueError()"),
+        cell("y: int = x\nz: int = \"bad\"\nsys.exit(1)"),
+        cell("w: int = \"also bad\"\nmissing"),
+        cell("from collections import namedtuple\nP = namedtuple(\"P\", [\"a\"])"),
+        cell("P.__new__.__defaults__ = (1,)\nP().b"),
+    ];
+    let notebook = format!(
+        r#"{{"cells": [{}], "metadata": {{}}, "nbformat": 4, "nbformat_minor": 4}}"#,
+        cells.join(", ")
+    );
+    fs::write(&notebook_path, notebook).unwrap();
+
+    let mut config = ConfigFile::default();
+    config.python_environment.set_empty_to_default();
+    config.configure();
+    let config = ArcId::new(config);
+    let sys_info = config.get_sys_info();
+    let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+    let handle = Handle::new(
+        ModuleName::from_str("test"),
+        ModulePath::filesystem(notebook_path),
+        sys_info,
+    );
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().run(&[handle.dupe()], Require::Errors, None);
+    state.commit_transaction(t, None);
+    let errors = state.transaction().get_errors([&handle]).collect_errors();
+    assert!(errors.hints.is_empty(), "no cell is labeled unreachable");
+    let errors = errors
+        .ordinary
+        .into_iter()
+        .map(|e| e.msg().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        vec![
+            "`Literal['bad']` is not assignable to `int`".to_owned(),
+            "`Literal['also bad']` is not assignable to `int`".to_owned(),
+            "Could not find name `missing`".to_owned(),
+            "Object of class `P` has no attribute `b`".to_owned(),
+        ]
+    );
 }

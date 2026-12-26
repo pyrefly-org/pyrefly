@@ -403,7 +403,7 @@ pub(super) fn type_to_indexed_shape(
             Vec::new(),
         ),
         Type::ElementOfTypeVarTuple(quantified) => {
-            insert_indexed_type_variable(table, quantified.name.to_string(), Vec::new())
+            insert_indexed_type_variable(table, quantified.name().to_string(), Vec::new())
         }
         Type::TypeGuard(inner) => {
             let inner = type_to_indexed_shape(context, inner, table);
@@ -503,6 +503,7 @@ pub(super) fn type_to_indexed_shape(
         Type::Materialization => indexed_named_leaf(table, "Materialization"),
         Type::Falsy => indexed_named_leaf(table, "Falsy"),
         Type::Truthy => indexed_named_leaf(table, "Truthy"),
+        Type::HasAttr(_) => indexed_named_leaf(table, "HasAttr"),
         Type::Var(_) => indexed_named_leaf(table, "typing.Any"),
         Type::IntTuple(_) => indexed_named_leaf(table, "IntTuple"),
         Type::NamedInts(_) => indexed_named_leaf(table, "NamedInts"),
@@ -510,6 +511,7 @@ pub(super) fn type_to_indexed_shape(
         Type::Series(schema) => type_to_indexed_shape(context, &schema.underlying_type(), table),
         Type::Int(_) => indexed_named_leaf(table, "Int"),
         Type::TypeLevelDslCall(_) => indexed_named_leaf(table, "type_level_dsl_call"),
+        Type::TypeLookupApplication(_) => indexed_named_leaf(table, "type_lookup"),
         Type::TypeForm(inner) => {
             let inner = type_to_indexed_shape(context, inner, table);
             insert_indexed_named(table, "typing.TypeForm", vec![inner], None, Vec::new())
@@ -666,7 +668,7 @@ fn param_spec_to_indexed_shape(
     param_spec: &Quantified,
     table: &mut TypeTableBuilder,
 ) -> usize {
-    debug_assert_eq!(param_spec.kind, QuantifiedKind::ParamSpec);
+    debug_assert_eq!(param_spec.kind(), QuantifiedKind::ParamSpec);
     quantified_to_indexed_shape(context, param_spec, table)
 }
 
@@ -677,10 +679,10 @@ fn quantified_to_indexed_shape(
 ) -> usize {
     let bounds = quantified_restriction_indexed_bounds(
         context,
-        quantified.restriction(&context.type_env),
+        &quantified.restriction(&context.type_env),
         table,
     );
-    insert_indexed_type_variable(table, quantified.name.to_string(), bounds)
+    insert_indexed_type_variable(table, quantified.name().to_string(), bounds)
 }
 
 fn quantified_restriction_indexed_bounds(

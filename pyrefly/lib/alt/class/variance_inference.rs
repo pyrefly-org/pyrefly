@@ -162,6 +162,11 @@ impl VarianceRequirement {
             }
         }
     }
+
+    fn compatible(&self) -> bool {
+        self.declared
+            .is_none_or(|declared| declared.union(self.variance) == declared)
+    }
 }
 
 fn declared_variance(param: &Quantified) -> Option<Variance> {
@@ -241,6 +246,18 @@ impl InferenceState {
 
     fn effective(self) -> Variance {
         self.direction().map_or(Variance::Bivariant, Into::into)
+    }
+
+    /// Nominal comparison and inference use the same direction for an unused parameter.
+    /// For an inferred `TypeVar`, the variance inference test succeeds in both directions,
+    /// and the typing spec checks covariance first.
+    fn nominal_direction(self, param: &Quantified) -> DirectionalVariance {
+        self.direction()
+            .unwrap_or(if param.kind() == QuantifiedKind::TypeVar {
+                DirectionalVariance::Covariant
+            } else {
+                DirectionalVariance::Invariant
+            })
     }
 
     fn merge(self, incoming: Self) -> Self {
@@ -431,7 +448,7 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
                     }
                     _ => false,
                 };
-                match q.restriction(self) {
+                match &*q.restriction(self) {
                     Restriction::Bound(bound) => absorbs_bound(bound),
                     Restriction::Constraints(bounds) => {
                         !bounds.is_empty() && bounds.iter().all(absorbs_bound)
@@ -612,6 +629,14 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
             }
             Type::Unpack(inner, _) => {
                 self.on_type(path, inner, on_edge, on_var);
+            }
+            Type::TypeLookupApplication(lookup) => {
+                let state = path
+                    .compose_direction(DirectionalVariance::Invariant)
+                    .into_state();
+                for operand in lookup.args.iter() {
+                    operand.for_each_free_quantified(&mut |q| on_var(q, state));
+                }
             }
             Type::Int(dim) => {
                 // Symbolic integer expressions contain types, all invariant.
@@ -796,9 +821,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.discover_variance_classes(without_data_fields, class, &mut env);
         self.variance_fixpoint(without_data_fields, &mut env, VariancePhase::Structural);
 
-        // At convergence, provisional directions are real inputs to argument comparison.
-        // An unanswered slot still compares invariantly when used as a nominal argument.
-        // Preserve completed directions, then let those comparisons only strengthen them.
+        // Promote completed structural directions before accounting for the nominal
+        // ordering of unused parameters. The nominal pass can only strengthen them.
         let mut nominal = false;
         for params in env.values_mut() {
             for state in params.values_mut() {
@@ -897,9 +921,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             match phase {
                 VariancePhase::Structural => state,
-                VariancePhase::Nominal => InferenceState::Grounded(
-                    state.direction().unwrap_or(DirectionalVariance::Invariant),
-                ),
+                VariancePhase::Nominal => InferenceState::Grounded(state.nominal_direction(param)),
             }
         };
         // Declarations attached to a type application can be stale after incremental edits.
@@ -933,7 +955,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let variance = inferred
                 .and_then(|params| params.get(param).copied())
                 .unwrap_or_else(|| InferenceState::from_quantified(param))
-                .effective();
+                .nominal_direction(param)
+                .into();
             let entry = result.entry(param.name().clone()).or_insert(variance);
             if *entry != variance {
                 *entry = Variance::Invariant;
@@ -1010,7 +1033,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && tparams.iter().any(|param| {
                 param.kind() == QuantifiedKind::TypeVar && declared_variance(param).is_some()
             });
-        let incompatible = |declared: Variance, required| declared.union(required) != declared;
         if !protocol
             && !tparams.iter().any(|q| {
                 matches!(
@@ -1036,7 +1058,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Decide from the snapshot the collection classified against, so the
                 // verdict and the recorded uses cannot disagree.
                 let declared = requirement.declared;
-                let invalid = declared.is_some_and(|declared| incompatible(declared, variance));
+                let invalid = !requirement.compatible();
                 // This is a protocol advice convention, not a constraint on the parameter.
                 let suggested = match variance {
                     Variance::Bivariant => Variance::Covariant,
@@ -1063,97 +1085,141 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.variance_requirements(selection, class, tparams, &env)
             });
 
-        for (idx, param, declared, suggested, invalid) in invalid {
-            let full = required
+        for (idx, param, declared_variance, suggested_variance, invalid) in invalid {
+            let variance_requirement = required
                 .get(param)
                 .expect("the readout includes every root parameter");
-            let (kind, witnesses) = if !invalid {
-                (ErrorKind::VarianceMismatch, full)
-            } else if let Some(reduced) = &without_fields {
-                let reduced = reduced
+            let param_name = param.name();
+            let param_name = if tparams
+                .iter()
+                .filter(|p| p.name() == param_name)
+                .nth(1)
+                .is_some()
+            {
+                format!("`{param_name}` (parameter {})", idx + 1)
+            } else {
+                format!("`{param_name}`")
+            };
+            let declared_variance =
+                declared_variance.expect("variance diagnostics check an explicit declaration");
+            if invalid {
+                let reduced_variance_requirement = without_fields
+                    .as_ref()
+                    .expect("the reduced readout exists when any parameter is invalid")
                     .get(param)
                     .expect("the reduced readout has the same root parameters");
-                if reduced
-                    .declared
-                    .is_some_and(|declared| incompatible(declared, reduced.variance))
-                {
-                    (ErrorKind::InvalidVariance, reduced)
-                } else {
-                    (ErrorKind::InvalidVarianceDataField, full)
-                }
-            } else {
-                (ErrorKind::InvalidVariance, full)
-            };
-            let name = param.name();
-            let name = if tparams.iter().filter(|p| p.name() == name).nth(1).is_some() {
-                format!("`{name}` (parameter {})", idx + 1)
-            } else {
-                format!("`{name}`")
-            };
-            let class_name = class.name(self);
-            let declared = declared.expect("variance diagnostics check an explicit declaration");
-            if invalid {
-                // Report every contradicting use at its own range so that suppressing one
-                // offending site leaves the others reported.
-                assert!(
-                    !witnesses.bad_uses.is_empty(),
-                    "an invalid aggregate has at least one contradicting use"
+                self.report_invalid_variance(
+                    class,
+                    declared_variance,
+                    variance_requirement,
+                    reduced_variance_requirement,
+                    param,
+                    &param_name,
+                    &env,
+                    errors,
                 );
-                let mut reported: SmallSet<TextRange> = SmallSet::new();
-                for witness in &witnesses.bad_uses {
-                    let (range, subject) = self.variance_witness(class, &witness.source);
-                    let sites = match &witness.source {
-                        // Root data fields are omitted from the reduced readout, so their
-                        // source witnesses always belong to the full coefficients.
-                        VarianceSource::DataField(field) => self.data_field_sites(
-                            class,
-                            field,
-                            param,
-                            declared,
-                            &env,
-                            witness.variance,
-                        ),
-                        VarianceSource::Base(_) | VarianceSource::Method(..) => None,
-                    };
-                    // Synthetic members have no source range; ordinary sites need no allocation.
-                    let fallback = [(range.unwrap_or_else(|| class.range(self)), witness.variance)];
-                    for &(range, variance) in sites.as_deref().unwrap_or(&fallback) {
-                        if !reported.insert(range) {
-                            continue;
-                        }
-                        errors
-                            .error_builder(
-                                range,
-                                kind,
-                                format!(
-                                    "Type variable {name} in class `{class_name}` is declared {declared}, but is used in {variance} position",
-                                ),
-                            )
-                            .with_detail(format!(
-                                "{subject} uses this type variable in {variance} position",
-                            ))
-                            .emit();
-                    }
-                }
-                continue;
-            }
-            let message = format!(
-                "Type variable {name} in class `{class_name}` is declared as {declared}, but could be {suggested} based on its usage"
-            );
-            let mut error = errors.error_builder(class.range(self), kind, message);
-            for witness in witnesses.witnesses() {
-                let (range, subject) = self.variance_witness(class, &witness.source);
-                let detail = format!(
-                    "{subject} uses this type variable in {} position",
-                    witness.variance
+            } else {
+                self.report_variance_mismatch(
+                    class,
+                    declared_variance,
+                    suggested_variance,
+                    variance_requirement,
+                    &param_name,
+                    errors,
                 );
-                if let Some(range) = range {
-                    error = error.with_annotation(range, detail.clone());
-                }
-                error = error.with_detail(detail);
             }
-            error.emit();
         }
+    }
+
+    fn report_invalid_variance(
+        &self,
+        class: &Class,
+        declared_variance: Variance,
+        full_variance_requirement: &VarianceRequirement,
+        reduced_variance_requirement: &VarianceRequirement,
+        param: &Quantified,
+        param_name: &str,
+        env: &SmallMap<Class, SmallMap<Quantified, InferenceState>>,
+        errors: &ErrorCollector,
+    ) {
+        let (variance_requirement, error_kind) = if reduced_variance_requirement.compatible() {
+            // The variance would be valid with data fields removed.
+            (
+                full_variance_requirement,
+                ErrorKind::InvalidVarianceDataField,
+            )
+        } else {
+            (reduced_variance_requirement, ErrorKind::InvalidVariance)
+        };
+        // Report every contradicting use at its own range so that suppressing one
+        // offending site leaves the others reported.
+        assert!(
+            !variance_requirement.bad_uses.is_empty(),
+            "an invalid aggregate has at least one contradicting use"
+        );
+        let mut reported: SmallSet<TextRange> = SmallSet::new();
+        for witness in &variance_requirement.bad_uses {
+            let (range, subject) = self.variance_witness(class, &witness.source);
+            let data_field_sites = match &witness.source {
+                // Root data fields are omitted from the reduced readout, so their
+                // source witnesses always belong to the full coefficients.
+                VarianceSource::DataField(field) => self.data_field_sites(
+                    class,
+                    field,
+                    param,
+                    declared_variance,
+                    env,
+                    witness.variance,
+                ),
+                VarianceSource::Base(_) | VarianceSource::Method(..) => None,
+            };
+            // Synthetic members have no source range; ordinary sites need no allocation.
+            let fallback = [(range.unwrap_or_else(|| class.range(self)), witness.variance)];
+            for &(range, variance) in data_field_sites.as_deref().unwrap_or(&fallback) {
+                if !reported.insert(range) {
+                    continue;
+                }
+                let class_name = class.name(self);
+                errors.error_builder(
+                    range,
+                    error_kind,
+                    format!(
+                        "Type variable {param_name} in class `{class_name}` is declared {declared_variance}, but is used in {variance} position",
+                    ),
+                ).with_detail(format!(
+                    "{subject} uses this type variable in {variance} position",
+                )).emit();
+            }
+        }
+    }
+
+    fn report_variance_mismatch(
+        &self,
+        class: &Class,
+        declared_variance: Variance,
+        suggested_variance: Variance,
+        variance_requirement: &VarianceRequirement,
+        param_name: &str,
+        errors: &ErrorCollector,
+    ) {
+        let class_name = class.name(self);
+        let message = format!(
+            "Type variable {param_name} in class `{class_name}` is declared as {declared_variance}, but could be {suggested_variance} based on its usage"
+        );
+        let mut error =
+            errors.error_builder(class.range(self), ErrorKind::VarianceMismatch, message);
+        for witness in variance_requirement.witnesses() {
+            let (range, subject) = self.variance_witness(class, &witness.source);
+            let detail = format!(
+                "{subject} uses this type variable in {} position",
+                witness.variance
+            );
+            if let Some(range) = range {
+                error = error.with_annotation(range, detail.clone());
+            }
+            error = error.with_detail(detail);
+        }
+        error.emit();
     }
 
     /// Where a data field that joins class-body definitions contradicts `declared`: each owned
@@ -1295,7 +1361,7 @@ mod tests {
                     .next()
                     .unwrap()
                     .clone();
-                let member = Type::Quantified(Box::new(q));
+                let member = Type::Quantified(q);
                 let specialized = specialized_object.to_type();
                 // A constrained object is not the top type.
                 assert!(!solver.variance_absorbs(&specialized, &member));
@@ -1345,7 +1411,7 @@ class Data(Generic[Co, U]): ...
                     ClassType::new(class, TArgs::new(params, vec![arg, Type::None])).to_type()
                 };
                 let want = apply(params.dupe(), object.clone());
-                let got = apply(params.dupe(), Type::Quantified(Box::new(co.clone())));
+                let got = apply(params.dupe(), Type::Quantified(co.clone()));
                 assert!(solver.variance_absorbs(&want, &got));
                 let stale = Quantified::type_var(
                     co.name().clone(),
@@ -1371,7 +1437,7 @@ class Data(Generic[Co, U]): ...
                     // Coefficients require aligned, current parameter declarations.
                     assert!(!solver.variance_absorbs(
                         &want,
-                        &apply(snapshot.dupe(), Type::Quantified(Box::new(co.clone())))
+                        &apply(snapshot.dupe(), Type::Quantified(co.clone()))
                     ));
                     assert!(!solver.variance_absorbs(&apply(snapshot, object.clone()), &got));
                 }

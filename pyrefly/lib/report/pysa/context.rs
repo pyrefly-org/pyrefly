@@ -34,6 +34,7 @@ use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::types::decorated_function::UndecoratedFunction;
 use crate::binding::binding::KeyDecoratedFunction;
 use crate::binding::bindings::Bindings;
+use crate::binding::use_def::UseDefWalk;
 use crate::report::pysa::PysaSolutions;
 use crate::report::pysa::class::ClassId;
 use crate::report::pysa::function::FuncDefPosition;
@@ -117,8 +118,7 @@ impl<'a> PysaResolver<'a> {
     /// The handle of `module` as the current module imports it, which can be a copy of `module`
     /// checked in the current module's Python environment.
     pub(crate) fn imported_handle(&self, module: &Module) -> Handle {
-        self.transaction
-            .imported_handle(&self.current_handle, module.key())
+        self.type_env.module_handle(module.key())
     }
 
     /// Resolve pysa solutions for a given module, demanding it to Solutions
@@ -138,14 +138,7 @@ impl<'a> PysaResolver<'a> {
     /// as the current module imports it, which can be a copy checked in the current module's
     /// Python environment.
     pub(crate) fn class_id(&self, class: &Class) -> ClassId {
-        let handle = self
-            .transaction
-            .imported_handle(&self.current_handle, class.module_key());
-        let metadata = self
-            .transaction
-            .get_bindings_metadata(&handle)
-            .expect("the module of a class that Pysa exports is loaded");
-        ClassId::from_class(class, &metadata)
+        ClassId::from_class(class, self.type_env.metadata(class.module_key()))
     }
 
     /// Look up cached pysa solutions by ModuleId. The module must have been
@@ -178,13 +171,16 @@ impl<'a> PysaResolver<'a> {
             .unwrap_or_default()
     }
 
+    /// The definition of the name use `name` in the current module, by `walk`, a walk over the
+    /// module's bindings.
     pub(crate) fn find_definition_for_name_use(
         &self,
+        walk: &mut UseDefWalk<'_>,
         name: &Identifier,
         preference: FindPreference,
     ) -> Option<FindDefinitionItemWithDocstring> {
         self.transaction
-            .find_definition_for_name_use(&self.current_handle, name, preference)
+            .find_definition_for_name_use_with_walk(walk, &self.current_handle, name, preference)
             .unwrap_or(None)
     }
 

@@ -67,7 +67,7 @@ pub(crate) struct ShapeIntBoundSolution {
 /// Whether `q` is a `TypeVar` whose bound represents one entire shape.
 pub(crate) fn has_int_tuple_bound(q: &Quantified, env: &dyn TypeEnv) -> bool {
     q.kind() == QuantifiedKind::TypeVar
-        && matches!(q.restriction(env), Restriction::Bound(Type::IntTuple(_)))
+        && matches!(*q.restriction(env), Restriction::Bound(Type::IntTuple(_)))
 }
 
 /// Preserve the shape domain when an `IntTuple`-bounded variable has no precise solution.
@@ -82,7 +82,7 @@ pub(crate) fn quantified_gradual_type(q: &Quantified, env: &dyn TypeEnv) -> Type
 /// The gradual form of `q`, ignoring any default it declares.
 pub(crate) fn quantified_gradual_type_without_default(q: &Quantified, env: &dyn TypeEnv) -> Type {
     if q.kind() == QuantifiedKind::TypeVar
-        && let Restriction::Bound(bound @ Type::IntTuple(_)) = q.restriction(env)
+        && let Restriction::Bound(bound @ Type::IntTuple(_)) = &*q.restriction(env)
     {
         bound.clone()
     } else {
@@ -125,22 +125,16 @@ fn canonicalize_int_tuples_sequence(candidate: &Type, env: &dyn TypeEnv, heap: &
                     .collect(),
             ))
         }
-        Type::Union(union) => {
-            let display_name = union.display_name.clone();
-            let mut normalized = unions(
-                union
-                    .members
+        Type::Union(union) => union.clone().map_members(|members| {
+            unions(
+                members
                     .iter()
                     .map(|member| canonicalize_int_tuples_sequence(member, env, heap))
                     .collect(),
                 env,
                 heap,
-            );
-            if let Type::Union(normalized_union) = &mut normalized {
-                normalized_union.display_name = display_name;
-            }
-            normalized
-        }
+            )
+        }),
         _ => candidate.clone(),
     }
 }
@@ -160,7 +154,7 @@ pub(crate) fn normalize_shape_tuple_bound_candidate(
     if quantified.kind() != QuantifiedKind::TypeVar {
         return None;
     }
-    match quantified.restriction(env) {
+    match &*quantified.restriction(env) {
         Restriction::Bound(Type::IntTuple(_)) => Some(candidate.clone()),
         Restriction::Bound(bound) if is_int_tuples_type(bound, env) => {
             Some(canonicalize_int_tuples_sequence(candidate, env, heap))
@@ -184,7 +178,7 @@ pub(crate) fn normalize_shape_int_bound_solution(
     if quantified.kind() != QuantifiedKind::TypeVar {
         return None;
     }
-    let Restriction::Bound(bound) = quantified.restriction(env) else {
+    let Restriction::Bound(bound) = &*quantified.restriction(env) else {
         return None;
     };
     let exact_int_bound = is_gradual_size(bound);
@@ -267,7 +261,6 @@ pub(crate) fn simplify_shape_type(ty: &mut Type, env: &dyn TypeEnv) {
 
 #[cfg(test)]
 mod tests {
-    use pyrefly_types::identity::IdentityIgnored;
     use pyrefly_types::lit_int::LitInt;
     use pyrefly_types::shaped_array::IntTuple;
     use pyrefly_types::test_type_env::TestTypeEnv;
@@ -318,26 +311,20 @@ mod tests {
     fn canonicalizes_union_of_int_tuples_sequences() {
         let env = &TestTypeEnv::new();
         let raw_shape = |n| Type::Tuple(Tuple::Concrete(vec![LitInt::new(n).to_explicit_type()]));
-        let candidate = Type::Union(Box::new(Union {
-            members: vec![
-                Type::Tuple(Tuple::Concrete(vec![raw_shape(2)])),
-                Type::Tuple(Tuple::Concrete(vec![raw_shape(3)])),
-            ],
-            display_name: IdentityIgnored(None),
-        }));
+        let candidate = Type::Union(Box::new(Union::new(vec![
+            Type::Tuple(Tuple::Concrete(vec![raw_shape(2)])),
+            Type::Tuple(Tuple::Concrete(vec![raw_shape(3)])),
+        ])));
         assert_eq!(
             canonicalize_int_tuples_sequence(&candidate, env, &TypeHeap::new()),
-            Type::Union(Box::new(Union {
-                members: vec![
-                    Type::Tuple(Tuple::Concrete(vec![
-                        IntTuple::new(vec![Int::Literal(2)], env).to_shape_arg_type(),
-                    ])),
-                    Type::Tuple(Tuple::Concrete(vec![
-                        IntTuple::new(vec![Int::Literal(3)], env).to_shape_arg_type(),
-                    ])),
-                ],
-                display_name: IdentityIgnored(None),
-            }))
+            Type::Union(Box::new(Union::new(vec![
+                Type::Tuple(Tuple::Concrete(vec![
+                    IntTuple::new(vec![Int::Literal(2)], env).to_shape_arg_type(),
+                ])),
+                Type::Tuple(Tuple::Concrete(vec![
+                    IntTuple::new(vec![Int::Literal(3)], env).to_shape_arg_type(),
+                ])),
+            ])))
         );
     }
 }

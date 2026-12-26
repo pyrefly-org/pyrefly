@@ -13,6 +13,7 @@ use std::hash::Hash;
 use std::mem;
 use std::slice;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use dupe::Dupe;
 use parse_display::Display;
@@ -68,6 +69,7 @@ use crate::named_ints::NamedInts;
 use crate::param_spec::ParamSpec;
 use crate::quantified::Quantified;
 use crate::quantified::QuantifiedAnchor;
+use crate::quantified::QuantifiedId;
 use crate::quantified::QuantifiedKind;
 use crate::quantified::QuantifiedOrigin;
 use crate::quantified::TypeVarLike;
@@ -77,10 +79,12 @@ use crate::shaped_array::IntTuple;
 use crate::simplify::unions;
 use crate::special_form::SpecialForm;
 use crate::stdlib::Stdlib;
+use crate::tparam_scope::TParamScope;
 use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
 use crate::type_level_dsl::ShapeDslDiagnostic;
 use crate::type_level_dsl::TypeLevelDslCall;
+use crate::type_lookup::TypeLookupApplication;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::Restriction;
@@ -152,16 +156,15 @@ impl TParams {
     pub fn empty_ref() -> &'static Self {
         &EMPTY_TPARAMS
     }
+
+    pub fn empty_arc() -> &'static Arc<Self> {
+        static EMPTY: LazyLock<Arc<TParams>> = LazyLock::new(|| Arc::new(TParams::default()));
+        &EMPTY
+    }
 }
 
-/// Implement `VisitMut` for `Arc<TParams>` as a no-op.
-///
-/// This is not technically correct, because TParams can contain types inside
-/// the bounds on `Quantified`, but we only use `VisitMut` to eliminate `Var`s,
-/// and we do not need to eliminate vars on tparams.
-///
-/// Without making this simplifying assumption we would not be able to use `Arc`
-/// to share the `TParams`.
+/// A no-op, because `TParams` contain no types: a `TypeEnv` holds the bounds and defaults of
+/// type parameters.
 impl VisitMut<Type> for Arc<TParams> {
     fn recurse_mut(&mut self, _: &mut dyn FnMut(&mut Type)) {}
 }
@@ -654,11 +657,7 @@ impl TArgs {
                 let mut ty = substitution.substitute_into(ty.clone());
                 ty.transform_mut(&mut |x| {
                     if let Type::Union(u) = x {
-                        let mut merged = unions(mem::take(&mut u.members), env, &heap);
-                        if let Type::Union(merged_u) = &mut merged {
-                            merged_u.display_name.0 = u.display_name.0.take();
-                        }
-                        *x = merged;
+                        *x = u.map_members(|members| unions(members, env, &heap));
                     }
                 });
                 ty
@@ -676,20 +675,20 @@ impl TArgs {
         })))
     }
 
-    pub fn substitution_map(&self) -> SmallMap<&Quantified, &Type> {
-        let tparams = self.tparams();
-        let tys = self.as_slice();
-        tparams.iter().zip(tys.iter()).collect()
+    pub fn substitution_map(&self) -> SmallMap<QuantifiedId<'_>, &Type> {
+        self.iter_paired()
+            .map(|(param, arg)| (param.id(), arg))
+            .collect()
     }
 
     /// Resolve the declaration placeholders a constructor signature still contained when read.
     /// Arguments already specialized at that point must not be substituted a second time.
-    pub fn inferred_args_substitution(&self, before: &Self) -> SmallMap<&Quantified, &Type> {
+    pub fn inferred_args_substitution(&self, before: &Self) -> SmallMap<QuantifiedId<'_>, &Type> {
         self.iter_paired()
             .zip(before.as_slice())
             .filter_map(|((param, after), before)| {
-                (matches!(before, Type::Quantified(q) if &**q == param) && before != after)
-                    .then_some((param, after))
+                (matches!(before, Type::Quantified(q) if q == param) && before != after)
+                    .then_some((param.id(), after))
             })
             .collect()
     }
@@ -724,7 +723,7 @@ impl TArgs {
                 Some(receiver) => {
                     let mp = self.substitution_map();
                     ty.subst_mut_fn_with_receiver(
-                        &mut |q| mp.get(q).map(|t| (*t).clone()),
+                        &mut |q| mp.get(&q.id()).map(|t| (*t).clone()),
                         receiver,
                     );
                 }
@@ -739,14 +738,15 @@ impl TArgs {
     }
 }
 
-pub struct Substitution<'a>(SmallMap<&'a Quantified, &'a Type>);
+/// Replaces type parameters with types.
+pub struct Substitution<'a>(SmallMap<QuantifiedId<'a>, &'a Type>);
 
 impl<'a> Substitution<'a> {
     /// Builds a substitution for a prefix of `tparams` by pairing `args` with the first
     /// `args.len()` parameters.
     pub fn for_prefix(tparams: &'a TParams, args: &'a [Type]) -> Self {
         assert!(args.len() <= tparams.len());
-        Self(tparams.iter().zip(args).collect())
+        Self(tparams.iter().map(Quantified::id).zip(args).collect())
     }
 
     pub(crate) fn substitute_into_mut(&self, ty: &mut Type) {
@@ -1126,11 +1126,75 @@ pub enum SuperObj {
     Class(ClassType, SuperReceiver),
 }
 
+/// Records that a union was written with a named type alias, so it can be displayed by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionDisplay {
+    pub name: (ModuleName, Name),
+    alias_members: Arc<[Type]>,
+}
+
+impl UnionDisplay {
+    /// The members of `members` that are not in the alias, or `None` if `members` no longer
+    /// contains every member of the alias.
+    pub fn extras<'a>(&self, members: &'a [Type]) -> Option<Vec<&'a Type>> {
+        // Fast path for a union that is exactly the alias, the common case.
+        if *self.alias_members == *members {
+            return Some(Vec::new());
+        }
+        if !self.alias_members.iter().all(|m| members.contains(m)) {
+            return None;
+        }
+        Some(
+            members
+                .iter()
+                .filter(|m| !self.alias_members.contains(m))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct Union {
     pub members: Vec<Type>,
-    pub display_name: IdentityIgnored<Option<(ModuleName, Name)>>,
+    display: IdentityIgnored<Option<UnionDisplay>>,
+}
+
+impl Union {
+    pub fn new(members: Vec<Type>) -> Self {
+        Self::with_display(members, None)
+    }
+
+    pub fn with_display(members: Vec<Type>, display: Option<UnionDisplay>) -> Self {
+        Self {
+            members,
+            display: IdentityIgnored(display),
+        }
+    }
+
+    pub fn display(&self) -> Option<&UnionDisplay> {
+        self.display.as_ref()
+    }
+
+    /// Record that this union is the type alias `name`, or clear its alias if `name` is `None`.
+    pub fn set_alias(&mut self, name: Option<(ModuleName, Name)>) {
+        self.display.0 = name.map(|name| UnionDisplay {
+            name,
+            alias_members: self.members.as_slice().into(),
+        });
+    }
+
+    /// Rebuild the union with `f`, keeping its alias.
+    pub fn map_members(&mut self, f: impl FnOnce(Vec<Type>) -> Type) -> Type {
+        let display = self.display.0.take();
+        let mut result = f(mem::take(&mut self.members));
+        if let Type::Union(union) = &mut result
+            && let Some(display) = display
+        {
+            union.display.0 = Some(display);
+        }
+        result
+    }
 }
 
 // Note: The fact that Literal and LiteralString are at the front is important for
@@ -1145,6 +1209,8 @@ pub enum Type {
     /// boundaries; experimental `MapIntTuples` parameter patterns instead expose the ordinary
     /// collection view appropriate to regular or unpacked variadic parameters.
     TypeLevelDslCall(Box<TypeLevelDslCall>),
+    /// A type lookup whose operands have not yet been specialized.
+    TypeLookupApplication(Box<TypeLookupApplication>),
     /// A function declared using the `def` keyword.
     /// Note that the FunctionKind metadata doesn't participate in subtyping, and thus two types with distinct metadata are still subtypes.
     Function(Box<Function>),
@@ -1218,13 +1284,13 @@ pub enum Type {
     Forall(Box<Forall<Forallable>>),
     Var(Var),
     /// The type of a value which is annotated with a type var.
-    Quantified(Box<Quantified>),
+    Quantified(Quantified),
     /// The type of type var _value_ itself, after it has been bound to a function or a class.
     /// This is equivalent to Type::TypeVar/ParamSpec/TypeVarTuple as a value, but when used
     /// in a type annotation, it becomes Type::Quantified.
-    QuantifiedValue(Box<Quantified>),
+    QuantifiedValue(Quantified),
     /// When we unpack a Type::Quantified TypeVarTuple, this is what we get
-    ElementOfTypeVarTuple(Box<Quantified>),
+    ElementOfTypeVarTuple(Quantified),
     TypeGuard(Box<Type>),
     TypeIs(Box<Type>),
     /// Used for special form `Annotated[T, ...]`.
@@ -1242,17 +1308,17 @@ pub enum Type {
     Concatenate(Box<[PrefixParam]>, Box<Type>),
     ParamSpecValue(ParamList),
     /// The type of a value which is annotated with `P.args`.
-    Args(Box<Quantified>),
+    Args(Quantified),
     /// The type of a value which is annotated with `P.kwargs`.
-    Kwargs(Box<Quantified>),
+    Kwargs(Quantified),
     /// The type of the _value_ `P.args`.
     /// This is equivalent to `typing.ParamSpecArgs`, but when used in a type annotation it
     /// becomes Type::Args.
-    ArgsValue(Box<Quantified>),
+    ArgsValue(Quantified),
     /// The type of the _value_ `P.kwargs`.
     /// This is equivalent to `typing.ParamSpecKwargs`, but when used in a type annotation it
     /// becomes Type::Kwargs.
-    KwargsValue(Box<Quantified>),
+    KwargsValue(Quantified),
     /// Used to represent a type that has a value representation, e.g. a class
     Type(Box<Type>),
     /// TypeForm[T] — a type form object (PEP 747).
@@ -1304,6 +1370,9 @@ pub enum Type {
     /// operand `x: A` of `x or y` is returned only when it is truthy, so it contributes
     /// `A & Truthy` to the result, and a later falsy narrow removes that member.
     Truthy,
+    /// Every value that has the named attribute. `hasattr(x, "attr")` narrows `x` by intersecting
+    /// it with this type.
+    HasAttr(Name),
     None,
 }
 
@@ -1315,6 +1384,7 @@ impl Visit for Type {
             Type::Callable(x) => x.visit(f),
             Type::Overloaded(x) => x.visit(f),
             Type::TypeLevelDslCall(x) => x.visit(f),
+            Type::TypeLookupApplication(x) => x.args.visit(f),
             Type::Function(x) => x.visit(f),
             Type::BoundMethod(x) => x.visit(f),
             Type::Overload(x) => x.visit(f),
@@ -1357,7 +1427,7 @@ impl Visit for Type {
             Type::KwargsValue(x) => x.visit(f),
             Type::Type(x) | Type::LiteralAlias(x) => x.visit(f),
             Type::TypeForm(x) => x.visit(f),
-            Type::Ellipsis | Type::Falsy | Type::Truthy => {}
+            Type::Ellipsis | Type::Falsy | Type::Truthy | Type::HasAttr(_) => {}
             Type::Any(x) => x.visit(f),
             Type::Never(x) => x.visit(f),
             Type::TypeAlias(x) => x.visit(f),
@@ -1378,6 +1448,7 @@ impl VisitMut for Type {
             Type::Callable(x) => x.visit_mut(f),
             Type::Overloaded(x) => x.visit_mut(f),
             Type::TypeLevelDslCall(x) => x.visit_mut(f),
+            Type::TypeLookupApplication(x) => x.args.visit_mut(f),
             Type::Function(x) => x.visit_mut(f),
             Type::BoundMethod(x) => x.visit_mut(f),
             Type::Overload(x) => x.visit_mut(f),
@@ -1420,7 +1491,7 @@ impl VisitMut for Type {
             Type::KwargsValue(x) => x.visit_mut(f),
             Type::Type(x) | Type::LiteralAlias(x) => x.visit_mut(f),
             Type::TypeForm(x) => x.visit_mut(f),
-            Type::Ellipsis | Type::Falsy | Type::Truthy => {}
+            Type::Ellipsis | Type::Falsy | Type::Truthy | Type::HasAttr(_) => {}
             Type::Any(x) => x.visit_mut(f),
             Type::Never(x) => x.visit_mut(f),
             Type::TypeAlias(x) => x.visit_mut(f),
@@ -1752,14 +1823,35 @@ impl Type {
     }
 
     fn visit_type_variables<'a>(&'a self, f: &mut dyn FnMut(TypeVariable<'a>)) {
-        fn visit<'a>(ty: &'a Type, f: &mut dyn FnMut(TypeVariable<'a>)) {
-            if let Some(tv) = TypeVariable::new(ty) {
-                f(tv);
-                return;
-            }
-            ty.recurse_type_variable_positions(&mut |inside| visit(inside, f));
+        self.visit_type_variables_impl::<true>(f);
+    }
+
+    fn visit_type_variables_impl<'a, const VISIT_LOOKUP_OPERANDS: bool>(
+        &'a self,
+        f: &mut dyn FnMut(TypeVariable<'a>),
+    ) {
+        if !VISIT_LOOKUP_OPERANDS && matches!(self, Type::TypeLookupApplication(_)) {
+            return;
         }
-        visit(self, f)
+        if let Some(tv) = TypeVariable::new(self) {
+            f(tv);
+        } else {
+            self.recurse_type_variable_positions(&mut |inside| {
+                inside.visit_type_variables_impl::<VISIT_LOOKUP_OPERANDS>(f);
+            });
+        }
+    }
+
+    /// Variables that a gradual comparison may constrain. A lookup's result
+    /// does not provide evidence about its operands.
+    pub fn collect_maybe_placeholder_vars_for_any(&self) -> Vec<Var> {
+        let mut vars = Vec::new();
+        self.visit_type_variables_impl::<false>(&mut |t| {
+            if let TypeVariable::Var(var) = t {
+                vars.push(var);
+            }
+        });
+        vars
     }
 
     pub fn for_each_quantified<'a>(&'a self, f: &mut impl FnMut(&'a Quantified)) {
@@ -1825,57 +1917,65 @@ impl Type {
         }
     }
 
-    /// The mutable form of [`Type::recurse_with_type_parameter_scopes`].
-    pub(crate) fn recurse_with_type_parameter_scopes_mut(
+    /// Visits the immediate children of this type, with the type parameters that are in scope there.
+    #[inline]
+    pub fn recurse_in_scope_mut(
         &mut self,
-        in_scope: &mut Vec<Quantified>,
-        f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+        scope: &TParamScope,
+        f: &mut impl FnMut(&mut Type, &TParamScope),
     ) {
-        fn recurse_forall<T: VisitMut<Type>>(
-            forall: &mut Forall<T>,
-            in_scope: &mut Vec<Quantified>,
-            f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
-        ) {
-            let old_len = in_scope.len();
-            in_scope.extend(forall.tparams.iter().cloned());
-            // Match `VisitMut` for `Arc<TParams>`: do not mutate bounds/defaults or clone the Arc.
-            forall.body.visit_mut(&mut |ty| f(ty, in_scope));
-            in_scope.truncate(old_len);
-        }
-
         fn recurse_overload(
             overload: &mut Overload,
-            in_scope: &mut Vec<Quantified>,
-            f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+            scope: &TParamScope,
+            f: &mut dyn FnMut(&mut Type, &TParamScope),
         ) {
             for signature in &mut overload.signatures {
                 match signature {
                     OverloadType::Function(function) => {
-                        function.visit_mut(&mut |ty| f(ty, in_scope));
+                        function.visit_mut(&mut |ty| f(ty, scope));
                     }
-                    OverloadType::Forall(forall) => recurse_forall(forall, in_scope, f),
+                    OverloadType::Forall(forall) => {
+                        scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+                    }
                 }
             }
-            overload.metadata.visit_mut(&mut |ty| f(ty, in_scope));
+            overload.metadata.visit_mut(&mut |ty| f(ty, scope));
         }
 
         match self {
-            Type::Forall(forall) => recurse_forall(forall, in_scope, f),
-            Type::Overload(overload) => recurse_overload(overload, in_scope, f),
+            Type::Forall(forall) => {
+                scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+            }
+            Type::Overload(overload) => recurse_overload(overload, scope, f),
             Type::BoundMethod(method) => {
-                f(&mut method.obj, in_scope);
+                f(&mut method.obj, scope);
                 match &mut method.func {
                     BoundMethodType::Function(function) => {
-                        function.visit_mut(&mut |ty| f(ty, in_scope));
+                        function.visit_mut(&mut |ty| f(ty, scope));
                     }
-                    BoundMethodType::Forall(forall) => recurse_forall(forall, in_scope, f),
-                    BoundMethodType::Overload(overload) => recurse_overload(overload, in_scope, f),
+                    BoundMethodType::Forall(forall) => {
+                        scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+                    }
+                    BoundMethodType::Overload(overload) => recurse_overload(overload, scope, f),
                 }
             }
-            Type::TypeLevelDslCall(call) => {
-                call.subst_parts_mut(in_scope, &mut |ty, in_scope| f(ty, in_scope));
+            Type::TypeLevelDslCall(call) => call.subst_parts_mut(scope, f),
+            _ => self.recurse_mut(&mut |ty| f(ty, scope)),
+        }
+    }
+
+    /// Like `recurse_in_scope_mut`, but visits only the positions that
+    /// `recurse_type_variable_positions` visits.
+    pub fn recurse_with_type_parameter_scopes_mut(
+        &mut self,
+        scope: &TParamScope,
+        f: &mut dyn FnMut(&mut Type, &TParamScope),
+    ) {
+        match self {
+            Type::ClassType(_) | Type::SelfType(_) | Type::Literal(_) => {
+                self.recurse_type_variable_positions_mut(&mut |ty| f(ty, scope))
             }
-            _ => self.recurse_type_variable_positions_mut(&mut |inside| f(inside, in_scope)),
+            _ => self.recurse_in_scope_mut(scope, &mut |ty, scope| f(ty, scope)),
         }
     }
 
@@ -1887,7 +1987,7 @@ impl Type {
             in_scope: &mut Vec<&'a Quantified>,
         ) {
             if let Type::Quantified(q) = ty {
-                if !in_scope.contains(&q.as_ref()) {
+                if !in_scope.contains(&q) {
                     f(q);
                 }
                 return;
@@ -2036,42 +2136,37 @@ impl Type {
             ty: &mut Type,
             mp: &mut dyn FnMut(&Quantified) -> Option<Type>,
             receiver: Option<&Type>,
-            shadowed: &mut Vec<Quantified>,
+            scope: &TParamScope,
         ) {
             match ty {
-                Type::SelfType(_) if let Some(receiver) = receiver => *ty = receiver.clone(),
+                Type::SelfType(_) if let Some(receiver) = receiver => {
+                    *ty = receiver.clone();
+                    scope.place(ty);
+                }
                 Type::Quantified(x) => {
-                    if !shadowed.contains(x)
+                    if !scope.declares(x)
                         && let Some(w) = mp(x)
                     {
                         *ty = w;
+                        scope.place(ty);
                     } else if let Some(receiver) = receiver {
                         // Keep the existing Self rules for a declaration's bounds and defaults.
                         ty.subst_self_type_mut(receiver);
                     }
                 }
-                Type::Forall(forall) => {
-                    let old_len = shadowed.len();
-                    shadowed.extend(forall.tparams.iter().cloned());
-                    ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed));
-                    shadowed.truncate(old_len);
-                }
-                Type::TypeLevelDslCall(call) => {
-                    call.subst_parts_mut(shadowed, &mut |x, shadowed| f(x, mp, receiver, shadowed));
-                }
-                _ => ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed)),
+                _ => ty.recurse_in_scope_mut(scope, &mut |x, scope| f(x, mp, receiver, scope)),
             }
         }
-        f(self, mp, receiver, &mut Vec::new());
+        f(self, mp, receiver, &TParamScope::empty());
     }
 
-    pub fn subst_mut(&mut self, mp: &SmallMap<&Quantified, &Type>) {
+    pub fn subst_mut(&mut self, mp: &SmallMap<QuantifiedId<'_>, &Type>) {
         if !mp.is_empty() {
-            self.subst_mut_fn(&mut |x| mp.get(x).map(|t| (*t).clone()));
+            self.subst_mut_fn(&mut |x| mp.get(&x.id()).map(|t| (*t).clone()));
         }
     }
 
-    pub fn subst(mut self, mp: &SmallMap<&Quantified, &Type>) -> Self {
+    pub fn subst(mut self, mp: &SmallMap<QuantifiedId<'_>, &Type>) -> Self {
         self.subst_mut(mp);
         self
     }
@@ -2501,9 +2596,38 @@ impl Type {
         }
     }
 
-    fn promote_one(ty: &mut Type, stdlib: &Stdlib) {
+    /// Drop precision that describes only the value of one expression: an implicit literal
+    /// becomes its class, and a truthiness marker from `x and y` or `x or y` is removed. This
+    /// does not recurse.
+    fn forget_value_precision(ty: &mut Type, stdlib: &Stdlib) {
         Self::promote_implicit_literal(ty, stdlib);
         Self::remove_truthiness_markers(ty);
+    }
+
+    /// Remove each `HasAttr` whose attribute satisfies `removes` from this type and from the
+    /// fallback of an intersection. An intersection left with one member becomes that member, and
+    /// a type left with no members becomes `object`. This does not recurse further.
+    pub fn remove_has_attr(&mut self, stdlib: &Stdlib, removes: &dyn Fn(&Name) -> bool) {
+        let is_removed = |m: &Type| matches!(m, Type::HasAttr(name) if removes(name));
+        let members = match self {
+            Type::HasAttr(name) if removes(name) => Vec::new(),
+            Type::Intersect(x) if x.0.iter().any(is_removed) => {
+                x.0.iter().filter(|m| !is_removed(m)).cloned().collect()
+            }
+            _ => return,
+        };
+        *self = match members.as_slice() {
+            [] => stdlib.object().clone().to_type(),
+            [member] => member.clone(),
+            _ => {
+                let Type::Intersect(x) = self else {
+                    unreachable!("only an intersection keeps two or more members")
+                };
+                x.0 = members;
+                x.1.remove_has_attr(stdlib, removes);
+                return;
+            }
+        };
     }
 
     fn promote_implicit_literal(ty: &mut Type, stdlib: &Stdlib) {
@@ -2528,29 +2652,38 @@ impl Type {
         }
     }
 
-    /// Like `promote` but only recurses into unions.
-    pub fn promote_shallow(mut self, stdlib: &Stdlib) -> Type {
+    /// Widen the type of a captured read: a read, in a nested scope, of a variable that an
+    /// enclosing scope defines. The enclosing scope may assign the variable again before the read
+    /// runs, so precision that describes the value of one assignment does not hold. A narrow that
+    /// the nested scope applies to the read still holds, so this keeps flow narrowing. This
+    /// recurses only into unions.
+    pub fn promote_captured_read(mut self, stdlib: &Stdlib) -> Type {
         match &mut self {
             Type::Union(union) => {
                 for member in &mut union.members {
-                    Self::promote_one(member, stdlib);
+                    Self::forget_value_precision(member, stdlib);
                 }
             }
-            _ => Self::promote_one(&mut self, stdlib),
+            _ => Self::forget_value_precision(&mut self, stdlib),
         }
         self
     }
 
     /// Widen an inferred type for a slot that later assignments can write, such as an attribute,
-    /// a container element or a solved type variable. This removes precision that describes only
-    /// the value of one expression: implicit literals become their class, and truthiness markers
-    /// are removed.
+    /// a container element or a solved type variable. Neither precision that describes only the
+    /// value of one expression nor narrowing that holds only at one point in the flow holds for
+    /// later writes, so this drops both.
     pub fn promote(mut self, stdlib: &Stdlib) -> Type {
         fn g(ty: &mut Type, f: &mut dyn FnMut(&mut Type)) {
             ty.recurse_mut(&mut |ty| g(ty, f));
             f(ty);
         }
-        g(&mut self, &mut |ty| Self::promote_one(ty, stdlib));
+        g(&mut self, &mut |ty| {
+            Self::forget_value_precision(ty, stdlib);
+            // Drop narrowing that holds only at one point in the flow: every `HasAttr` that a
+            // `hasattr` check added.
+            ty.remove_has_attr(stdlib, &|_| true);
+        });
         self
     }
 
@@ -2831,6 +2964,11 @@ impl Type {
         match self {
             Type::Callable(callable) => Some(*callable),
             Type::Function(function) => Some(function.signature),
+            Type::Forall(forall) => match forall.body {
+                Forallable::Function(function) => Some(function.signature),
+                Forallable::Callable(callable) => Some(callable),
+                Forallable::TypeAlias(_) => None,
+            },
             Type::BoundMethod(bound_method) => match bound_method.func {
                 BoundMethodType::Function(function) => Some(function.signature),
                 BoundMethodType::Forall(forall) => Some(forall.body.signature),
@@ -2845,9 +2983,10 @@ impl Type {
         self.toplevel_func_metadata().map(|meta| &meta.kind)
     }
 
-    /// Returns whether some type annotation expresses a type equivalent to this one. The
-    /// annotation may refer to newly defined classes, such as a callback protocol for a callable
-    /// type that the `Callable` special form cannot express.
+    /// Returns whether an annotation usable in `assert_type` can express an equivalent type.
+    /// This does not include forms that are only allowed in a return annotation, such as
+    /// type lookup applications. The annotation may refer to newly defined classes, such as
+    /// a callback protocol for a callable type that the `Callable` special form cannot express.
     pub fn is_spellable(&self) -> bool {
         !self.any(|ty| match ty {
             Type::Overloaded(_)
@@ -2855,7 +2994,8 @@ impl Type {
             | Type::Module(_)
             | Type::SpecialForm(_)
             | Type::TypeAlias(_)
-            | Type::SuperInstance(_) => true,
+            | Type::SuperInstance(_)
+            | Type::TypeLookupApplication(_) => true,
             Type::Literal(_)
             | Type::LiteralString(_)
             | Type::Callable(_)
@@ -2906,6 +3046,7 @@ impl Type {
             | Type::Materialization
             | Type::Falsy
             | Type::Truthy
+            | Type::HasAttr(_)
             | Type::None => false,
         })
     }
@@ -2918,13 +3059,18 @@ impl Type {
 
     /// Materializes `self` in place, children first.
     fn materialize_mut(&mut self, env: &dyn TypeEnv) {
+        // A gradual input is still part of an opaque lookup's identity, not a
+        // gradual part of the result to materialize during assignability checks.
+        if matches!(self, Type::TypeLookupApplication(_)) {
+            return;
+        }
         if self.is_any() {
             *self = Type::Materialization;
             return;
         }
         if let Type::ClassType(cls) = self {
             for (tparam, targ) in cls.targs_mut().iter_paired_mut() {
-                match tparam.restriction(env) {
+                match &*tparam.restriction(env) {
                     Restriction::Bound(bound) => {
                         let original = targ.clone();
                         targ.materialize_mut(env);
@@ -2966,10 +3112,7 @@ impl Type {
 
     /// Creates a union from the provided types without simplifying
     pub fn union(members: Vec<Type>) -> Self {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(None),
-        }))
+        Type::Union(Box::new(Union::new(members)))
     }
 
     /// Returns `true` if this type is an explicit type variable — i.e., a `Quantified` or
@@ -3040,7 +3183,6 @@ mod tests {
     use crate::function::FuncMetadata;
     use crate::function::Function;
     use crate::function::FunctionKind;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::literal::LitStyle;
@@ -3136,7 +3278,7 @@ mod tests {
                 TArgs::new(tparams.dupe(), vec![arg]),
             )
         };
-        let t = Type::Quantified(Box::new(t.clone()));
+        let t = Type::Quantified(t.clone());
         let plain = class_type("Bar", t.clone());
         let specialized = plain.clone().with_django_base(class_type("Baz", t.clone()));
         assert_eq!(specialized.targs().as_slice(), plain.targs().as_slice());
@@ -3250,19 +3392,19 @@ mod tests {
         let q = test_quantified("test.forall", "T");
         let nested = Forallable::Callable(Callable::list(
             ParamList::new(Vec::new()),
-            Type::Quantified(Box::new(q.clone())),
+            Type::Quantified(q.clone()),
         ))
         .forall(Arc::new(TParams::new(vec![q.clone()])));
-        let mixed = Type::concrete_tuple(vec![Type::Quantified(Box::new(q.clone())), nested]);
+        let mixed = Type::concrete_tuple(vec![Type::Quantified(q.clone()), nested]);
         assert_eq!(free_quantifieds(&mixed), vec![q.clone()]);
 
         let overload = Type::Overload(Overload {
             signatures: vec1![
                 OverloadType::Forall(Forall {
                     tparams: Arc::new(TParams::new(vec![q.clone()])),
-                    body: test_function(Type::Quantified(Box::new(q.clone()))),
+                    body: test_function(Type::Quantified(q.clone())),
                 }),
-                OverloadType::Function(test_function(Type::Quantified(Box::new(q.clone())))),
+                OverloadType::Function(test_function(Type::Quantified(q.clone()))),
             ],
             metadata: Box::new(FuncMetadata {
                 kind: FunctionKind::Overload,
@@ -3272,38 +3414,50 @@ mod tests {
         assert_eq!(free_quantifieds(&overload), vec![q.clone()]);
 
         let bound_method = Type::BoundMethod(Box::new(BoundMethod {
-            obj: Type::Quantified(Box::new(q.clone())),
+            obj: Type::Quantified(q.clone()),
             func: BoundMethodType::Forall(Forall {
                 tparams: Arc::new(TParams::new(vec![q.clone()])),
-                body: test_function(Type::Quantified(Box::new(q.clone()))),
+                body: test_function(Type::Quantified(q.clone())),
             }),
         }));
         assert_eq!(free_quantifieds(&bound_method), vec![q.clone()]);
 
         let map = Type::TypeLevelDslCall(Box::new(TypeLevelDslCall::map_int_tuples(
-            TypeLambda::new(q.clone(), Type::Quantified(Box::new(q.clone()))),
-            Type::Quantified(Box::new(q.clone())),
+            TypeLambda::new(q.clone(), Type::Quantified(q.clone())),
+            Type::Quantified(q.clone()),
         )));
         assert_eq!(free_quantifieds(&map), vec![q]);
     }
 
-    /// `display_name` is presentation-only, so two unions with identical members
-    /// but different names must agree across `Eq`, `Ord`, and `TypeEq`.
+    /// Union display metadata is presentation-only, so two unions with identical members
+    /// but different displays must agree across `Eq`, `Ord`, and `TypeEq`.
     #[test]
     fn test_union_display_name_ignored_by_comparisons() {
         let members = vec![Type::None, Type::LiteralString(LitStyle::Implicit)];
-        let named = Union {
-            members: members.clone(),
-            display_name: IdentityIgnored(Some((ModuleName::builtins(), Name::new_static("TA")))),
-        };
-        let anonymous = Union {
-            members,
-            display_name: IdentityIgnored(None),
-        };
+        let mut named = Union::new(members.clone());
+        named.set_alias(Some((ModuleName::builtins(), Name::new_static("TA"))));
+        let anonymous = Union::new(members);
 
         assert_eq!(named, anonymous);
         assert_eq!(named.cmp(&anonymous), Ordering::Equal);
         assert!(named.type_eq(&anonymous, &mut TypeEqCtx::default()));
+    }
+
+    #[test]
+    fn test_union_display_extras() {
+        let mut alias = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        let display = alias.display().unwrap();
+
+        let members = [
+            Type::Ellipsis,
+            Type::LiteralString(LitStyle::Implicit),
+            Type::None,
+        ];
+        assert_eq!(display.extras(&members), Some(vec![&Type::Ellipsis]));
+        assert_eq!(display.extras(&members[1..]), Some(vec![]));
+        // The alias is no longer covered once one of its members is gone.
+        assert_eq!(display.extras(&members[..2]), None);
     }
 
     #[test]

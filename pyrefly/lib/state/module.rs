@@ -13,18 +13,21 @@
 //!
 //! # Ordering Protocol
 //!
+//! Only the holder of a module's computing flag computes or cleans its steps; evictions need only
+//! a `ReadToken` (see `StepsMut`).
+//!
 //! Writer (step computation):
-//!   1. Store step data (ArcSwap::store)
+//!   1. Fill the step's slot (release)
 //!   2. Release-store `current_step`
 //!
 //! Clean:
-//!   1. Reset step data and `current_step` (relaxed — not yet visible)
+//!   1. Reset step data and `current_step`
 //!   2. Release-store `checked` epoch (makes everything visible)
 //!
-//! Reader:
+//! Reader (with a `ReadToken` for the current epoch):
 //!   1. Acquire-load `checked` epoch (synchronizes with clean)
 //!   2. Acquire-load `current_step` (synchronizes with writer)
-//!   3. Load step data from ArcSwap (returns `Arc` — refcounted, safe)
+//!   3. Read the slot, announcing itself unless the value cannot be removed meanwhile
 //!
 //! # Key Invariant: No Epoch Changes During Reads
 //!
@@ -40,6 +43,7 @@ use dupe::OptionDupedExt;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use ruff_python_ast::ModModule;
+use ruff_text_size::TextRange;
 
 use crate::alt::answers::Answers;
 use crate::alt::answers::LookupAnswer;
@@ -49,7 +53,6 @@ use crate::export::exports::Exports;
 use crate::export::exports::LookupExport;
 use crate::state::dirty::AtomicComputedDirty;
 use crate::state::dirty::Dirty;
-use crate::state::epoch::AtomicEpoch;
 use crate::state::epoch::Epoch;
 use crate::state::epoch::Epochs;
 use crate::state::errors::ModuleRanges;
@@ -59,9 +62,11 @@ use crate::state::require::Require;
 use crate::state::state::OldData;
 use crate::state::steps::Context;
 use crate::state::steps::ParsedModule;
+use crate::state::steps::ReadToken;
 use crate::state::steps::Step;
 use crate::state::steps::Steps;
 use crate::state::steps::StepsMut;
+use crate::state::steps::StepsWriter;
 
 // ---------------------------------------------------------------------------
 // ModuleState — frozen form, stored in committed StateData
@@ -86,8 +91,7 @@ impl ModuleState {
     /// Create a mutable version for use during a transaction.
     pub(crate) fn clone_for_mutation(&self) -> ModuleStateMut {
         ModuleStateMut {
-            steps: StepsMut::from_frozen(&self.steps),
-            checked: AtomicEpoch::new(self.epochs.checked),
+            steps: StepsMut::from_frozen(&self.steps, self.epochs.checked),
             computed_dirty: AtomicComputedDirty::new(self.epochs.computed, self.dirty),
             require: AtomicRequire::new(self.require),
             computing: Mutex::new(false),
@@ -103,7 +107,6 @@ impl ModuleState {
 #[derive(Debug)]
 pub(crate) struct ModuleStateMut {
     steps: StepsMut,
-    checked: AtomicEpoch,
     computed_dirty: AtomicComputedDirty,
     require: AtomicRequire,
     /// True when a thread is computing or cleaning this module.
@@ -115,8 +118,7 @@ pub(crate) struct ModuleStateMut {
 impl ModuleStateMut {
     pub(crate) fn new(require: Require, now: Epoch) -> Self {
         Self {
-            steps: StepsMut::new(),
-            checked: AtomicEpoch::new(now),
+            steps: StepsMut::new(now),
             computed_dirty: AtomicComputedDirty::new(now, Dirty::default()),
             require: AtomicRequire::new(require),
             computing: Mutex::new(false),
@@ -127,7 +129,7 @@ impl ModuleStateMut {
     // --- Read API ---
 
     pub(crate) fn is_checked(&self, now: Epoch) -> bool {
-        self.checked.load() == now
+        self.steps.is_checked(now)
     }
 
     pub(crate) fn next_step(&self) -> Option<Step> {
@@ -142,54 +144,66 @@ impl ModuleStateMut {
         self.require.load()
     }
 
-    pub(crate) fn get_load(&self) -> Option<Arc<Load>> {
-        self.steps.get_load()
+    pub(crate) fn get_load(&self, token: ReadToken<'_>) -> Option<Arc<Load>> {
+        self.steps.get_load(token)
     }
 
-    pub(crate) fn get_ast(&self) -> Option<Arc<ModModule>> {
-        self.steps.get_ast().map(|parsed| parsed.module())
+    pub(crate) fn get_ast(&self, token: ReadToken<'_>) -> Option<Arc<ModModule>> {
+        self.steps.get_ast(token).map(|parsed| parsed.module())
     }
 
-    pub(crate) fn get_parsed_module(&self) -> Option<Arc<ParsedModule>> {
-        self.steps.get_ast()
+    pub(crate) fn get_parsed_module(&self, token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
+        self.steps.get_ast(token)
     }
 
-    pub(crate) fn get_exports(&self) -> Option<Arc<Exports>> {
-        self.steps.get_exports()
+    pub(crate) fn get_exports(&self, token: ReadToken<'_>) -> Option<Arc<Exports>> {
+        self.steps.get_exports(token)
     }
 
-    pub(crate) fn get_answers(&self) -> Option<Arc<Answers>> {
-        self.steps.get_answers()
+    pub(crate) fn get_answers(&self, token: ReadToken<'_>) -> Option<Arc<Answers>> {
+        self.steps.get_answers(token)
     }
 
-    pub(crate) fn with_answers<R>(&self, f: impl for<'a> FnOnce(Option<&'a Answers>) -> R) -> R {
-        self.steps.with_answers(f)
+    pub(crate) fn with_answers<R>(
+        &self,
+        token: ReadToken<'_>,
+        f: impl for<'a> FnOnce(Option<&'a Answers>) -> R,
+    ) -> R {
+        self.steps.with_answers(token, f)
     }
 
-    pub(crate) fn get_solutions(&self) -> Option<Arc<Solutions>> {
-        self.steps.get_solutions()
+    pub(crate) fn get_solutions(&self, token: ReadToken<'_>) -> Option<Arc<Solutions>> {
+        self.steps.get_solutions(token)
     }
 
     pub(crate) fn with_solutions<R>(
         &self,
+        token: ReadToken<'_>,
         f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R,
     ) -> R {
-        self.steps.with_solutions(f)
+        self.steps.with_solutions(token, f)
     }
 
-    pub(crate) fn line_count(&self) -> usize {
-        self.steps.line_count()
+    pub(crate) fn line_count(&self, token: ReadToken<'_>) -> usize {
+        self.steps.line_count(token)
     }
 
     // --- Compute Guards ---
 
     /// Blocks until `needed` is computed or this thread should make progress
-    /// toward computing it.
+    /// toward computing it. Before it first blocks, it calls `waiting`, and it drops what
+    /// `waiting` returned when it stops blocking.
     ///
     /// Returns `None` when `needed` is already computed.
     /// Returns `Some(guard)` when this thread should compute the next step.
-    pub(crate) fn try_start_compute(&self, needed: Step) -> Option<ComputeGuard<'_>> {
+    pub(crate) fn try_start_compute<W>(
+        &self,
+        needed: Step,
+        waiting: impl FnOnce() -> W,
+    ) -> Option<ComputeGuard<'_>> {
         let mut computing = self.computing.lock();
+        let mut waiting = Some(waiting);
+        let mut _waited = None;
         loop {
             if let Some(todo) = self.steps.next_step()
                 && todo <= needed
@@ -205,16 +219,26 @@ impl ModuleStateMut {
             } else {
                 return None;
             }
+            if let Some(waiting) = waiting.take() {
+                _waited = Some(waiting());
+            }
             self.computing_condvar.wait(&mut computing);
         }
     }
 
-    /// Blocks until this module is checked for `now` or this thread should clean it.
+    /// Blocks until this module is checked for `now` or this thread should clean it. Like
+    /// `try_start_compute`, it calls `waiting` before it first blocks.
     ///
     /// Returns `None` when the module is already checked for this epoch.
     /// Returns `Some(guard)` when this thread should clean the module.
-    pub(crate) fn try_start_clean(&self, now: Epoch) -> Option<CleanGuard<'_>> {
+    pub(crate) fn try_start_clean<W>(
+        &self,
+        now: Epoch,
+        waiting: impl FnOnce() -> W,
+    ) -> Option<CleanGuard<'_>> {
         let mut computing = self.computing.lock();
+        let mut waiting = Some(waiting);
+        let mut _waited = None;
         loop {
             if self.is_checked(now) {
                 return None;
@@ -225,6 +249,9 @@ impl ModuleStateMut {
                     state: self,
                     _computing: ComputingFlag { state: self },
                 });
+            }
+            if let Some(waiting) = waiting.take() {
+                _waited = Some(waiting());
             }
             self.computing_condvar.wait(&mut computing);
         }
@@ -270,7 +297,7 @@ impl ModuleStateMut {
         ModuleState {
             require: self.require(),
             epochs: Epochs {
-                checked: self.checked.load(),
+                checked: self.steps.checked(),
                 computed,
             },
             dirty,
@@ -320,18 +347,21 @@ impl<'a> ComputeGuard<'a> {
         self.state.require()
     }
 
-    /// Compute the step, then release the computing flag and notify waiters.
-    /// Returns a `PostComputeGuard` for post-compute work (diffing, eviction).
+    /// Compute and publish the step, then release the computing flag and notify waiters.
+    /// `evictable` says whether its data may be evicted later. Returns a `PostComputeGuard` for
+    /// post-compute work (diffing, eviction).
     pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
         self,
         ctx: &Context<Lookup>,
+        evictable: bool,
     ) -> PostComputeGuard<'a> {
         let ComputeGuard {
             state,
             todo,
             _computing,
         } = self;
-        state.steps.compute(todo, ctx);
+        // SAFETY: `_computing` holds the computing flag.
+        unsafe { state.steps.writer() }.compute(todo, ctx, evictable);
         drop(_computing);
         PostComputeGuard { state }
     }
@@ -342,30 +372,21 @@ impl<'a> ComputeGuard<'a> {
 // ---------------------------------------------------------------------------
 
 /// Guard returned by `ComputeGuard::compute()`. The computing flag has been
-/// released, so other threads can proceed. Provides access to diffing and
-/// eviction operations that are safe without exclusion (step data is in
-/// ArcSwap, old data slots are only written during clean).
+/// released, so other threads can proceed. Provides the evictions that follow
+/// the step, which need no exclusion (see `StepsMut::evict_ast`).
 pub(crate) struct PostComputeGuard<'a> {
     state: &'a ModuleStateMut,
 }
 
 impl PostComputeGuard<'_> {
     /// Evict the AST after computing answers (if not needed for retention).
-    pub(crate) fn evict_ast(&self) {
-        debug_assert!(
-            self.state.steps.last_step() >= Some(Step::Answers),
-            "evict_ast called before answers computed"
-        );
-        self.state.steps.clear_ast();
+    pub(crate) fn evict_ast(&self, token: ReadToken<'_>) {
+        self.state.steps.evict_ast(token);
     }
 
     /// Evict answers after computing solutions (if not needed for retention).
-    pub(crate) fn evict_answers(&self) {
-        debug_assert!(
-            self.state.steps.last_step() >= Some(Step::Solutions),
-            "evict_answers called before solutions computed"
-        );
-        self.state.steps.clear_answers();
+    pub(crate) fn evict_answers(&self, token: ReadToken<'_>) {
+        self.state.steps.evict_answers(token);
     }
 }
 
@@ -387,15 +408,20 @@ impl CleanGuard<'_> {
         self.state.computed_dirty.take_dirty()
     }
 
+    fn writer(&self) -> StepsWriter<'_> {
+        // SAFETY: `_computing` holds the computing flag.
+        unsafe { self.state.steps.writer() }
+    }
+
     /// Read load data (under exclusive, for comparison during clean).
     pub(crate) fn get_load(&self) -> Option<Arc<Load>> {
-        self.state.steps.get_load()
+        self.writer().get_load()
     }
 
     /// Replace the load data. Used during clean to store a new load
     /// before calling `rebuild`.
-    pub(crate) fn store_load(&self, load: Option<Arc<Load>>) {
-        self.state.steps.store_load(load);
+    pub(crate) fn store_load(&self, token: ReadToken<'_>, load: Option<Arc<Load>>) {
+        self.writer().store_load(token, load);
     }
 
     /// Rebuild: reset steps for recomputation, update epochs.
@@ -406,8 +432,9 @@ impl CleanGuard<'_> {
     /// `current_step`.
     ///
     /// `clear_ast`: if true, also clear the AST (e.g., load contents changed).
-    pub(crate) fn rebuild(&self, clear_ast: bool, now: Epoch, old: &mut OldData) {
-        self.state.steps.reset_for_rebuild(clear_ast, old);
+    pub(crate) fn rebuild(&self, clear_ast: bool, token: ReadToken<'_>, old: &mut OldData) {
+        let now = token.now();
+        self.writer().reset_for_rebuild(token, clear_ast, old);
 
         // Atomically set computed = now and clear all dirty flags.
         //
@@ -432,15 +459,15 @@ impl CleanGuard<'_> {
         // Release-store checked: this is the synchronization point.
         // Any reader that subsequently observes `checked == now` via
         // acquire-load is guaranteed to see all the writes above.
-        self.state.checked.store(now);
+        self.writer().set_checked(token);
     }
 
     /// Finish clean without rebuild: module was not actually dirty.
     /// Release-stores `checked = now`. Dirty flags were already atomically
     /// consumed via `take_dirty_*` by the caller.
-    pub(crate) fn finish_clean(&self, now: Epoch) {
+    pub(crate) fn finish_clean(&self, token: ReadToken<'_>) {
         // Release-store checked: synchronization point for readers.
-        self.state.checked.store(now);
+        self.writer().set_checked(token);
     }
 }
 
@@ -452,60 +479,69 @@ impl CleanGuard<'_> {
 /// (`ModuleStateMut`) module state. Allows `with_module_inner` to work
 /// with both committed and in-transaction modules.
 pub(crate) trait ModuleStateReader {
-    fn get_load(&self) -> Option<Arc<Load>>;
-    fn get_ast(&self) -> Option<Arc<ModModule>>;
-    fn get_parsed_module(&self) -> Option<Arc<ParsedModule>>;
-    fn get_answers(&self) -> Option<Arc<Answers>>;
-    fn get_solutions(&self) -> Option<Arc<Solutions>>;
-    fn parse_errors(&self) -> Option<ModuleDiagnostics> {
-        self.get_parsed_module()
+    fn get_load(&self, token: ReadToken<'_>) -> Option<Arc<Load>>;
+    fn get_ast(&self, token: ReadToken<'_>) -> Option<Arc<ModModule>>;
+    fn get_parsed_module(&self, token: ReadToken<'_>) -> Option<Arc<ParsedModule>>;
+    fn get_answers(&self, token: ReadToken<'_>) -> Option<Arc<Answers>>;
+    fn get_solutions(&self, token: ReadToken<'_>) -> Option<Arc<Solutions>>;
+    fn parse_errors(&self, token: ReadToken<'_>) -> Option<ModuleDiagnostics> {
+        self.get_parsed_module(token)
             .map(|parsed| parsed.errors().dupe())
             .or_else(|| {
-                self.get_answers()
+                self.get_answers(token)
                     .map(|answers| answers.bindings().parse_errors().dupe())
             })
             .or_else(|| {
-                self.get_solutions()
+                self.get_solutions(token)
                     .map(|solutions| solutions.parse_errors().dupe())
             })
     }
-    fn binding_errors(&self) -> Option<ModuleDiagnostics> {
-        self.get_answers()
+    fn binding_errors(&self, token: ReadToken<'_>) -> Option<ModuleDiagnostics> {
+        self.get_answers(token)
             .map(|answers| answers.bindings().binding_errors().dupe())
             .or_else(|| {
-                self.get_solutions()
+                self.get_solutions(token)
                     .map(|solutions| solutions.binding_errors().dupe())
             })
     }
-    fn solve_errors(&self) -> Option<ModuleDiagnostics> {
-        self.get_solutions()
+    /// The unchecked code that the binder found, as merged ranges.
+    fn unchecked(&self, token: ReadToken<'_>) -> Option<Arc<[TextRange]>> {
+        self.get_solutions(token)
+            .map(|solutions| solutions.unchecked().dupe())
+            .or_else(|| {
+                self.get_answers(token)
+                    .map(|answers| answers.bindings().unchecked().dupe())
+            })
+    }
+    fn solve_errors(&self, token: ReadToken<'_>) -> Option<ModuleDiagnostics> {
+        self.get_solutions(token)
             .map(|solutions| solutions.solve_errors().dupe())
     }
-    fn module_ranges(&self) -> Option<Arc<ModuleRanges>>;
+    fn module_ranges(&self, token: ReadToken<'_>) -> Option<Arc<ModuleRanges>>;
 }
 
 impl ModuleStateReader for ModuleState {
-    fn get_load(&self) -> Option<Arc<Load>> {
+    fn get_load(&self, _token: ReadToken<'_>) -> Option<Arc<Load>> {
         self.steps.load.dupe()
     }
 
-    fn get_ast(&self) -> Option<Arc<ModModule>> {
+    fn get_ast(&self, _token: ReadToken<'_>) -> Option<Arc<ModModule>> {
         self.steps.ast.as_ref().map(|parsed| parsed.module())
     }
 
-    fn get_parsed_module(&self) -> Option<Arc<ParsedModule>> {
+    fn get_parsed_module(&self, _token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
         self.steps.ast.dupe()
     }
 
-    fn get_answers(&self) -> Option<Arc<Answers>> {
+    fn get_answers(&self, _token: ReadToken<'_>) -> Option<Arc<Answers>> {
         self.steps.answers.dupe()
     }
 
-    fn get_solutions(&self) -> Option<Arc<Solutions>> {
+    fn get_solutions(&self, _token: ReadToken<'_>) -> Option<Arc<Solutions>> {
         self.steps.solutions.dupe()
     }
 
-    fn module_ranges(&self) -> Option<Arc<ModuleRanges>> {
+    fn module_ranges(&self, _token: ReadToken<'_>) -> Option<Arc<ModuleRanges>> {
         if let Some(answers) = self.steps.answers.as_ref() {
             answers.bindings().module_ranges().duped()
         } else {
@@ -518,34 +554,65 @@ impl ModuleStateReader for ModuleState {
 }
 
 impl ModuleStateReader for ModuleStateMut {
-    fn get_load(&self) -> Option<Arc<Load>> {
-        self.get_load()
+    fn get_load(&self, token: ReadToken<'_>) -> Option<Arc<Load>> {
+        self.get_load(token)
     }
 
-    fn get_ast(&self) -> Option<Arc<ModModule>> {
-        self.get_ast()
+    fn get_ast(&self, token: ReadToken<'_>) -> Option<Arc<ModModule>> {
+        self.get_ast(token)
     }
 
-    fn get_parsed_module(&self) -> Option<Arc<ParsedModule>> {
-        self.get_parsed_module()
+    fn get_parsed_module(&self, token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
+        self.get_parsed_module(token)
     }
 
-    fn get_answers(&self) -> Option<Arc<Answers>> {
-        self.get_answers()
+    fn get_answers(&self, token: ReadToken<'_>) -> Option<Arc<Answers>> {
+        self.get_answers(token)
     }
 
-    fn get_solutions(&self) -> Option<Arc<Solutions>> {
-        self.get_solutions()
+    fn get_solutions(&self, token: ReadToken<'_>) -> Option<Arc<Solutions>> {
+        self.get_solutions(token)
     }
 
-    fn module_ranges(&self) -> Option<Arc<ModuleRanges>> {
-        self.with_answers(|answers| {
+    fn module_ranges(&self, token: ReadToken<'_>) -> Option<Arc<ModuleRanges>> {
+        self.with_answers(token, |answers| {
             answers.map(|answers| answers.bindings().module_ranges().duped())
         })
         .unwrap_or_else(|| {
-            self.with_solutions(|solutions| {
+            self.with_solutions(token, |solutions| {
                 solutions.and_then(|solutions| solutions.module_ranges().duped())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn test_try_start_compute_calls_waiting_only_when_blocking() {
+        let state = ModuleStateMut::new(Require::Exports, Epoch::zero());
+        let guard = state
+            .try_start_compute(Step::Load, || panic!("no other thread computes the module"))
+            .unwrap();
+        let waited = AtomicBool::new(false);
+        thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                state
+                    .try_start_compute(Step::Load, || waited.store(true, Ordering::Relaxed))
+                    .is_some()
+            });
+            // The other thread cannot compute until the guard is dropped, so it waits.
+            while !waited.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            drop(guard);
+            assert!(waiter.join().unwrap());
+        });
     }
 }

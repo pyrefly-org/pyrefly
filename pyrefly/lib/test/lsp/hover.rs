@@ -32,6 +32,7 @@ use crate::state::lsp::FindPreference;
 use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
@@ -1211,6 +1212,53 @@ def f(c: C) -> None:
 }
 
 #[test]
+fn hover_preserves_implicit_union_aliases_in_imported_function_signatures() {
+    let main = r#"
+import lib
+
+lib.relationship
+#   ^
+"#;
+    let lib = r#"
+from collections.abc import Callable, Sequence
+from typing import Any, Optional, Union
+
+class ColumnClause[T]: ...
+class DMLColumnRole: ...
+class Mapped[T]: ...
+class _HasClauseElement[T]: ...
+
+_ORMColCollectionElement = Union[
+    ColumnClause[Any], DMLColumnRole, Mapped[Any], _HasClauseElement[Any]
+]
+_ORMColCollectionArgument = Union[
+    str,
+    Sequence[_ORMColCollectionElement],
+    Callable[[], Sequence[_ORMColCollectionElement]],
+    Callable[[], _ORMColCollectionElement],
+    _ORMColCollectionElement,
+]
+
+def relationship(
+    foreign_keys: Optional[_ORMColCollectionArgument] = None,
+    remote_side: Optional[_ORMColCollectionArgument] = None,
+    union_arg: Union[_ORMColCollectionArgument, None] = None,
+    pipe_arg: _ORMColCollectionArgument | None = None,
+) -> None: ...
+"#;
+    let report =
+        get_batched_lsp_operations_report(&[("main", main), ("lib", lib)], get_test_report);
+    assert_eq!(
+        report
+            .matches("_ORMColCollectionArgument | None = None")
+            .count(),
+        4,
+        "got: {report}"
+    );
+    assert!(!report.contains("ColumnClause[Any]"), "got: {report}");
+}
+
+#[test]
 fn hover_over_inline_ignore_comment() {
     let code = r#"
 a: int = "test"  # pyrefly: ignore
@@ -1900,17 +1948,7 @@ Record(value='text')
             let call_type = transaction
                 .get_expected_type_at(&main, position)
                 .map(|ty| ty.display_with(&type_env).to_string());
-            // Signature help cannot currently recover this generic call's parameter type.
-            if caller[..offset]
-                .lines()
-                .last()
-                .unwrap()
-                .starts_with("generic(")
-            {
-                assert!(call_type.is_none());
-            } else {
-                assert_eq!(call_type, Some("str".to_owned()));
-            }
+            assert_eq!(call_type, Some("str".to_owned()));
             let expected = if retention == Require::Everything {
                 Some("str".to_owned())
             } else {
@@ -5208,9 +5246,31 @@ class Container[T]:
     );
 }
 
+// The binder skips a suite that a static test rules out, so a class there has no variance to show,
+// and that of the class around it is not its own.
 #[test]
-fn hover_on_class_type_parameter_shows_bivariant_as_invariant() {
-    // T is unused in the class body — bivariant, but displayed as invariant
+fn hover_on_type_parameter_of_class_in_skipped_suite() {
+    let code = r#"
+class Foo[T]:
+    if False:
+        class Bar[T]: ...
+#                 ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        report.trim(),
+        r#"
+# main.py
+4 |         class Bar[T]: ...
+                      ^
+None
+"#
+        .trim()
+    );
+}
+
+#[test]
+fn hover_on_unused_class_type_parameter_shows_covariance() {
     let code = r#"
 class Phantom[T]:
 #             ^
@@ -5218,8 +5278,8 @@ class Phantom[T]:
 "#;
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(
-        report.contains("(type parameter) T: T@Phantom (invariant)"),
-        "Expected bivariant displayed as invariant, got: {report}"
+        report.contains("(type parameter) T: T@Phantom (covariant)"),
+        "Expected covariant hover, got: {report}"
     );
 }
 
@@ -6268,4 +6328,431 @@ def f(v: object) -> None:
 "#;
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(report.contains("(attribute) x: int"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_after_one_more_narrow_than_listed() {
+    let mut code = String::from("class C:\n");
+    for i in 0..11 {
+        code.push_str(&format!("    a{i}: int | None\n"));
+    }
+    code.push_str("def f(x: C) -> None:\n");
+    for i in 0..11 {
+        code.push_str(&format!("    assert x.a{i} is not None\n"));
+    }
+    code.push_str("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    assert!(
+        report.contains("Narrowed by 1 earlier condition"),
+        "got: {report}"
+    );
+    assert!(!report.contains("earlier conditions"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_of_attribute_after_narrows_of_another() {
+    let mut code =
+        String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
+    code.push_str("    assert x.a is not None\n");
+    for _ in 0..20 {
+        code.push_str("    assert x.b is not None\n");
+    }
+    code.push_str("    x.a\n#     ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // Only the narrow of `x.a` is a source of its type.
+    assert!(report.contains("`x.a is not None`"), "got: {report}");
+    assert!(!report.contains("x.b"), "got: {report}");
+}
+
+#[test]
+fn hover_after_writes_at_checkpoint_boundary() {
+    for writes in [99, 100, 199, 200] {
+        let code = format!(
+            "def f() -> dict[str, int]:\n    foo: dict[str, int] = {{}}\n{}    return foo\n#          ^\n",
+            "    foo['x'] = 1\n".repeat(writes)
+        );
+        let report =
+            get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+                match get_hover(&state.transaction(), handle, position, false) {
+                    Some(Hover {
+                        contents: Contents::MarkupContent(markup),
+                        ..
+                    }) => markup.value,
+                    _ => "None".to_owned(),
+                }
+            });
+        assert!(
+            report.contains("(variable) foo: dict[str, int]"),
+            "{writes}: {report}"
+        );
+        assert!(
+            !report.contains("Inferred from first use"),
+            "{writes}: {report}"
+        );
+    }
+}
+
+#[test]
+fn hover_type_sources_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // The sources list the latest narrows and count the earlier ones, back through the chain's
+    // checkpoints to its first narrow.
+    assert!(report.contains("x: C"), "got: {report}");
+    assert!(report.contains("`x.a149 is not None`"), "got: {report}");
+    assert!(!report.contains("`x.a0 is not None`"), "got: {report}");
+    assert!(
+        report.contains("Narrowed by 140 earlier conditions"),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_type_sources_of_attribute_after_long_narrow_chain() {
+    let mut code =
+        String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
+    code.push_str("    assert x.a is not None\n");
+    for _ in 0..300 {
+        code.push_str("    assert x.b is not None\n");
+    }
+    code.push_str("    x.a\n#     ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // Only the narrow of `x.a` is a source of its type.
+    assert!(report.contains("`x.a is not None`"), "got: {report}");
+    assert!(!report.contains("x.b"), "got: {report}");
+}
+
+#[test]
+fn hover_type_sources_of_attribute_in_class_pattern() {
+    let code = r#"
+class Foo:
+    __match_args__ = ("a", "b")
+    a: int | None
+    b: int | None
+def f(x: Foo):
+    match x:
+        case Foo(a=int()):
+            x.a
+#             ^
+            x.b
+#             ^
+    match x:
+        case Foo(int()):
+            x.a
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    let (keyword, rest) = report
+        .split_once("11 |")
+        .expect("hover on `x.b` in the keyword pattern");
+    let (sibling, positional) = rest
+        .split_once("15 |")
+        .expect("hover on `x.a` in the positional pattern");
+    // The keyword pattern's guard of `a` explains `a`, and not its sibling `b`.
+    assert!(keyword.contains("`isinstance(x.a, int)`"), "got: {report}");
+    assert!(!sibling.contains("x.a"), "got: {report}");
+    // A positional slot may be any attribute, so it explains `a`.
+    assert!(
+        positional.contains("`isinstance(x.<match_arg 0>, int)`"),
+        "got: {report}"
+    );
+}
+
+// A read that the definitions on both branches of an `if` reach has a type that no single first use
+// inferred.
+#[test]
+fn hover_shows_no_first_use_for_definitions_on_two_branches() {
+    let code = r#"
+def c() -> bool: ...
+if c():
+    foo = []
+    foo.append(1)
+else:
+    foo = ["a"]
+foo
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+8 | foo
+     ^
+```python
+(variable) foo: list[int] | list[str]
+```
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// An item write keeps the value of the name, so a read after it shows the first use that inferred
+// the type of the name's only definition.
+#[test]
+fn hover_shows_first_use_after_item_write() {
+    let code = r#"
+foo = {}
+foo["a"] = 1
+foo
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+4 | foo
+     ^
+```python
+(variable) foo: dict[str, int]
+```
+---
+**Type source**
+- Inferred from first use at 3:1: `foo`
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// A first use infers only the parts of a type that the assignment leaves unknown, as `[]` does. The
+// first uses of a class instance and of a literal infer nothing.
+#[test]
+fn hover_shows_no_first_use_that_infers_nothing() {
+    let code = r#"
+class Foo:
+    attr: int = 0
+foo = Foo()
+print(foo)
+foo
+#^
+bar = 1
+print(bar)
+bar
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+6 | foo
+     ^
+```python
+(variable) foo: Foo
+```
+
+10 | bar
+      ^
+```python
+(variable) bar: Literal[1]
+```
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// Nor does an attribute write to a class instance.
+#[test]
+fn hover_shows_no_first_use_after_attribute_write_that_infers_nothing() {
+    let code = r#"
+class Foo:
+    attr: int = 0
+foo = Foo()
+foo.attr = 1
+foo
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+6 | foo
+     ^
+```python
+(variable) foo: Foo
+```
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// The type of an annotated name comes from its annotation, not from its first use.
+#[test]
+fn hover_shows_no_first_use_for_annotated_name() {
+    let code = r#"
+foo: list[int] = []
+foo.append(1)
+foo
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+4 | foo
+     ^
+```python
+(variable) foo: list[int]
+```
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// A class body's read that may fall back to the module's binding shows the kind of the class's
+// binding. The module's binding may be its value too, so no single first use inferred its type.
+#[test]
+fn hover_class_read_that_may_fall_back_to_module() {
+    let code = r#"
+def c() -> bool: ...
+foo = 0
+class Foo:
+    if c():
+        foo = []
+        foo.append(1)
+    foo
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+8 |     foo
+        ^
+```python
+(variable) foo: Literal[0] | list[int]
+```
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+/// The bound of the `cls` that `__new__` takes is read from its class, so hover also shows it when
+/// the module that defines the class has evicted its answers.
+#[test]
+fn hover_on_new_of_class_with_evicted_answers() {
+    let mut env = TestEnv::new();
+    let main_code = "from lib import Foo\nnew = Foo.__new__\n";
+    env.add_with_path("main", "main.py", main_code);
+    env.add_with_path("lib", "lib.py", "class Foo[T, **P]: ...\n");
+    let handle = |name: &str| {
+        Handle::new(
+            ModuleName::from_str(name),
+            ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+            env.sys_info(),
+        )
+    };
+    let (main, lib) = (handle("main"), handle("lib"));
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.set_memory(env.get_memory());
+    transaction.run(slice::from_ref(&lib), Require::Errors, None);
+    transaction.run(slice::from_ref(&main), Require::Everything, None);
+    assert!(transaction.get_answers(&lib).is_none());
+    let position = TextSize::try_from(main_code.find("new =").unwrap()).unwrap();
+    let hover = get_hover(&transaction, &main, position, false).unwrap();
+    let Contents::MarkupContent(markup) = hover.contents else {
+        panic!("expected markdown hover");
+    };
+    assert!(
+        markup.value.contains("Foo[Unknown, ...]"),
+        "{}",
+        markup.value
+    );
 }

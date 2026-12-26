@@ -122,7 +122,7 @@ class WithAssignment:
         name = 1
     except Exception:
         state = 1
-    assert_type(state, Literal[0])
+    assert_type(state, Literal[0, 1])
 
 class WithDefinition:
     state = 0
@@ -130,7 +130,7 @@ class WithDefinition:
         def method(self) -> None: ...
     except Exception:
         state = 1
-    assert_type(state, Literal[0])
+    assert_type(state, Literal[0, 1])
 
 class WithAnnotation:
     state = 0
@@ -138,7 +138,7 @@ class WithAnnotation:
         name: int
     except Exception:
         state = 1
-    assert_type(state, Literal[0])
+    assert_type(state, Literal[0, 1])
 
 class WithLoop:
     state = 0
@@ -147,14 +147,13 @@ class WithLoop:
             pass
     except Exception:
         state = 1
-    assert_type(state, Literal[0])
+    assert_type(state, Literal[0, 1])
 "#,
 );
 
-// Deleting a name that may be unset raises `NameError`; deleting an item calls `__delitem__`.
-// Deleting a local that every path has set cannot raise.
+// A bare deletion can raise if the target may be unset. Item deletion can call `__delitem__`.
 testcase!(
-    test_delete_may_raise,
+    test_unset_name_and_item_deletion_may_raise,
     r#"
 from typing import Literal, assert_type
 
@@ -186,7 +185,7 @@ def set_local() -> None:
         del value
     except NameError:
         state = 2
-    assert_type(state, Literal[1])
+    assert_type(state, Literal[1, 2])
 "#,
 );
 
@@ -287,11 +286,9 @@ def deciding_or_in_test() -> None:
 "#,
 );
 
-// A module-level name that shadows a builtin holds the builtin until the module binds it, so a
-// read of it before its definition does not raise. A read of a module-level name that no builtin
-// has, or of a function's local before its assignment, raises.
+// The call and the earlier name read can each raise, unless the read finds a builtin.
 testcase!(
-    test_read_before_definition_raises_unless_it_finds_builtin,
+    test_read_before_definition_may_raise_unless_it_finds_builtin,
     r#"
 from typing import Literal, assert_type
 
@@ -332,10 +329,10 @@ def in_function() -> None:
 "#,
 );
 
-// Testing the loop's condition again after a pass through the body may raise in the state the
-// body leaves. The first test reads a parameter, which is set.
+// The loop may leave the name unset on the next iteration. The condition reads the
+// loop head, so a possible exception there sees the values from both iterations.
 testcase!(
-    test_loop_retest_may_raise,
+    test_loop_condition_may_read_a_deleted_name,
     r#"
 from typing import Literal, assert_type
 
@@ -346,42 +343,161 @@ def retest(value: int | None) -> None:
             state = 1
             del value
     except NameError:
-        assert_type(state, Literal[1])
+        assert_type(state, Literal[0, 1])
 "#,
 );
 
-// Reading a name that a path may leave unset raises in the state of that path, so the `except`
-// clauses see the name possibly unset, though the read counts the name as set after it.
+// Only a successful read establishes initialization. A handler can be reached either
+// by the lookup itself or by a call after the lookup succeeded.
 testcase!(
-    test_read_of_possibly_unset_name_raises_where_unset,
+    test_only_a_successful_read_establishes_initialization,
     r#"
 def f(flag: bool) -> None:
     if flag:
         value = 1
     try:
         print(value)  # E: `value` may be uninitialized
+        print(value)
     except Exception:
         print(value)  # E: `value` may be uninitialized
+
+def caught(flag: bool) -> int:
+    if flag:
+        x = 1
+    try:
+        _ = x  # E: `x` may be uninitialized
+    except NameError:
+        pass
+    return x  # E: `x` may be uninitialized
+
+def exits(flag: bool) -> int:
+    if flag:
+        x = 1
+    try:
+        _ = x  # E: `x` may be uninitialized
+    except NameError:
+        return 0
+    return x
+
+def assigns(flag: bool) -> int:
+    if flag:
+        x = 1
+    try:
+        _ = x  # E: `x` may be uninitialized
+    except NameError:
+        x = 0
+    return x
+
+def unrelated(flag: bool) -> int:
+    if flag:
+        x = 1
+    _ = x  # E: `x` may be uninitialized
+    try:
+        print(0)
+    except Exception:
+        pass
+    return x
 "#,
 );
 
-// A handler that only the read of a name that may be unset reaches sees the path where the read
-// raised, so the code after the `try` statement sees the handler's write.
+// A possible unbound read or deletion contributes its own state, not the state on entry.
+// It does not prevent the later call from contributing a second state.
 testcase!(
-    test_read_of_possibly_unset_name_reaches_handler,
+    test_unbound_name_and_later_call_both_reach_handler,
     r#"
 from typing import Literal, assert_type
 
-def cond() -> bool: ...
+def step() -> None: ...
 
-def f() -> None:
-    if cond():
+def read(flag: bool) -> None:
+    if flag:
+        x = 1
+    state = 0
+    try:
+        state = 1
+        y = x  # E: `x` may be uninitialized
+        state = 2
+        step()
+    except NameError:
+        assert_type(state, Literal[1, 2])
+        print(y)  # E: `y` may be uninitialized
+
+def delete() -> None:
+    x = 1
+    del x
+    state = 0
+    try:
+        state = 1
+        del x  # E: `x` is uninitialized
+        state = 2
+        step()
+    except Exception:
+        assert_type(state, Literal[1, 2])
+
+def missing() -> None:
+    state = 0
+    try:
+        state = 1
+        y = missing_name  # E: Could not find name `missing_name`
+        state = 2
+        step()
+    except ValueError:
+        assert_type(state, Literal[1, 2])
+"#,
+);
+
+// A name bound only via `global` in a nested scope can still be missing at module level.
+testcase!(
+    test_nested_global_read_may_raise,
+    r#"
+from typing import Literal, assert_type
+
+def set_x() -> None:
+    global x
+    x = 1
+
+state = 0
+try:
+    state = 1
+    y = x  # E: `x` may be uninitialized
+    state = 2
+except NameError:
+    assert_type(state, Literal[1])
+"#,
+);
+
+// A fallback remains part of the result even when the only operation is a name lookup.
+testcase!(
+    test_name_error_fallback_is_checked,
+    r#"
+from typing import Literal, assert_type
+
+def f(flag: bool) -> int:
+    if flag:
         x = 1
     try:
-        x  # E: `x` may be uninitialized
+        y = x  # E: `x` may be uninitialized
+    except NameError:
+        y = "fallback"
+    assert_type(y, Literal[1, "fallback"])
+    return y  # E: is not assignable to declared return type `int`
+
+def bare(flag: bool) -> None:
+    if flag:
+        x = 1
+    try:
+        y = x  # E: `x` may be uninitialized
+    except:
+        y = "fallback"
+    assert_type(y, Literal[1, "fallback"])
+
+def explicit() -> None:
+    x = 1
+    try:
+        raise NameError
     except NameError:
         x = 0
-    assert_type(x, Literal[0, 1])
+    assert_type(x, Literal[0])
 "#,
 );
 
@@ -451,11 +567,12 @@ def f(flag: object) -> None:
     while flag:
         state = 1
         try:
+            state = 3
             continue
         except Exception:
             assert_type(state, Literal[1])
             state = 2
-    assert_type(state, Literal[0, 1])
+    assert_type(state, Literal[0, 2, 3])
 
 def g(items: list[int]) -> None:
     state = None
@@ -486,7 +603,7 @@ def generator() -> None:
         state = 2
     except ValueError:
         pass
-    assert_type(state, Literal[2])
+    assert_type(state, Literal[0, 2])
 
 def always_true() -> None:
     state = 0
@@ -496,7 +613,7 @@ def always_true() -> None:
         state = 2
     except AssertionError:
         pass
-    assert_type(state, Literal[2])
+    assert_type(state, Literal[0, 2])
 "#,
 );
 
@@ -580,9 +697,6 @@ def generator() -> None:
 "#,
 );
 
-// A generator expression's body runs when the generator is iterated, which the binder takes to be
-// where the expression is, so the reads in the body of a generator that is never iterated raise
-// there too.
 testcase!(
     bug = "The body of a generator that is never iterated raises where it is created",
     test_generator_body_raises_where_created,
@@ -639,16 +753,14 @@ def on_return_from_try_in_body() -> None:
                 state = 1
                 return
             except KeyError:
-                pass
+                pass  # E: This code is unreachable
     except Exception:
         assert_type(state, Literal[1] | None)
 "#,
 );
 
-// Reading or deleting a name of the scope that no path has set raises for certain, so the handler
-// sees the name unset there.
 testcase!(
-    test_read_of_unset_name_raises,
+    test_unset_name_does_not_prevent_a_later_raise,
     r#"
 from typing import Literal, assert_type
 
@@ -669,10 +781,8 @@ def delete(flag: bool) -> None:
 "#,
 );
 
-// Deleting a name that no path has set raises in every kind of scope: a class body deletes a name
-// from its own namespace, though it reads one it has not set from the enclosing scopes.
 testcase!(
-    test_delete_of_unset_name_raises_in_every_scope,
+    test_delete_of_unset_name_continues_in_every_scope,
     r#"
 from typing import Literal, assert_type
 
@@ -688,7 +798,7 @@ def function() -> None:
 class Body:
     state = 0
     try:
-        del value  # E: `value` is uninitialized
+        del value  # E: Could not find name `value`
         state = 1
     except NameError:
         state = 2
@@ -949,14 +1059,9 @@ def deleted_before_builtin_read() -> None:
 "#,
 );
 
-// A class body reads a class-local it may not have set from the module's globals on the paths that
-// did not set it, as `LOAD_NAME` does, but master's binder reads it as possibly unset there. The
-// read's raise point agrees with that error, so a `finally` body sees the name unset where the read
-// may raise. Once the binder reads the global there, both errors go, and `y` and `w` are
-// `Literal[1, '']`.
+// Only the class read without a global fallback can fail before the assignment.
 testcase!(
-    bug = "A class body does not read a possibly unset class-local from the module's globals",
-    test_class_body_read_raises_where_the_read_may_be_unset,
+    test_class_body_read_before_finally,
     r#"
 from typing import Literal, assert_type
 
@@ -969,9 +1074,9 @@ class AtModule:
     if cond():
         x = 1
     try:
-        y = x  # E: `x` may be uninitialized
+        y = x
     finally:
-        assert_type(y, Literal[1])  # E: `y` may be uninitialized
+        assert_type(y, Literal[1, ""])
 
 def in_function() -> None:
     z = 0
@@ -979,12 +1084,10 @@ def in_function() -> None:
         if cond():
             z = 1
         try:
-            w = z  # E: `z` may be uninitialized
+            w = z
         finally:
-            assert_type(w, Literal[1])  # E: `w` may be uninitialized
+            assert_type(w, Literal[1, ""])
 
-# Without a global, the read raises `NameError` where the class body did not set the name, so
-# both errors are right.
 class NoGlobal:
     if cond():
         v = 1
@@ -1052,14 +1155,12 @@ const OPS: &[Op] = &[
     Op::Expression(Raise::Never),
     Op::Expression(Raise::Certain),
     Op::Expression(Raise::Assumed),
-    Op::Expression(Raise::IfUnset),
     Op::TruthTest,
     Op::Fetch,
     Op::LoopRetest,
     Op::AttributeStore,
     Op::ItemStore,
     Op::Unpacking,
-    Op::DeleteUnsetName,
     Op::AugmentedRead,
     Op::AugmentedOperator,
     Op::ClassNamespaceStore,
@@ -1086,7 +1187,6 @@ fn rows(op: Op) -> &'static [Row] {
             others: &[],
             raises: &["1"],
         }],
-        // Reading a name that a path leaves unset raises in the state of that path.
         Op::Expression(Raise::Certain) => &[
             Row {
                 name: "expression_certain",
@@ -1107,18 +1207,23 @@ fn rows(op: Op) -> &'static [Row] {
                 others: &["1"],
                 raises: &["3"],
             },
+            Row {
+                name: "possibly_unset_delete",
+                body: Body::Function,
+                statement: &[
+                    "if flag:",
+                    "    y = 3",
+                    "x = 3",
+                    "del y  # E: `y` may be uninitialized",
+                ],
+                others: &["1"],
+                raises: &["3"],
+            },
         ],
         Op::Expression(Raise::Assumed) => &[Row {
             name: "expression_assumed",
             body: Body::Function,
             statement: &["y = holder.value"],
-            others: &[],
-            raises: &["1"],
-        }],
-        Op::Expression(Raise::IfUnset) => &[Row {
-            name: "expression_if_unset",
-            body: Body::Function,
-            statement: &["y = x"],
             others: &[],
             raises: &["1"],
         }],
@@ -1164,19 +1269,6 @@ fn rows(op: Op) -> &'static [Row] {
             statement: &["x, y = pair"],
             others: &[],
             raises: &["1"],
-        }],
-        // Deleting a name raises in the state of the paths that leave it unset.
-        Op::DeleteUnsetName => &[Row {
-            name: "delete_unset_name",
-            body: Body::Function,
-            statement: &[
-                "if flag:",
-                "    y = 3",
-                "x = 3",
-                "del y  # E: `y` may be uninitialized",
-            ],
-            others: &["1"],
-            raises: &["3"],
         }],
         // The read runs before the value, and the operator and the store after it.
         Op::AugmentedRead => &[Row {
@@ -1445,9 +1537,8 @@ def decorated_function() -> None:
 "#,
 );
 
-// The bases of a class statement and the annotations of a `def` statement, unless they are
-// postponed, are evaluated where they appear, so reading a name, reading an attribute and
-// subscripting a type there raise before the header's later assignment expressions run.
+// Looking up an unset name, reading an attribute or subscripting a type can raise before
+// later expressions in a header run.
 testcase!(
     test_definition_type_expressions_raise,
     r#"
@@ -1690,8 +1781,8 @@ impl Case<'_> {
                     }
                 };
                 let mut raises = after(&body.raises);
-                // Deleting a name that is unset raises.
                 if self.finally_body == FinallyBody::Delete {
+                    // A second deletion raises before it changes the state of the name.
                     raises.extend(runs.iter().filter(|state| state.deleted).copied());
                 }
                 finally_runs[i].extend(runs.iter().copied());
@@ -1848,12 +1939,21 @@ fn env_writes_before_jumps() -> TestEnv {
                 for (i, construct) in kinds.iter().enumerate().rev() {
                     indent -= 4;
                     match construct {
-                        Construct::Except => writeln!(
-                            code,
-                            "{:indent$}except KeyError:\n{:indent$}    pass",
-                            "", ""
-                        )
-                        .unwrap(),
+                        Construct::Except => {
+                            let error = if i + 1 == kinds.len()
+                                && matches!(jump, Jump::Return | Jump::FallThrough)
+                            {
+                                "  # E: This code is unreachable"
+                            } else {
+                                ""
+                            };
+                            writeln!(
+                                code,
+                                "{:indent$}except KeyError:\n{:indent$}    pass{error}",
+                                "", ""
+                            )
+                            .unwrap();
+                        }
                         Construct::Finally => {
                             let error = if finally_body == FinallyBody::Delete {
                                 unset_error(&finally_runs[i])
@@ -2518,6 +2618,16 @@ def nested_loops(flag: int | None) -> None:
             x = 2
     except Exception:
         assert_type(x, Literal[1, 2])  # E: `x` may be uninitialized
+
+g = ""
+
+class WithGlobal:
+    try:
+        while True:
+            run()
+            g = 99
+    except Exception:
+        assert_type(g, Literal["", 99])
 "#,
 );
 
@@ -2683,10 +2793,9 @@ def outer_with_loop(holder: Holder, items: list[int]) -> None:
 "#,
 );
 
-// A call in an `except` clause that cannot run, because nothing in its `try` body may raise,
-// raises nothing that the `finally` body sees.
+// A handler for a constant assignment cannot contribute writes to the `finally` body.
 testcase!(
-    test_call_in_dead_handler_does_not_reach_finally,
+    test_unreachable_handler_does_not_reach_finally,
     r#"
 from typing import Literal, assert_type
 
@@ -2697,7 +2806,7 @@ def f() -> None:
     try:
         state = 1
     except Exception:
-        state = 2
+        state = 2  # E: This code is unreachable
         run()
     finally:
         assert_type(state, Literal[1])
@@ -2886,7 +2995,7 @@ def exception() -> None:
 // than exception classes, and that exception leaves the statement before the later clauses are
 // tried. So a later clause that handles every exception does not handle what the body raises,
 // unless the clauses before it name builtin exception classes. Where evaluating the expression
-// raises, as for an unset name or an attribute, that is a raise point with the body's states.
+// raises, as for an attribute, that is a raise point with the body's states.
 testcase!(
     test_catch_all_after_clause_that_may_raise_does_not_hide_body_raises,
     r#"
@@ -3072,5 +3181,34 @@ def after_try() -> None:
         g()
     except ValueError:
         assert_type(x, Literal[1])
+"#,
+);
+
+// If the condition raises while loading a name, the name may still be unset.
+testcase!(
+    test_unbound_loop_condition_on_exceptional_path,
+    r#"
+def get() -> int: ...
+
+def in_handler() -> None:
+    try:
+        while g:  # E: `g` may be uninitialized
+            g = get()
+            break
+        else:
+            print(1)
+    except NameError:
+        print(g)  # E: `g` may be uninitialized
+
+def in_finally() -> None:
+    try:
+        while h:  # E: `h` may be uninitialized
+            break
+            h = get()  # E: This code is unreachable
+    except NameError:
+        pass
+    finally:
+        print(h)  # E: `h` may be uninitialized
+    print(h)  # E: `h` may be uninitialized
 "#,
 );

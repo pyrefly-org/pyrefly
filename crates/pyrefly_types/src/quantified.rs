@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::fmt;
@@ -49,6 +50,7 @@ use crate::type_var::FlagDomain;
 use crate::type_var::PreInferenceVariance;
 use crate::type_var::Restriction;
 use crate::type_var::RestrictionKind;
+use crate::types::TArgs;
 use crate::types::Type;
 
 /// A type parameter declaration: a PEP 695 type parameter, or the assignment of a legacy
@@ -126,15 +128,16 @@ pub enum QuantifiedOrigin {
     /// Synthetic quantified created by pyrefly rather than written in source, with no bound and
     /// no default.
     Synthetic,
-    /// The `Self` of `__new__` on an instance of the class that the anchor names. Its bound is the
-    /// instance's type, which the quantified stores, because it can be any specialization of the
-    /// class.
+    /// The `Self` of `__new__` on the class that the anchor names, bounded by the instances of the
+    /// class. `__new__` is a static method, so its `cls` can be any specialization of the class,
+    /// whichever one `__new__` is read from.
     SelfOf,
-    /// Self in an unbound instance method of the class that the anchor names, whose nominal bound,
-    /// which the quantified stores, supplies an inference fallback.
+    /// `Self` in an unbound instance method of the class that the anchor names, bounded by the
+    /// instances of the class. Its only difference from `SelfOf` is that a call whose receiver is
+    /// an implicit `Any` solves it to its bound rather than to `Any`.
     UnboundMethodSelf,
     /// An inferred receiver shared by an instance method and a classmethod wrapper, bounded by
-    /// the gradual instance and class object of the method's class, which the quantified stores.
+    /// the instances and the class object of the class that defines the method.
     MethodReceiver,
     /// A dimension or variadic shape declared by a shape declaration on a class or function.
     ShapeDeclaration {
@@ -150,14 +153,6 @@ pub enum QuantifiedOrigin {
 impl QuantifiedOrigin {
     pub fn synthetic() -> Self {
         Self::Synthetic
-    }
-
-    /// Whether the quantified is a receiver, whose bound it stores.
-    fn is_receiver(&self) -> bool {
-        matches!(
-            self,
-            Self::SelfOf | Self::UnboundMethodSelf | Self::MethodReceiver
-        )
     }
 }
 
@@ -215,19 +210,38 @@ impl TParamOwner {
 
 /// A definition plus an index that disambiguates the quantifieds of the same origin that it owns,
 /// such as the position of a type parameter in its definition's list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AnchorIndex {
     pub anchor: QuantifiedAnchor,
     pub index: u32,
+    /// Tells a copy of a quantified apart from the one that the definition declares, which has
+    /// number 0. See `TParamScope`.
+    copy: u32,
+}
+
+/// Set in the number of a copy that a list around it would capture. See `TParamScope`.
+const CAPTURED: u32 = 1 << 31;
+
+/// Leaves out the number of the copy, because every type argument hashes its parameter's anchor and
+/// copies are rare.
+impl Hash for AnchorIndex {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.anchor.hash(state);
+        self.index.hash(state);
+    }
 }
 
 impl AnchorIndex {
     pub fn new(anchor: QuantifiedAnchor, index: u32) -> Self {
-        Self { anchor, index }
+        Self {
+            anchor,
+            index,
+            copy: 0,
+        }
     }
 
     pub fn first(anchor: QuantifiedAnchor) -> Self {
-        Self { anchor, index: 0 }
+        Self::new(anchor, 0)
     }
 }
 
@@ -285,10 +299,42 @@ impl QuantifiedIdentity {
             origin,
         }
     }
+
+    /// The bound of the receiver with this identity: its class applied to gradual arguments, which
+    /// accepts every specialization of the class. A `MethodReceiver` also accepts the class object.
+    fn receiver_bound<E: TypeEnv + ?Sized>(&self, env: &E) -> Restriction {
+        let class = match self.anchor.anchor {
+            QuantifiedAnchor::Class(id) => {
+                let known = Class::new(self.module, id, None).def(env).known();
+                Some(Class::new(self.module, id, known))
+            }
+            QuantifiedAnchor::Function(id) => env.func_def(&FuncDefId::new(self.module, id)).cls,
+            QuantifiedAnchor::None
+            | QuantifiedAnchor::TypeAlias(_)
+            | QuantifiedAnchor::LambdaParameter(_) => {
+                unreachable!("a receiver belongs to a class or to a method")
+            }
+        };
+        // There is no class only if the module was rebuilt without the method.
+        let Some(class) = class else {
+            return Restriction::Unrestricted;
+        };
+        let tparams = env.class_tparams(&class);
+        let targs = tparams.iter().map(|q| q.kind().empty_value()).collect();
+        let instance = ClassType::new(class, TArgs::new(tparams.dupe(), targs)).to_type();
+        Restriction::Bound(if self.origin == QuantifiedOrigin::MethodReceiver {
+            Type::union(vec![instance.clone(), Type::type_of(instance)])
+        } else {
+            instance
+        })
+    }
 }
 
-// These types are visit leaves. An origin can hold a type that determines a bound, which a visit
-// of the quantified does not reach, as it does not reach the bound.
+/// Which type parameter a `Quantified` is. Substitutions look type parameters up by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QuantifiedId<'a>(&'a QuantifiedIdentity);
+
+// These types are visit leaves: none of them holds a type.
 impl<To> Visit<To> for QuantifiedOrigin {
     const RECURSE_CONTAINS: bool = false;
     fn recurse<'a>(&'a self, _: &mut dyn FnMut(&'a To)) {}
@@ -314,18 +360,14 @@ impl<To> VisitMut<To> for QuantifiedIdentity {
     fn recurse_mut(&mut self, _: &mut dyn FnMut(&mut To)) {}
 }
 
-#[derive(Debug, Clone, Eq)]
-#[derive(Visit, VisitMut, TypeEq)]
-pub struct Quantified {
+/// What the declaration of a type parameter says about it, apart from its bound and default, which
+/// a `TypeEnv` holds. Two are equal when their identities are, whatever else their declarations say.
+#[derive(Debug, Clone, Eq, TypeEq)]
+struct DeclaredQuantified {
     /// Deterministic identity based on source location.
     identity: QuantifiedIdentity,
-    pub name: Name,
-    pub kind: QuantifiedKind,
-    /// The bound of a receiver (`SelfOf`, `UnboundMethodSelf` or `MethodReceiver`). It is the type
-    /// of the receiver rather than something a declaration determines: it can be any
-    /// specialization of the receiver's class and can contain solver variables, so it is part of
-    /// this type, which visits it, but not of the identity. `None` for every other origin.
-    receiver_bound: Option<Box<Restriction>>,
+    name: Name,
+    kind: QuantifiedKind,
     /// The *declared* variance of this type parameter, as specified by the user.
     /// For function type parameters, variance has no meaning.
     /// We store it here for convenience of our variance inference and checking
@@ -333,38 +375,64 @@ pub struct Quantified {
     variance: PreInferenceVariance,
     /// Qualified owner, e.g. `"mod.func"`, set for function type params to enable
     /// disambiguation in display (e.g. `T@mod.func`).
-    pub(crate) owner: Option<Name>,
+    owner: Option<Name>,
     /// Set when this must either be declared by an enclosing callable or replaced with its
     /// gradual fallback at a type boundary.
-    pub(crate) needs_finalization: bool,
+    needs_finalization: bool,
 }
 
-impl Quantified {
-    pub fn with_needs_finalization(self) -> Self {
-        Self {
-            needs_finalization: true,
-            ..self
-        }
-    }
-}
-
-impl PartialEq for Quantified {
+impl PartialEq for DeclaredQuantified {
     fn eq(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
 }
 
-impl Hash for Quantified {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.identity.hash(state);
+impl PartialOrd for DeclaredQuantified {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
-impl Ord for Quantified {
+impl Ord for DeclaredQuantified {
     fn cmp(&self, other: &Self) -> Ordering {
         // Identity is fully deterministic, so sort on it directly. Unions order their members by
         // `TypeOrd` instead, which compares owners by their definitions rather than their ids.
         self.identity.cmp(&other.identity)
+    }
+}
+
+/// A type parameter, as the types that mention it refer to it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, TypeEq)]
+pub struct Quantified(Box<DeclaredQuantified>);
+
+impl Quantified {
+    pub(crate) fn needs_finalization(&self) -> bool {
+        self.0.needs_finalization
+    }
+
+    /// Clear the boundary-finalization marker and report whether it was set.
+    pub fn take_finalization_marker(&mut self) -> bool {
+        mem::take(&mut self.0.needs_finalization)
+    }
+
+    pub fn with_needs_finalization(mut self) -> Self {
+        self.0.needs_finalization = true;
+        self
+    }
+}
+
+impl<To> Visit<To> for Quantified {
+    const RECURSE_CONTAINS: bool = false;
+    fn recurse<'a>(&'a self, _: &mut dyn FnMut(&'a To)) {}
+}
+impl<To> VisitMut<To> for Quantified {
+    const RECURSE_CONTAINS: bool = false;
+    fn recurse_mut(&mut self, _: &mut dyn FnMut(&mut To)) {}
+}
+
+impl Hash for Quantified {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
     }
 }
 
@@ -376,7 +444,7 @@ impl TypeOrd for Quantified {
         if self == other {
             return Ordering::Equal;
         }
-        let (x, y) = (&self.identity, &other.identity);
+        let (x, y) = (self.identity(), other.identity());
         x.module
             .cmp(&y.module)
             .then_with(|| match (x.anchor.anchor, y.anchor.anchor) {
@@ -398,12 +466,7 @@ impl TypeOrd for Quantified {
             })
             .then_with(|| x.anchor.index.cmp(&y.anchor.index))
             .then_with(|| x.origin.cmp(&y.origin))
-    }
-}
-
-impl PartialOrd for Quantified {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+            .then_with(|| x.anchor.copy.cmp(&y.anchor.copy))
     }
 }
 
@@ -442,10 +505,11 @@ impl Display for QuantifiedIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}@{:?}[{}]:{:?}",
+            "{}@{:?}[{}#{}]:{:?}",
             self.module.name(),
             self.anchor.anchor,
             self.anchor.index,
+            self.anchor.copy,
             self.origin,
         )
     }
@@ -524,38 +588,37 @@ impl Quantified {
         kind: QuantifiedKind,
         variance: PreInferenceVariance,
     ) -> Self {
-        debug_assert!(
-            !identity.origin.is_receiver(),
-            "a receiver is created with its bound by `Quantified::receiver`"
-        );
-        Quantified {
+        Self(Box::new(DeclaredQuantified {
             identity,
             name,
             kind,
-            receiver_bound: None,
             variance,
             owner: None,
             needs_finalization: false,
-        }
-    }
-
-    /// A receiver type parameter (see `QuantifiedOrigin::is_receiver`), bounded by `bound`.
-    pub fn receiver(identity: QuantifiedIdentity, name: Name, bound: Type) -> Self {
-        debug_assert!(identity.origin.is_receiver());
-        Quantified {
-            identity,
-            name,
-            kind: QuantifiedKind::TypeVar,
-            receiver_bound: Some(Box::new(Restriction::Bound(bound))),
-            variance: PreInferenceVariance::Undefined,
-            owner: None,
-            needs_finalization: false,
-        }
+        }))
     }
 
     pub fn with_owner(mut self, owner: Name) -> Self {
-        self.owner = Some(owner);
+        self.0.owner = Some(owner);
         self
+    }
+
+    /// A different quantified with the kind, restriction and default of this one.
+    pub fn with_anchor(mut self, anchor: AnchorIndex) -> Self {
+        self.0.identity.anchor = anchor;
+        self
+    }
+
+    pub(crate) fn with_copy(&self, copy: u32) -> Self {
+        let mut q = self.clone();
+        q.0.identity.anchor.copy = copy;
+        q
+    }
+
+    /// This type parameter, marked as not being the one with the same identity that a list around
+    /// it declares.
+    pub(crate) fn as_captured(&self) -> Self {
+        self.with_copy(self.0.identity.anchor.copy | CAPTURED)
     }
 
     pub fn type_var(
@@ -579,19 +642,23 @@ impl Quantified {
     }
 
     pub fn to_value(self) -> Type {
-        Type::QuantifiedValue(Box::new(self))
+        Type::QuantifiedValue(self)
     }
 
     pub fn class_type<'a>(&self, stdlib: &'a Stdlib) -> &'a ClassType {
-        self.kind.class_type(stdlib)
+        self.kind().class_type(stdlib)
     }
 
     pub fn name(&self) -> &Name {
-        &self.name
+        &self.0.name
     }
 
     pub fn kind(&self) -> QuantifiedKind {
-        self.kind
+        self.0.kind
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Name> {
+        self.0.owner.as_ref()
     }
 
     /// Display this type parameter name with the `*`/`**` kind prefix
@@ -603,7 +670,7 @@ impl Quantified {
             } else if self.is_type_var_tuple() {
                 write!(f, "*")?;
             }
-            write!(f, "{}", self.name)
+            write!(f, "{}", self.name())
         })
     }
 
@@ -616,7 +683,7 @@ impl Quantified {
     ) -> impl Display + 'a {
         Fmt(move |f| {
             write!(f, "{}", self.display_name_with_prefix())?;
-            match self.restriction(env) {
+            match &*self.restriction(env) {
                 Restriction::Bound(t) => write!(f, ": {}", t.display_with(env))?,
                 Restriction::Constraints(ts) => {
                     write!(f, ": (")?;
@@ -639,34 +706,34 @@ impl Quantified {
     }
 
     pub fn variance(&self) -> PreInferenceVariance {
-        self.variance
+        self.0.variance
     }
 
-    /// The bound or constraints of this type parameter.
-    pub fn restriction<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> &'a Restriction {
-        match &self.identity.origin {
+    /// The bound or constraints of this type parameter. The bound of a receiver is built from its
+    /// class, and every other restriction is borrowed.
+    pub fn restriction<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> Cow<'a, Restriction> {
+        Cow::Borrowed(match &self.identity().origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => decl.restriction(env),
-            QuantifiedOrigin::ShapeDeclaration { .. } if self.kind == QuantifiedKind::TypeVar => {
+            QuantifiedOrigin::ShapeDeclaration { .. } if self.kind() == QuantifiedKind::TypeVar => {
                 &SHAPE_BOUND
             }
             QuantifiedOrigin::MapIntTuplesParameter => &MAPPER_BOUND,
             QuantifiedOrigin::SelfOf
             | QuantifiedOrigin::UnboundMethodSelf
-            | QuantifiedOrigin::MethodReceiver => self
-                .receiver_bound
-                .as_deref()
-                .expect("`Quantified::receiver` stores a receiver's bound"),
+            | QuantifiedOrigin::MethodReceiver => {
+                return Cow::Owned(self.identity().receiver_bound(env));
+            }
             QuantifiedOrigin::ShapeDeclaration { .. }
             | QuantifiedOrigin::Synthetic
             | QuantifiedOrigin::NormalizedMapIntTuplesParameter => &UNRESTRICTED,
-        }
+        })
     }
 
     /// The kind of this quantified's restriction, which needs no lookup.
     pub fn restriction_kind(&self) -> RestrictionKind {
-        match &self.identity.origin {
+        match &self.identity().origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => decl.restriction_kind,
@@ -674,7 +741,7 @@ impl Quantified {
             | QuantifiedOrigin::UnboundMethodSelf
             | QuantifiedOrigin::MethodReceiver
             | QuantifiedOrigin::MapIntTuplesParameter => RestrictionKind::Ordinary,
-            QuantifiedOrigin::ShapeDeclaration { .. } if self.kind == QuantifiedKind::TypeVar => {
+            QuantifiedOrigin::ShapeDeclaration { .. } if self.kind() == QuantifiedKind::TypeVar => {
                 RestrictionKind::Ordinary
             }
             QuantifiedOrigin::ShapeDeclaration { .. }
@@ -707,7 +774,7 @@ impl Quantified {
 
     /// Whether this type parameter declares a default, which needs no lookup.
     pub fn has_default(&self) -> bool {
-        match &self.identity.origin {
+        match &self.identity().origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => decl.has_default,
@@ -725,11 +792,11 @@ impl Quantified {
     /// variable names other type variables as declared; `TParams::default_in_scope` gives it in
     /// terms of the other type parameters of a definition.
     pub fn default<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> Option<&'a Type> {
-        match &self.identity.origin {
+        match &self.identity().origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => decl.default(env),
-            QuantifiedOrigin::ShapeDeclaration { required: false } => match self.kind {
+            QuantifiedOrigin::ShapeDeclaration { required: false } => match self.kind() {
                 QuantifiedKind::TypeVar => Some(&GRADUAL_SHAPE),
                 _ => Some(&GRADUAL_SIZE),
             },
@@ -744,24 +811,32 @@ impl Quantified {
     }
 
     pub fn is_type_var(&self) -> bool {
-        matches!(self.kind, QuantifiedKind::TypeVar | QuantifiedKind::IntVar)
+        matches!(
+            self.kind(),
+            QuantifiedKind::TypeVar | QuantifiedKind::IntVar
+        )
     }
 
     pub fn is_param_spec(&self) -> bool {
-        matches!(self.kind, QuantifiedKind::ParamSpec)
+        matches!(self.kind(), QuantifiedKind::ParamSpec)
     }
 
     pub fn is_type_var_tuple(&self) -> bool {
-        matches!(self.kind, QuantifiedKind::TypeVarTuple)
+        matches!(self.kind(), QuantifiedKind::TypeVarTuple)
+    }
+
+    pub fn id(&self) -> QuantifiedId<'_> {
+        QuantifiedId(self.identity())
     }
 
     pub fn identity(&self) -> &QuantifiedIdentity {
-        &self.identity
+        &self.0.identity
     }
 
     pub(crate) fn normalized_map_int_tuples_parameter_depth(&self) -> Option<u32> {
-        (self.identity.origin == QuantifiedOrigin::NormalizedMapIntTuplesParameter)
-            .then_some(self.identity.anchor.index)
+        let identity = self.identity();
+        (identity.origin == QuantifiedOrigin::NormalizedMapIntTuplesParameter)
+            .then_some(identity.anchor.index)
     }
 
     /// The gradual form of a type parameter of kind `kind` whose default is `default`: the default
@@ -813,7 +888,7 @@ impl Quantified {
                 Type::ParamSpec(p) => (QuantifiedKind::ParamSpec, *p.decl()),
                 // A declared type parameter shares `expanding` with type variables, since a cycle
                 // can pass through both.
-                Type::Quantified(q) => match &q.identity.origin {
+                Type::Quantified(q) => match &q.identity().origin {
                     QuantifiedOrigin::Pep695(decl)
                     | QuantifiedOrigin::ScopedLegacy(decl)
                     | QuantifiedOrigin::InferredLegacy(decl) => (q.kind(), *decl),
@@ -895,7 +970,7 @@ impl Quantified {
         depth: usize,
         before_copy: &mut impl FnMut(Option<&Type>, usize) -> Result<usize, Limit>,
     ) -> Result<Type, Limit> {
-        let mut expanding = match &self.identity.origin {
+        let mut expanding = match &self.identity().origin {
             QuantifiedOrigin::Pep695(decl)
             | QuantifiedOrigin::ScopedLegacy(decl)
             | QuantifiedOrigin::InferredLegacy(decl) => vec![*decl],

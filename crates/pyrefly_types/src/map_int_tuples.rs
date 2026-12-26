@@ -26,6 +26,7 @@ use std::cmp::Ordering;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 use pyrefly_derive::TypeEq;
@@ -49,6 +50,7 @@ use crate::quantified::QuantifiedAnchor;
 use crate::quantified::QuantifiedIdentity;
 use crate::quantified::QuantifiedOrigin;
 use crate::shaped_array::IntTuple;
+use crate::tparam_scope::TParamScope;
 use crate::tuple::Tuple;
 use crate::type_level_dsl::TypeLevelDslCall;
 use crate::type_level_dsl::TypeLevelDslFunction;
@@ -56,6 +58,7 @@ use crate::type_level_dsl::TypeShapeDslDomain;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::PreInferenceVariance;
+use crate::types::TParams;
 use crate::types::Type;
 
 /// The module of the binders that normalized mappers use, which is not a real module.
@@ -183,22 +186,21 @@ impl MapIntTuples {
     /// Recurses through the operation while respecting the mapper's bound parameter.
     pub(crate) fn subst_parts_mut(
         &mut self,
-        shadowed: &mut Vec<Quantified>,
-        f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+        scope: &TParamScope,
+        f: &mut dyn FnMut(&mut Type, &TParamScope),
     ) {
-        f(&mut self.source, shadowed);
+        f(&mut self.source, scope);
         if let MapIntTuplesInterpretation::ParameterPattern { mapped_member } =
             &mut self.interpretation
         {
-            f(mapped_member, shadowed);
+            f(mapped_member, scope);
         }
         // `Quantified` equality is identity-based, so mutating types nested in the binder does not
         // change which body occurrences it shadows.
-        self.mapper.parameter.recurse_mut(&mut |ty| f(ty, shadowed));
-        let old_len = shadowed.len();
-        shadowed.push(self.mapper.parameter.clone());
-        f(&mut self.mapper.body, shadowed);
-        shadowed.truncate(old_len);
+        self.mapper.parameter.recurse_mut(&mut |ty| f(ty, scope));
+        let mut parameter = Arc::new(TParams::new(vec![self.mapper.parameter.clone()]));
+        scope.visit_mut_within(&mut parameter, &mut self.mapper.body, f);
+        self.mapper.parameter = parameter.as_vec()[0].clone();
         self.mapper.refresh_normalized_body();
     }
 
@@ -330,11 +332,11 @@ impl TypeLambda {
             if let Type::Quantified(q) = ty
                 && let Some(depth) = q.normalized_map_int_tuples_parameter_depth()
             {
-                *ty = Type::Quantified(Box::new(normalized_mapper(depth + 1)));
+                *ty = Type::Quantified(normalized_mapper(depth + 1));
             }
         });
         body.subst_mut_fn(&mut |candidate| {
-            (candidate == parameter).then(|| Type::Quantified(Box::new(normalized_mapper(0))))
+            (candidate == parameter).then(|| Type::Quantified(normalized_mapper(0)))
         });
         body
     }
@@ -542,14 +544,14 @@ mod tests {
 
     fn identity_lambda() -> TypeLambda {
         let parameter = binder("T", 0);
-        TypeLambda::new(parameter.clone(), Type::Quantified(Box::new(parameter)))
+        TypeLambda::new(parameter.clone(), Type::Quantified(parameter))
     }
 
     fn tuple_lambda() -> TypeLambda {
         let parameter = identity_lambda().parameter;
         TypeLambda::new(
             parameter.clone(),
-            Type::concrete_tuple(vec![Type::Quantified(Box::new(parameter))]),
+            Type::concrete_tuple(vec![Type::Quantified(parameter)]),
         )
     }
 
@@ -606,14 +608,14 @@ mod tests {
         let lambda = TypeLambda::new(
             lambda.parameter.clone(),
             Type::concrete_tuple(vec![
-                Type::Quantified(Box::new(lambda.parameter)),
-                Type::Quantified(Box::new(same_name.clone())),
+                Type::Quantified(lambda.parameter),
+                Type::Quantified(same_name.clone()),
             ]),
         );
 
         assert_eq!(
             lambda.apply(Type::None),
-            Type::concrete_tuple(vec![Type::None, Type::Quantified(Box::new(same_name))])
+            Type::concrete_tuple(vec![Type::None, Type::Quantified(same_name)])
         );
     }
 
@@ -689,7 +691,7 @@ mod tests {
     #[test]
     fn rejects_unresolved_type_var_tuple() {
         let env = &TestTypeEnv::new();
-        let middle = Type::Quantified(Box::new(Quantified::new(
+        let middle = Type::Quantified(Quantified::new(
             QuantifiedIdentity::new(
                 test_module_key("__test__"),
                 AnchorIndex::new(QuantifiedAnchor::None, 1),
@@ -698,7 +700,7 @@ mod tests {
             Name::new_static("Ts"),
             QuantifiedKind::TypeVarTuple,
             PreInferenceVariance::Invariant,
-        )));
+        ));
         let source = Tuple::unpacked(vec![int_tuple(&[1], env)], middle, Vec::new());
 
         assert_eq!(
@@ -716,7 +718,7 @@ mod tests {
         let left = TypeLevelDslCall::map_int_tuples(identity_lambda(), Type::any_implicit());
         let parameter = binder("Renamed", 2);
         let right = TypeLevelDslCall::map_int_tuples(
-            TypeLambda::new(parameter.clone(), Type::Quantified(Box::new(parameter))),
+            TypeLambda::new(parameter.clone(), Type::Quantified(parameter)),
             Type::any_implicit(),
         );
 
@@ -735,10 +737,7 @@ mod tests {
         let inner_map = TypeLevelDslCall::map_int_tuples(
             TypeLambda::new(
                 inner,
-                Type::concrete_tuple(vec![
-                    Type::Quantified(Box::new(first)),
-                    Type::Quantified(Box::new(second)),
-                ]),
+                Type::concrete_tuple(vec![Type::Quantified(first), Type::Quantified(second)]),
             ),
             Type::any_implicit(),
         );
@@ -766,16 +765,13 @@ mod tests {
         let parameter = binder("Original", 0);
         let mut lambda = TypeLambda::new(
             parameter.clone(),
-            Type::concrete_tuple(vec![
-                Type::None,
-                Type::Quantified(Box::new(parameter.clone())),
-            ]),
+            Type::concrete_tuple(vec![Type::None, Type::Quantified(parameter.clone())]),
         );
         lambda.visit_mut(&mut |ty| {
             if matches!(ty, Type::Tuple(_)) {
                 *ty = Type::concrete_tuple(vec![
                     Type::Any(AnyStyle::Explicit),
-                    Type::Quantified(Box::new(parameter.clone())),
+                    Type::Quantified(parameter.clone()),
                 ]);
             }
         });
@@ -785,7 +781,7 @@ mod tests {
             renamed.clone(),
             Type::concrete_tuple(vec![
                 Type::Any(AnyStyle::Explicit),
-                Type::Quantified(Box::new(renamed)),
+                Type::Quantified(renamed),
             ]),
         );
         assert_eq!(
@@ -833,16 +829,16 @@ mod tests {
             TypeLambda::new(
                 mapper_parameter.clone(),
                 Type::concrete_tuple(vec![
-                    Type::Quantified(Box::new(captured.clone())),
-                    Type::Quantified(Box::new(mapper_parameter.clone())),
+                    Type::Quantified(captured.clone()),
+                    Type::Quantified(mapper_parameter.clone()),
                 ]),
             ),
-            Type::Quantified(Box::new(captured.clone())),
+            Type::Quantified(captured.clone()),
         );
         call.as_map_int_tuples_mut()
             .expect("test call should be a MapIntTuples application")
-            .make_parameter_pattern(Type::Quantified(Box::new(captured.clone())));
-        call.args.push(Type::Quantified(Box::new(captured.clone())));
+            .make_parameter_pattern(Type::Quantified(captured.clone()));
+        call.args.push(Type::Quantified(captured.clone()));
         let replacement = int_tuple(&[7], env);
         let mut ty = Type::TypeLevelDslCall(Box::new(call));
 
@@ -863,10 +859,7 @@ mod tests {
         assert_eq!(call.args, vec![replacement.clone()]);
         assert_eq!(
             mapper.body,
-            Type::concrete_tuple(vec![
-                replacement,
-                Type::Quantified(Box::new(mapper_parameter)),
-            ])
+            Type::concrete_tuple(vec![replacement, Type::Quantified(mapper_parameter),])
         );
     }
 }

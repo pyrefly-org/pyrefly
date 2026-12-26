@@ -65,6 +65,7 @@ use crate::alt::shape_extension::capture_named_ints_source;
 use crate::alt::shape_extension::extend_shape_extension_vars_from_targs;
 use crate::alt::shape_extension::shape_extension_vars;
 use crate::alt::solve::Iterable;
+use crate::alt::type_lookup::TypeLookupError;
 use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
 use crate::error::collector::ErrorCollector;
@@ -521,6 +522,15 @@ pub(crate) enum AnyTypeSite {
     Argument,
     /// The value of an attribute without an annotation, which was inferred from the value.
     UnannotatedAttribute,
+}
+
+/// A diagnostic discovered while finalizing a call candidate's return type.
+///
+/// These diagnostics do not affect overload or contextual-hint selection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReturnTypeResolutionError {
+    Shape(ShapeDslDiagnostic),
+    TypeLookup(TypeLookupError),
 }
 
 impl Ranged for CallArg<'_> {
@@ -1156,7 +1166,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::Any(AnyStyle::Implicit) => {
                 self.error(errors, range, unknown_kind, unknown.to_owned());
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => {
+            Type::Any(style) if style.is_error() => {
                 self.error_unknown_from_error(errors, range, range, subject)
             }
             Type::Any(AnyStyle::Explicit) => self.error_explicit_any_use(errors, range, subject),
@@ -1178,7 +1188,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut ty = x.infer(self, errors);
                 self.expand_mut(&mut ty);
                 // This can either be `P.args` or `tuple[Any, ...]`
-                matches!(&ty, Type::Args(q2) if &**q2 == q)
+                matches!(&ty, Type::Args(q2) if q2 == q)
                     || self.is_subset_eq(&ty, &self.heap.mk_unbounded_tuple(self.heap.mk_never()))
             }
             _ => false,
@@ -1194,7 +1204,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut ty = x.value.infer(self, errors);
         self.expand_mut(&mut ty);
         // This can either be `P.kwargs` or `dict[str, Any]`
-        matches!(&ty, Type::Kwargs(q2) if &**q2 == q)
+        matches!(&ty, Type::Kwargs(q2) if q2 == q)
             || self.is_subset_eq(
                 &ty,
                 &self.heap.mk_class_type(self.stdlib.dict(
@@ -1394,9 +1404,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Returns `Err(q)` when the Var resolved to a quantified ParamSpec `q`
         // (forwarding case), meaning the caller should validate that the
         // remaining args are `*P.args` / `**P.kwargs` and stop matching.
-        let var_to_rparams = |var,
-                              positional_index: usize|
-         -> Result<Vec<&Param>, Box<Quantified>> {
+        let var_to_rparams = |var, positional_index: usize| -> Result<Vec<&Param>, Quantified> {
             // The prefix is already matched. Do not replay a tail that may still contain
             // arguments for the prefix (for example, a splat spanning its last parameter).
             let prefix = params.items();
@@ -2681,7 +2689,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2731,7 +2739,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2832,6 +2840,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let mp = targs
                 .iter_paired()
                 .filter(|(_, ty)| matches!(ty, Type::Var(v) if qs.vars().contains(v)))
+                .map(|(param, ty)| (param.id(), ty))
                 .collect();
             callable.params.visit_mut(&mut |t| t.subst_mut(&mp));
             if let Some(obj) = self_obj.as_mut() {
@@ -3025,7 +3034,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut errors = finish_result.map_or_else(|e| e.to_vec(), |_| Vec::new());
         errors.extend(restriction_errors);
 
-        let (ret, return_type_errors) = self.finish_return(&overload_table, callable.ret.clone());
+        let (ret, return_type_errors) =
+            self.finish_return(&overload_table, callable.ret.clone(), arguments_range);
 
         (
             ret,

@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::slice;
 use std::sync::Arc;
@@ -294,13 +295,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             *self.bindings().sys_info(),
         ) {
             Ok(validated) => Arc::new(validated),
+            // The body is checked as the definition of a transform, which does not depend on its
+            // statements running, so dead code in it reports the error too.
             Err(error) => {
-                self.error(
-                    errors,
-                    error.range,
-                    ErrorKind::InvalidArgument,
-                    format!("@shape_transform {}", error.message),
-                );
+                errors
+                    .error_builder(
+                        error.range,
+                        ErrorKind::InvalidArgument,
+                        format!("@shape_transform {}", error.message),
+                    )
+                    .regardless_of_reachability()
+                    .emit();
                 return None;
             }
         };
@@ -365,12 +370,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ) {
                         Ok(validated) => Some(Arc::new(validated)),
                         Err(error) => {
-                            self.error(
-                                errors,
-                                error.range,
-                                ErrorKind::InvalidArgument,
-                                format!("@shape_transform {}", error.message),
-                            );
+                            errors
+                                .error_builder(
+                                    error.range,
+                                    ErrorKind::InvalidArgument,
+                                    format!("@shape_transform {}", error.message),
+                                )
+                                .regardless_of_reachability()
+                                .emit();
                             None
                         }
                     }
@@ -1302,11 +1309,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::TypeLevelDslCall(call) => {
                 return call.result_domain(self) == Some(TypeShapeDslDomain::IntTuple);
             }
-            Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => q.restriction(self),
-            Type::TypeVar(type_var) => type_var.restriction(self),
+            Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => q.restriction(self),
+            Type::TypeVar(type_var) => Cow::Borrowed(type_var.restriction(self)),
             _ => return false,
         };
-        match restriction {
+        match &*restriction {
             Restriction::Bound(bound) => matches!(bound, Type::IntTuple(_)),
             Restriction::Constraints(constraints) => {
                 !constraints.is_empty()
@@ -1326,11 +1333,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::TypeLevelDslCall(call) => {
                 return call.result_domain(self) == Some(TypeShapeDslDomain::IntTuples);
             }
-            Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => q.restriction(self),
-            Type::TypeVar(type_var) => type_var.restriction(self),
+            Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => q.restriction(self),
+            Type::TypeVar(type_var) => Cow::Borrowed(type_var.restriction(self)),
             _ => return false,
         };
-        match restriction {
+        match &*restriction {
             Restriction::Bound(bound) => is_int_tuples_type(bound, self),
             Restriction::Constraints(constraints) => {
                 !constraints.is_empty() && constraints.iter().all(|x| is_int_tuples_type(x, self))
@@ -1378,7 +1385,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             TypeShapeDslInputDomain::NamedInts => match ty {
                 Type::Any(_) => true,
                 Type::NamedInts(_) => true,
-                Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => {
+                Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => {
                     q.restriction_kind() == RestrictionKind::NamedInts
                 }
                 Type::TypeVar(type_var) => {

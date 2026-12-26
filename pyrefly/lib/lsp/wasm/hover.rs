@@ -28,7 +28,6 @@ use pyrefly_python::ignore::Tool;
 use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
 use pyrefly_python::module::Module;
 use pyrefly_python::module::TextRangeWithModule;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
@@ -63,7 +62,6 @@ use ruff_text_size::TextSize;
 use vec1::Vec1;
 
 use crate::alt::answers_solver::AnswersSolver;
-use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
 use crate::error::error::Error;
 use crate::export::doc_ranges::function_doc_ranges;
@@ -80,6 +78,7 @@ use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::IdentifierContext;
 use crate::state::lsp::IdentifierWithContext;
+use crate::state::lsp::ParsedModules;
 use crate::state::lsp::attribute_symbol_kind_from_type;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
@@ -584,6 +583,7 @@ fn docstring_for_class_object_type(
                 _ => None,
             })
     };
+    let definition = TextRangeWithModule::new(module.dupe(), qname.range());
     range
         .map(|range| Docstring(range, module))
         .and_then(nonempty_docstring)
@@ -592,25 +592,7 @@ fn docstring_for_class_object_type(
             if !qname.module_path().is_interface() || !qname.parent().is_toplevel() {
                 return None;
             }
-            let (implementation_handle, _, export) = transaction.resolve_named_import(
-                handle,
-                qname.module_name(),
-                qname.id().clone(),
-                FindPreference {
-                    prefer_pyi: false,
-                    include_interpreter_stdlib: true,
-                    ..FindPreference::default()
-                },
-            )?;
-            if !matches!(
-                export.symbol_kind,
-                Some(SymbolKind::Class | SymbolKind::Enum)
-            ) {
-                return None;
-            }
-            let range = export.doc_ranges.docstring()?;
-            let module = transaction.get_module_info(&implementation_handle)?;
-            nonempty_docstring(Docstring(range, module))
+            source_docstring(transaction, handle, &definition)
         })
 }
 
@@ -674,15 +656,13 @@ fn get_owner_class_of_pep695_type_parameter_at(
                     .as_ref()
                     .is_some_and(|type_params| type_params.range().contains(position)) =>
             {
-                Some(class_def.name.clone())
+                Some(class_def)
             }
             _ => None,
-        });
-    let key = Key::Definition(ShortIdentifier::new(&owner?));
-    match transaction.get_type(handle, &key)? {
-        Type::ClassDef(class) => Some(class),
-        _ => None,
-    }
+        })?;
+    let answers = transaction.get_answers(handle)?;
+    let class_idx = answers.bindings().class_of_statement(owner)?;
+    answers.get_idx(class_idx)?.0.dupe()
 }
 
 fn display_variance_for_hover(variance: Variance) -> &'static str {
@@ -1367,8 +1347,7 @@ fn callee_at_position(
     // Class specialization names a constructor; ordinary indexing names a receiver.
     while let Expr::Subscript(subscript) = name {
         if !transaction
-            .get_answers(handle)?
-            .get_type_trace(subscript.value.range())
+            .get_type_trace(handle, subscript.value.range())
             .is_some_and(is_constructor_call)
         {
             break;
@@ -1400,8 +1379,7 @@ fn resolve_hovered_type(
     // Receivers and other argument expressions retain their own types.
     if let Some((callee_range, call_arguments_range, true)) = callee {
         let is_constructor = transaction
-            .get_answers(handle)
-            .and_then(|ans| ans.get_type_trace(callee_range))
+            .get_type_trace(handle, callee_range)
             .is_some_and(is_constructor_call);
         if is_constructor && let Some(new_type) = override_constructor_return_type(type_.clone()) {
             type_ = new_type;
@@ -1481,6 +1459,17 @@ fn nonempty_docstring(docstring: Docstring) -> Option<Docstring> {
     docstring.has_content().then_some(docstring)
 }
 
+/// The docstring of the source definition that the stub definition at `definition` describes.
+fn source_docstring(
+    transaction: &Transaction<'_>,
+    handle: &Handle,
+    definition: &TextRangeWithModule,
+) -> Option<Docstring> {
+    let (module, doc_ranges) =
+        transaction.source_documentation(handle, definition, &ParsedModules::default())?;
+    nonempty_docstring(Docstring(doc_ranges.docstring()?, module))
+}
+
 fn docstring_for_func_def(
     transaction: &Transaction<'_>,
     handle: &Handle,
@@ -1524,9 +1513,7 @@ fn class_docstring_for_constructor(
     callee_range: TextRange,
     position: TextSize,
 ) -> Option<Docstring> {
-    let callee_type = transaction
-        .get_answers(handle)?
-        .get_type_trace(callee_range)?;
+    let callee_type = transaction.get_type_trace(handle, callee_range)?;
     if !is_constructor_call(callee_type.clone()) {
         return None;
     }
@@ -1604,19 +1591,22 @@ fn inherited_method_docstring(
                 .collect()
         })?;
     ancestors.into_iter().find_map(|ancestor| {
-        docstring_preferring_stub(FindPreference::default(), |preference| {
-            transaction
-                .find_attribute_definition_for_base_type(
-                    handle,
-                    preference,
-                    Type::ClassType(ancestor.clone()),
-                    &name,
-                )
-                .ok()?
-                .into_vec()
-                .into_iter()
-                .next()
-        })
+        let item = transaction
+            .find_attribute_definition_for_base_type(
+                handle,
+                FindPreference::default(),
+                Type::ClassType(ancestor),
+                &name,
+            )
+            .ok()?
+            .into_vec()
+            .into_iter()
+            .next()?;
+        let definition = TextRangeWithModule::new(item.module, item.definition_range);
+        item.doc_ranges
+            .docstring()
+            .and_then(|range| nonempty_docstring(Docstring(range, definition.module.dupe())))
+            .or_else(|| source_docstring(transaction, handle, &definition))
     })
 }
 
@@ -1652,8 +1642,7 @@ fn resolve_property_accessors(
     else {
         return None;
     };
-    let answers = transaction.get_answers(handle)?;
-    let base_type = answers.get_type_trace(*base_range)?;
+    let base_type = transaction.get_type_trace(handle, *base_range)?;
     transaction.ad_hoc_solve(handle, "property_accessors", |solver| {
         let getter_type = solver.property_getter_type_for_assignment(
             base_type,
@@ -1859,9 +1848,7 @@ pub(crate) fn get_hover_with_verbosity(
             // Go-to-definition can point to a declaration even when the callee has an implementation.
             overload_definitions.as_ref()?;
             let (callee_range, _, _) = callee?;
-            let callee_type = transaction
-                .get_answers(handle)?
-                .get_type_trace(callee_range)?;
+            let callee_type = transaction.get_type_trace(handle, callee_range)?;
             let metadata = callee_type.toplevel_func_metadata()?;
             if metadata.flags.is_overload {
                 return None;

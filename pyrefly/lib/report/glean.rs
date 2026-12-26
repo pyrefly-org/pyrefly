@@ -138,7 +138,7 @@ greeting = hello_world()
 result = process_files(["/tmp", "/home"])"#;
 
     let try_except_code = r#"try:
-    pass
+    {}[0]
 except Exception as ex:
     pass"#;
 
@@ -288,6 +288,25 @@ class Outer:
 totals = [n * 2 for n in range(3)]
 "#;
 
+    let lambdas = r#"y = 1
+by_parameter = lambda y: y
+by_walrus = lambda: (w := 1) + w
+in_comprehension = lambda xs: [(u := v) for v in xs] and u
+same_name = lambda y: y
+
+def apply(values: list[int]) -> list[int]:
+    return sorted(values, key=lambda value: -value)
+
+nested = lambda x=lambda z=1: z: x()
+
+x = 0
+
+class C:
+    x = 1
+    f = lambda self: self
+    g = lambda: x
+"#;
+
     let string_literal = r#"from enum import StrEnum
 from typing import Literal, LiteralString
 
@@ -327,6 +346,7 @@ class Colour(StrEnum):
         ("inherited_members", inherited_members),
         ("nested_later_class", nested_later_class),
         ("comprehensions", comprehensions),
+        ("lambdas", lambdas),
         ("string_literal", string_literal),
     ];
     let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Everything);
@@ -421,6 +441,64 @@ fn ownership_test() {
 }
 
 #[test]
+fn targets_are_written_in_the_order_of_their_first_reference() {
+    use crate::state::require::Require;
+    use crate::test::util::mk_multi_file_state_assert_no_errors;
+
+    let names = ["h", "g", "f", "e", "d", "c", "b", "a"];
+    let mut source = String::new();
+    for name in names.iter().rev() {
+        source.push_str(&format!("def {name}(): pass\n"));
+    }
+    for name in names {
+        source.push_str(&format!("{name}()\n"));
+    }
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("simple", &source)], Require::Everything);
+    let report = glean(
+        &state.transaction(),
+        handles.get("simple").unwrap(),
+        false,
+        &GleanNaming::default(),
+    );
+    let facts: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let keys_of = |predicate: &str| -> Vec<serde_json::Value> {
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry["predicate"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(predicate))
+            })
+            .unwrap()["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fact| fact["key"].clone())
+            .collect()
+    };
+    let expected = names.map(|name| format!("simple.{name}"));
+    let by_target = keys_of("python.XRefsViaNameByTarget.")
+        .into_iter()
+        .map(|key| key["target"]["key"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(by_target, expected);
+    let target_uses = keys_of("python.TargetUses.")
+        .into_iter()
+        .map(|key| key.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(target_uses.len(), names.len());
+    for (uses, name) in target_uses.iter().zip(&expected) {
+        assert!(
+            uses.contains(&format!("\"{name}\"")),
+            "{name} should come next: {uses}"
+        );
+    }
+}
+
+#[test]
 fn attribute_writes_and_deletions_have_references() {
     use crate::state::require::Require;
     use crate::test::util::mk_multi_file_state_assert_no_errors;
@@ -462,6 +540,45 @@ fn attribute_writes_and_deletions_have_references() {
             "Missing reference for {statement}: {xrefs:?}",
         );
     }
+}
+
+// A read of a name in a lambda default is a reference.
+#[test]
+fn lambda_default_reads_have_references() {
+    use crate::state::require::Require;
+    use crate::test::util::mk_multi_file_state_assert_no_errors;
+
+    let source = "foo = 1\nbar = lambda p=foo: p\n";
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("simple", source)], Require::Everything);
+    let report = glean(
+        &state.transaction(),
+        handles.get("simple").unwrap(),
+        false,
+        &GleanNaming::default(),
+    );
+    let facts: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let xrefs = facts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["predicate"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("python.XRefsViaNameByFile."))
+        })
+        .unwrap()["facts"][0]["key"]["xrefs"]
+        .as_array()
+        .unwrap();
+    let start = source.find("=foo").unwrap() + 1;
+    assert!(
+        xrefs.iter().any(|xref| {
+            xref["source"]["start"] == start
+                && xref["source"]["length"] == 3
+                && xref["target"]["key"] == "simple.foo"
+        }),
+        "Missing reference for `foo`: {xrefs:?}",
+    );
 }
 
 #[test]

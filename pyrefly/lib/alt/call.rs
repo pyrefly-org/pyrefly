@@ -80,6 +80,7 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
 use crate::alt::class::dataclass::ReplaceKind;
@@ -797,7 +798,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Type::Quantified(quantified) = *f else {
                     unreachable!("guarded by matches! above")
                 };
-                let call_target = match quantified.restriction(self) {
+                let call_target = match &*quantified.restriction(self) {
                     Restriction::Unrestricted => {
                         // Assume this is object.__init__, reject any argument
                         CallTarget::Callable(TargetWithTParams(
@@ -815,7 +816,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         CallTarget::Class(
                             cls.clone(),
                             ConstructorKind::TypeOfClass,
-                            Some(*quantified),
+                            Some(quantified),
                         )
                     }
                     Restriction::ShapeExtension(extension) => {
@@ -834,7 +835,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 CallTarget::Class(
                                     cls,
                                     ConstructorKind::TypeOfClass,
-                                    Some((*quantified).clone()),
+                                    Some(quantified.clone()),
                                 )
                             })
                             .collect::<Vec<_>>();
@@ -1102,7 +1103,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     None,
                 )))
             }
-            Type::Quantified(q) if q.is_type_var() => match q.restriction(self) {
+            Type::Quantified(q) if q.is_type_var() => match &*q.restriction(self) {
                 Restriction::Unrestricted => CallTargetLookup::Error(Type::Quantified(q), vec![]),
                 Restriction::Bound(bound) => match bound {
                     Type::Union(f) => {
@@ -1112,7 +1113,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             // The receiver is `q` narrowed to `member`, which binding a member
                             // expresses as the intersection of the two.
                             if let CallTargetLookup::Ok(target) =
-                                self.as_call_target_impl(member.clone(), Some((*q).clone()))
+                                self.as_call_target_impl(member.clone(), Some(q.clone()))
                             {
                                 targets.push(*target);
                             } else {
@@ -1122,14 +1123,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         CallTargetLookup::Ok(Box::new(CallTarget::Union(targets)))
                     }
                     _ => self
-                        .as_call_target_impl(bound.clone(), Some((*q).clone()))
+                        .as_call_target_impl(bound.clone(), Some(q.clone()))
                         .with_error_type(|_| Type::Quantified(q)),
                 },
                 Restriction::Constraints(constraints) => {
                     let mut targets = Vec::new();
                     for constraint in constraints {
                         if let CallTargetLookup::Ok(target) =
-                            self.as_call_target_impl(constraint.clone(), Some((*q).clone()))
+                            self.as_call_target_impl(constraint.clone(), Some(q.clone()))
                         {
                             targets.push(*target);
                         } else {
@@ -1139,7 +1140,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     CallTargetLookup::Ok(Box::new(CallTarget::Union(targets)))
                 }
                 Restriction::ShapeExtension(extension) => self
-                    .as_call_target_impl(extension.upper_bound(self, self.heap), Some((*q).clone()))
+                    .as_call_target_impl(extension.upper_bound(self, self.heap), Some(q.clone()))
                     .with_error_type(|_| Type::Quantified(q)),
             },
             Type::CallWithMetadata(call) => {
@@ -1447,12 +1448,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn add_return_type_resolution_errors(
         &self,
-        errors_to_add: impl IntoIterator<Item = ShapeDslDiagnostic>,
+        errors_to_add: impl IntoIterator<Item = ReturnTypeResolutionError>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         for diagnostic in errors_to_add.into_iter().unique() {
+            let diagnostic = match diagnostic {
+                ReturnTypeResolutionError::TypeLookup(error) => {
+                    self.report_type_lookup_error(&error, range, errors);
+                    continue;
+                }
+                ReturnTypeResolutionError::Shape(diagnostic) => diagnostic,
+            };
             match diagnostic {
                 ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { message }) => {
                     self.error_with_context(
@@ -1996,7 +2004,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // An implicit `Any` that comes from a type variable declared as the return of
                 // `__new__` stands for that annotation, not for a missing one.
                 let keeps_constructed_class = match &ret {
-                    Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => true,
+                    Type::Any(style) if style.is_error() => true,
                     Type::Any(AnyStyle::Implicit) => !new_method
                         .toplevel_callable_signatures()
                         .any(|(signature, _)| matches!(signature.ret, Type::Quantified(_))),
@@ -2138,9 +2146,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         // Build an instance per solution to preserve correlations between its type arguments.
         let result = if let Some(ctor_table) = ctor_table {
-            self.finish_return(&ctor_table, result).0
+            let (ty, late_errors) = self.finish_return(&ctor_table, result, arguments_range);
+            // This second return pass substitutes the constructor's final class arguments.
+            // Shape diagnostics retain their existing reporting policy.
+            self.add_return_type_resolution_errors(
+                late_errors
+                    .into_iter()
+                    .filter(|error| matches!(error, ReturnTypeResolutionError::TypeLookup(_))),
+                arguments_range,
+                &return_errors,
+                context,
+            );
+            ty
         } else {
-            self.solver().expand(result, self)
+            let mut ty = self.solver().expand(result, self);
+            if ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_))) {
+                self.prepare_type_lookups(&mut ty);
+                for error in self.normalize_type_lookups(&mut ty, arguments_range) {
+                    self.report_type_lookup_error(&error, arguments_range, &return_errors);
+                }
+            }
+            ty
         };
         // Normalize builtins.tuple instances to structural Type::Tuple so downstream
         // match arms (concat, unpacking, except, etc.) handle them directly.
@@ -2613,7 +2639,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let ty = if let Some(quantified) = as_quantified_bound
                     && self.is_compatible_constructor_return(&constructed_type, &class_object)
                 {
-                    Type::Quantified(Box::new(quantified))
+                    Type::Quantified(quantified)
                 } else {
                     constructed_type
                 };
@@ -2991,7 +3017,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .members
                 .iter()
                 .any(|bound| self.constructor_witness_matches(bound, class)),
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Unrestricted => true,
                 Restriction::Bound(bound) => self.constructor_witness_matches(bound, class),
                 Restriction::Constraints(bounds) => bounds
@@ -3511,6 +3537,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .mk_type_of(self.heap.mk_self_type(classtype.clone())),
                 self.heap.mk_self_type(classtype),
             ),
+            DescriptorBase::MetaclassInstance { cls, metaclass } => (
+                self.heap.mk_type_of(self.heap.mk_class_type(metaclass)),
+                cls.to_type(self.heap),
+            ),
             DescriptorBase::ClassDef(class_base) => {
                 (class_base.to_type(self.heap), self.heap.mk_none())
             }
@@ -3543,6 +3573,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let instance = match base {
             DescriptorBase::Instance(ct) => self.heap.mk_class_type(ct),
             DescriptorBase::SelfInstance(ct) => self.heap.mk_self_type(ct),
+            DescriptorBase::MetaclassInstance { cls, .. } => cls.to_type(self.heap),
             DescriptorBase::ClassDef(_) => {
                 unreachable!("descriptor setter is never called on a class")
             }
@@ -3759,16 +3790,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn constructor_to_callable_for_type_of(&self, inner: &Type) -> Option<Type> {
         let cls = match inner {
             Type::ClassType(cls) => return Some(self.constructor_to_callable(cls)),
-            Type::SelfType(cls) => cls,
+            Type::SelfType(cls) => cls.clone(),
             Type::Quantified(q)
-                if let Restriction::Bound(Type::ClassType(cls)) = q.restriction(self) =>
+                if let Restriction::Bound(Type::ClassType(cls)) = &*q.restriction(self) =>
             {
-                cls
+                cls.clone()
             }
             _ => return None,
         };
         Some(
-            self.distribute_over_union(&self.constructor_to_callable(cls), |ty| {
+            self.distribute_over_union(&self.constructor_to_callable(&cls), |ty| {
                 let mut ty = ty.clone();
                 ty.transform_toplevel_callable_signatures(|callable: &mut Callable, _| {
                     if self.is_compatible_constructor_return(&callable.ret, cls.class_object()) {
