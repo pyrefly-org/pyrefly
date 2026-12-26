@@ -688,9 +688,21 @@ impl<'a> CallArg<'a> {
                     } else {
                         (Vec::new(), solver.get_produced_type(iterables), Vec::new())
                     };
+                    // Iteration widens a `*Ts` middle to `object`. Remember `Ts` so that
+                    // `tuple[str, *Ts]` can match a `*args: *tuple[str, *Ts]` parameter.
+                    let type_var_tuple = match &ty {
+                        Type::Tuple(Tuple::Unpacked(unpacked))
+                            if let Type::Quantified(q) = unpacked.parts().1
+                                && q.is_type_var_tuple() =>
+                        {
+                            Some(q.clone())
+                        }
+                        _ => None,
+                    };
                     CallArgPreEval::Star {
                         prefix,
                         middle,
+                        type_var_tuple,
                         suffix,
                         consumed: 0,
                         matched_count: 0,
@@ -711,6 +723,8 @@ enum CallArgPreEval<'a> {
     Star {
         prefix: Vec<Type>,
         middle: Type,
+        /// The `Ts` of a `*Ts` middle, which `middle` holds only as its iterated element type.
+        type_var_tuple: Option<Quantified>,
         suffix: Vec<Type>,
         consumed: usize,
         matched_count: usize,
@@ -1738,10 +1752,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     CallArgPreEval::Star {
                         prefix: star_prefix,
                         middle: star_middle,
+                        type_var_tuple,
                         suffix: star_suffix,
                         consumed,
+                        matched_count,
                         ..
                     } => {
+                        // The remaining elements are still exactly `*Ts` only if every
+                        // parameter matched so far took a prefix element.
+                        let star_middle = match type_var_tuple {
+                            Some(q) if matched_count == consumed => {
+                                self.heap.mk_element_of_type_var_tuple(q)
+                            }
+                            _ => star_middle,
+                        };
                         let report_unknown = |ty: &Type| {
                             if map_pattern.is_some() {
                                 self.error_any_type(AnyTypeSite::Argument, ty, range, arg_errors);
