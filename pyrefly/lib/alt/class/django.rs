@@ -1474,7 +1474,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset.clone()),
             Some(DjangoSpecialization::EffectiveBase(base)) => base.django_queryset().cloned(),
             Some(
-                DjangoSpecialization::TargetPkType(_)
+                DjangoSpecialization::DefaultRelatedManager { .. }
                 | DjangoSpecialization::Field { .. }
                 | DjangoSpecialization::Expression { .. },
             ) => None,
@@ -1485,15 +1485,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Return the target model's default manager for a `RelatedManager` or `ManyRelatedManager`,
-    /// following Django's `Options.default_manager`: `Meta.default_manager_name` if set, otherwise
-    /// the first manager declared on the model, walking model ancestors in MRO order.
+    /// Return the target model's default manager for a `DefaultRelatedManager`-specialized
+    /// `RelatedManager` or `ManyRelatedManager`, following Django's `Options.default_manager`:
+    /// `Meta.default_manager_name` if set, otherwise the first manager declared on the model,
+    /// walking model ancestors in MRO order.
     fn django_related_default_manager(&self, cls: &ClassType) -> Option<ClassType> {
-        if !cls.is(KnownClass::DjangoRelatedManager)
-            && !cls.is(KnownClass::DjangoManyRelatedManager)
-        {
-            return None;
-        }
         let Type::ClassType(model) = cls.targs().as_slice().first()? else {
             return None;
         };
@@ -1557,14 +1553,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Classes beyond `cls`'s own MRO whose methods instances of `cls` forward, for completions.
     pub(crate) fn django_forwarded_classes(&self, cls: &ClassType) -> Vec<Class> {
         let mut classes = Vec::new();
-        if let Some(default_manager) = self.django_related_default_manager(cls) {
-            if !default_manager.is(KnownClass::DjangoManager)
-                && !default_manager.is(KnownClass::DjangoBaseManager)
-            {
-                classes.push(*default_manager.class_object());
-            }
-            if let Some(queryset) = self.django_forwarded_queryset(&default_manager) {
-                classes.push(*queryset.class_object());
+        if matches!(
+            cls.django_specialization(),
+            Some(DjangoSpecialization::DefaultRelatedManager { .. })
+        ) {
+            if let Some(default_manager) = self.django_related_default_manager(cls) {
+                if !default_manager.is(KnownClass::DjangoManager)
+                    && !default_manager.is(KnownClass::DjangoBaseManager)
+                {
+                    classes.push(*default_manager.class_object());
+                }
+                if let Some(queryset) = self.django_forwarded_queryset(&default_manager) {
+                    classes.push(*queryset.class_object());
+                }
             }
         } else if let Some(queryset) = self.django_forwarded_queryset(cls) {
             classes.push(*queryset.class_object());
@@ -1572,19 +1573,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         classes
     }
 
-    /// Forward members of the target model's default manager and its queryset onto
-    /// `RelatedManager` and `ManyRelatedManager`, keeping members defined on the related
-    /// manager itself.
+    /// Forward members of the target model's default manager and its queryset onto a
+    /// `DefaultRelatedManager`-specialized related manager, keeping members defined on the
+    /// related manager itself.
     fn get_django_related_manager_attribute(
         &self,
         cls: &ClassType,
         name: &Name,
     ) -> Option<ClassAttribute> {
-        if !cls.is(KnownClass::DjangoRelatedManager)
-            && !cls.is(KnownClass::DjangoManyRelatedManager)
-        {
-            return None;
-        }
         if self
             .get_class_member_with_defining_class(cls.class_object(), name)
             .is_some_and(|member| member.defining_class == *cls.class_object())
@@ -1660,9 +1656,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 *read_type = self.union(self.instantiate(&user), self.instantiate(anonymous));
                 return Some(attribute);
             }
-        }
-        if let Some(attribute) = self.get_django_related_manager_attribute(cls, name) {
-            return Some(attribute);
         }
         match cls.django_specialization()? {
             DjangoSpecialization::Expression { .. } => None,
@@ -1816,7 +1809,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &Instance::of_protocol(base, self.heap.mk_class_type(cls.clone())),
                 ))
             }
-            DjangoSpecialization::TargetPkType(pk_type) => {
+            DjangoSpecialization::DefaultRelatedManager { target_pk_type } => {
+                if let Some(attribute) = self.get_django_related_manager_attribute(cls, name) {
+                    return Some(attribute);
+                }
+                let pk_type = target_pk_type?;
                 let [target, _] = cls.targs().as_slice() else {
                     return None;
                 };
@@ -1853,8 +1850,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Get the ManyRelatedManager class from the django stubs, specialized to the target model.
-    /// The manager records the target's primary key type so that methods accepting related
-    /// objects by primary key use that type.
+    /// The manager records that it uses the target model's default manager, and carries the
+    /// target's primary key type so that methods accepting related objects by primary key use
+    /// that type.
     fn get_manager_type(&self, target_model_type: Type) -> Option<Type> {
         let model_class = self.try_get_from_export(ModuleName::django_models(), MODEL)?;
         let model_instance_type = self.class_def_to_instance_type(model_class);
@@ -1868,17 +1866,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             MANYRELATEDMANAGER,
             vec![target_model_type, model_instance_type],
         )?;
-        match (manager, pk_type) {
-            (Type::ClassType(manager), Some(pk_type)) => Some(
+        match manager {
+            Type::ClassType(manager) => Some(
                 self.heap
-                    .mk_class_type(manager.with_django_target_pk_type(pk_type)),
+                    .mk_class_type(manager.with_django_default_related_manager(pk_type)),
             ),
-            (manager, _) => Some(manager),
+            manager => Some(manager),
         }
     }
 
+    /// Get the RelatedManager class from the django stubs, specialized to the target model and
+    /// marked as using the target model's default manager.
     fn get_related_manager_type(&self, target_model_type: Type) -> Option<Type> {
-        self.specialize_manager_type(RELATED_MANAGER, vec![target_model_type])
+        match self.specialize_manager_type(RELATED_MANAGER, vec![target_model_type])? {
+            Type::ClassType(manager) => Some(
+                self.heap
+                    .mk_class_type(manager.with_django_default_related_manager(None)),
+            ),
+            manager => Some(manager),
+        }
     }
 
     fn specialize_manager_type(&self, name: Name, type_args: Vec<Type>) -> Option<Type> {

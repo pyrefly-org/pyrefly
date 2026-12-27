@@ -1375,8 +1375,9 @@ class Book(models.Model):
     is_published = models.BooleanField(default=False)
 
     objects = BookQuerySet.as_manager()
+    plain = models.Manager()
 
-def f(author: Author, books: RelatedManager[Book]) -> None:
+def f(author: Author, books: RelatedManager[Book], cond: bool) -> None:
     assert_type(Book.objects.published(), BookQuerySet)
     assert_type(author.books, RelatedManager[Book])
     assert_type(author.books.published(), BookQuerySet)
@@ -1387,12 +1388,23 @@ def f(author: Author, books: RelatedManager[Book]) -> None:
     assert_type(author.books.db_manager(), RelatedManager[Book])
     assert_type(author.books.db_manager().published(), BookQuerySet)
     assert_type(author.books._exposed(), int)
-    assert_type(books.published(), BookQuerySet)
-    assert_type(books.all(), BookQuerySet)
     author.books.add(Book())
     author.books._private()  # E: Object of class `RelatedManager` has no attribute `_private`
     author.books.qs_only()  # E: Object of class `RelatedManager` has no attribute `qs_only`
     author.books.delete()  # E: Object of class `RelatedManager` has no attribute `delete`
+
+    # A bare RelatedManager[Book] does not promise which manager was selected.
+    books.published()  # E: Object of class `RelatedManager` has no attribute `published`
+    assert_type(books.all(), models.QuerySet[Book, Book])
+
+    # Selecting another manager drops the default-manager specialization.
+    plain_related = author.books(manager="plain")
+    plain_related.published()  # E: Object of class `RelatedManager` has no attribute `published`
+    assert_type(plain_related.all(), models.QuerySet[Book, Book])
+
+    # A union of default and bare related managers does not allow default-only methods.
+    mixed = author.books if cond else plain_related
+    mixed.published()  # E: Object of class `RelatedManager` has no attribute `published`
 "#,
 );
 
@@ -1493,10 +1505,12 @@ class ArticleQuerySet(models.QuerySet["Article"]):
 class Tag(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     objects = TagQuerySet.as_manager()
+    plain = models.Manager()
 
 class Article(models.Model):
     tags = models.ManyToManyField(Tag, related_name="articles")
     objects = ArticleQuerySet.as_manager()
+    plain = models.Manager()
 
 article = Article()
 tag = Tag()
@@ -1511,12 +1525,18 @@ article.tags.add(tag_id)
 article.tags.add(42)  # E: Argument `Literal[42]` is not assignable to parameter `*objs` with type `Tag | UUID`
 article.tags.create(through_defaults={})
 article.tags.delete()  # E: Object of class `ManyRelatedManager` has no attribute `delete`
+article.tags(manager="plain").popular()  # E: Object of class `ManyRelatedManager` has no attribute `popular`
 
 # Reverse ManyRelatedManager also gets the source model's default manager queryset methods
 assert_type(tag.articles, ManyRelatedManager[Article, models.Model])
 assert_type(tag.articles.published(), ArticleQuerySet)
 assert_type(tag.articles.all(), ArticleQuerySet)
 tag.articles.create(through_defaults={})
+tag.articles(manager="plain").published()  # E: Object of class `ManyRelatedManager` has no attribute `published`
+
+def bare_m2m(tags: ManyRelatedManager[Tag, models.Model]) -> None:
+    tags.popular()  # E: Object of class `ManyRelatedManager` has no attribute `popular`
+    assert_type(tags.all(), models.QuerySet[Tag, Tag])
 "#,
 );
 

@@ -3241,6 +3241,7 @@ M.objects.
 fn completion_django_reverse_relation_manager_methods() {
     let code = r#"
 from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
 
 class BookQuerySet(models.QuerySet["Book"]):
     def published(self) -> "BookQuerySet":
@@ -3258,26 +3259,69 @@ class Author(models.Model): ...
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     objects = BookManager()
+    plain = models.Manager()
 
 Author().books.
 #              ^
+
+Author().books(manager="plain").
+#                               ^
+
+def bare(books: RelatedManager[Book]) -> None:
+    books.
+#         ^
 "#;
     let mut env = django_env();
     env.add("main", code);
     let (state, handle) = env.with_default_require_level(Require::Exports).to_state();
-    let completions = state.transaction().completion(
+    let cursors = extract_cursors_for_test(code);
+    let default_completions = state.transaction().completion(
         &handle("main"),
-        extract_cursors_for_test(code)[0],
+        cursors[0],
         ImportFormat::Absolute,
         true,
         None,
     );
-    assert!(completions.iter().any(|item| item.label == "published"));
-    assert!(completions.iter().any(|item| item.label == "custom"));
-    assert!(completions.iter().any(|item| item.label == "add"));
-    assert!(completions.iter().any(|item| item.label == "all"));
-    assert!(!completions.iter().any(|item| item.label == "_private"));
-    assert!(!completions.iter().any(|item| item.label == "delete"));
+    assert!(
+        default_completions
+            .iter()
+            .any(|item| item.label == "published")
+    );
+    assert!(
+        default_completions
+            .iter()
+            .any(|item| item.label == "custom")
+    );
+    assert!(default_completions.iter().any(|item| item.label == "add"));
+    assert!(default_completions.iter().any(|item| item.label == "all"));
+    assert!(
+        !default_completions
+            .iter()
+            .any(|item| item.label == "_private")
+    );
+    assert!(
+        !default_completions
+            .iter()
+            .any(|item| item.label == "delete")
+    );
+
+    for cursor in &cursors[1..] {
+        let bare_completions = state.transaction().completion(
+            &handle("main"),
+            *cursor,
+            ImportFormat::Absolute,
+            true,
+            None,
+        );
+        assert!(bare_completions.iter().any(|item| item.label == "add"));
+        assert!(bare_completions.iter().any(|item| item.label == "all"));
+        assert!(
+            !bare_completions
+                .iter()
+                .any(|item| item.label == "published")
+        );
+        assert!(!bare_completions.iter().any(|item| item.label == "custom"));
+    }
 }
 
 #[test]
