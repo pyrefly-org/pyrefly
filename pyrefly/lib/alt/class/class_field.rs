@@ -4805,9 +4805,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(class_field.1, IsInherited::No) && !is_explicit_override {
             return;
         }
-        // Constructors can change the parent's signature, so without `@override` the only
-        // check is that no parent declares them `@final`.
-        let check_final_only = !is_explicit_override && dunder::CONSTRUCTORS.contains(field_name);
+        // Constructors can change the parent's signature, and we intentionally skip override checks
+        // for unannotated functions when the untyped def behavior is skip-and-infer-return-any.
+        // For these functions the only check is that no parent declares them to be `@final`.
+        let check_final_only = !is_explicit_override
+            && (dunder::CONSTRUCTORS.contains(field_name)
+                || class_field
+                    .ty()
+                    .toplevel_func_metadata()
+                    .is_some_and(|meta| meta.flags.is_unchecked_unannotated));
         if !check_final_only
             && !self.should_check_field_for_override_consistency(
                 field_name,
