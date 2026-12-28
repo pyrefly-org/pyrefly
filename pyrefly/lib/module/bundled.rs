@@ -233,6 +233,9 @@ pub(crate) fn create_bundled_stub_config(
     config_file.root.disable_type_errors_in_ide = Some(true);
     config_file.root.permissive_ignores = permissive_ignores;
     config_file.configure();
+    // `configure` has turned this into `enabled-ignores`. The config is written to disk beside
+    // the stubs, and loading a file that sets both warns.
+    config_file.root.permissive_ignores = None;
     config_file
 }
 
