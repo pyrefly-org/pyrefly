@@ -1515,8 +1515,6 @@ pub(crate) struct FlowCheckpoint {
 pub(crate) struct BaseClassCheck {
     /// The base, with its strings parsed as forward references.
     pub(crate) base: Expr,
-    /// The base as Python evaluates it, if the binder parsed forward references in it.
-    pub(crate) runtime_base: Option<Expr>,
     /// The names in the forward references that are not defined, to report if the forward
     /// references are types.
     pub(crate) undefined_forward_ref_names: Box<[Identifier]>,

@@ -1677,16 +1677,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     return self.base_class_expr_infer_for_metadata(&base, errors);
                 }
                 let ty = self.base_class_expr_infer_for_metadata(value, errors);
-                // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
-                // Python evaluates the index as a value, so its names are read by flow and cannot
-                // depend on the class being defined.
-                if self.untype_opt(ty.clone(), *range, errors).is_none() {
-                    let slice = self
-                        .bindings()
-                        .base_class_runtime_slice(*range)
-                        .unwrap_or(slice);
-                    return self.subscript_infer_for_type(&ty, slice, *range, errors);
-                }
+
                 // One niche special-case: the base expr has type `Forall T. type[T]`. This usually happens for snippets like this:
                 // ```
                 // T = TypeVar("T")
@@ -1734,6 +1725,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
         }
+    }
+
+    /// If the subscripted base `base` indexes a value rather than specializing a type, as in
+    /// `kwargs["key"]`, the base as Python evaluates it. Like a call base, it is solved as a value
+    /// expression, whose names are read by flow and so cannot depend on the class being defined.
+    pub(crate) fn base_class_indexed_value(&self, base: &BaseClassExpr) -> Option<Expr> {
+        let BaseClassExpr::Subscript { value, range, .. } = base else {
+            return None;
+        };
+        let errors = self.error_swallower();
+        let ty = self.base_class_expr_infer_for_metadata(value, &errors);
+        if self.untype_opt(ty, *range, &errors).is_some() {
+            return None;
+        }
+        Some(
+            self.bindings()
+                .base_class_runtime_expr(*range)
+                .cloned()
+                .unwrap_or_else(|| base.to_expr()),
+        )
     }
 
     fn parse_base_class<'s>(
@@ -1846,8 +1857,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         };
 
+        // Diagnostics for bases that are value expressions are reported by `TypeCheckBaseClassExpr`.
+        let parse_value_base = |x: &Expr| {
+            let errors = ErrorCollector::new(self.module().dupe(), ErrorStyle::Never);
+            let ty = self.expr_infer(x, &errors);
+            match self.untype_opt(ty.clone(), x.range(), &errors) {
+                None => BaseClassParseResult::InvalidType(ty, x.range()),
+                Some(ty) => parse_base_class_type(ty),
+            }
+        };
         match base {
             BaseClass::InvalidExpr(x) => BaseClassParseResult::InvalidExpr(x.clone()),
+            BaseClass::BaseClassExpr(x) if let Some(runtime) = self.base_class_indexed_value(x) => {
+                parse_value_base(&runtime)
+            }
             BaseClass::BaseClassExpr(x) => {
                 // Ignore all type errors here since they'll be reported in `class_bases_of` anyway
                 let errors = ErrorCollector::new(self.module().dupe(), ErrorStyle::Never);
@@ -1864,15 +1887,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Some(ty) => parse_base_class_type(ty),
                 }
             }
-            BaseClass::Call(x) => {
-                // Call diagnostics are reported by `TypeCheckBaseClassExpr`.
-                let errors = ErrorCollector::new(self.module().dupe(), ErrorStyle::Never);
-                let ty = self.expr_infer(x.as_expr(), &errors);
-                match self.untype_opt(ty.clone(), x.range(), &errors) {
-                    None => BaseClassParseResult::InvalidType(ty, x.range()),
-                    Some(ty) => parse_base_class_type(ty),
-                }
-            }
+            BaseClass::Call(x) => parse_value_base(x.as_expr()),
             BaseClass::NamedTuple(..) => parse_base_class_type(
                 self.heap
                     .mk_class_type(self.stdlib.named_tuple_fallback().clone()),

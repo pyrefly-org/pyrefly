@@ -390,25 +390,13 @@ impl<'a> BindingsBuilder<'a> {
                 .undefined_forward_ref_names
                 .take()
                 .expect("set before binding the base");
-            // A subscript in the base may index a value rather than specialize a type, and then
-            // its strings are strings. Keep the slices as Python evaluates them for the solver.
-            let runtime_base =
-                runtime_base.filter(|_| self.forward_ref_ranges.len() > forward_refs_before);
-            if let Some(runtime_base) = &runtime_base {
-                let mut pair = (&base, runtime_base);
-                loop {
-                    match pair {
-                        (Expr::Subscript(bound), Expr::Subscript(runtime)) => {
-                            self.base_class_runtime_slices
-                                .insert(bound.range, (*runtime.slice).clone());
-                            pair = (&bound.value, &runtime.value);
-                        }
-                        (Expr::Attribute(bound), Expr::Attribute(runtime)) => {
-                            pair = (&bound.value, &runtime.value);
-                        }
-                        _ => break,
-                    }
-                }
+            // A subscripted base may index a value rather than specialize a type, and then its
+            // strings are strings. Keep the base as Python evaluates it for the solver.
+            if let Some(runtime_base) = runtime_base
+                && self.forward_ref_ranges.len() > forward_refs_before
+            {
+                self.base_class_runtime_exprs
+                    .insert(base.range(), runtime_base);
             }
 
             if let Some(comment_range) = base_comment_range {
@@ -439,7 +427,6 @@ impl<'a> BindingsBuilder<'a> {
                     KeyExpect::TypeCheckBaseClassExpr(base.range()),
                     BindingExpect::TypeCheckBaseClassExpr(Box::new(BaseClassCheck {
                         base,
-                        runtime_base,
                         undefined_forward_ref_names: undefined_forward_ref_names.into_boxed_slice(),
                     })),
                 );

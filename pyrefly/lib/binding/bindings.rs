@@ -590,8 +590,8 @@ pub(crate) struct Bindings {
     /// Call expressions in the base class lists of `class` statements, paired with the classes
     /// they belong to. Call bases never nest, so at most one entry contains a given range.
     call_base_classes: Vec<(TextRange, ClassDefId)>,
-    /// See `Bindings::base_class_runtime_slice`.
-    base_class_runtime_slices: SmallMap<TextRange, Expr>,
+    /// See `Bindings::base_class_runtime_expr`.
+    base_class_runtime_exprs: SmallMap<TextRange, Expr>,
     /// Class-body definitions and their owning fields. Other scopes have no entries.
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
     /// See `Bindings::is_parameter_definition`.
@@ -759,8 +759,8 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) signature_scopes: Vec<SignatureScope>,
     /// Call bases of `class` statements, paired with their classes' definition indices.
     pub(crate) call_base_classes: Vec<(TextRange, ClassDefId)>,
-    /// See `Bindings::base_class_runtime_slice`.
-    pub(crate) base_class_runtime_slices: SmallMap<TextRange, Expr>,
+    /// See `Bindings::base_class_runtime_expr`.
+    pub(crate) base_class_runtime_exprs: SmallMap<TextRange, Expr>,
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
     parameter_definitions: SmallSet<Idx<Key>>,
     pub(crate) attribute_declarations: SmallSet<TextRange>,
@@ -1075,11 +1075,11 @@ impl Bindings {
         }
     }
 
-    /// The slice of the subscript at `range` in a class base as Python evaluates it, if the binder
-    /// parsed forward references in it. A string in it is a string, which is what it is when the
-    /// subscript indexes a value, as in `kwargs["key"]`, rather than specializing a type.
-    pub(crate) fn base_class_runtime_slice(&self, range: TextRange) -> Option<&Expr> {
-        self.base_class_runtime_slices.get(&range)
+    /// The subscripted class base at `range` as Python evaluates it, if the binder parsed forward
+    /// references in it. A string in it is a string, which is what it is when the subscript
+    /// indexes a value, as in `kwargs["key"]`, rather than specializing a type.
+    pub(crate) fn base_class_runtime_expr(&self, range: TextRange) -> Option<&Expr> {
+        self.base_class_runtime_exprs.get(&range)
     }
 
     /// Whether this module contains any ordinary call-expression bases.
@@ -1472,7 +1472,7 @@ impl Bindings {
             body_scopes: Vec::new(),
             signature_scopes: Vec::new(),
             call_base_classes: Vec::new(),
-            base_class_runtime_slices: SmallMap::new(),
+            base_class_runtime_exprs: SmallMap::new(),
             class_field_definitions: SmallMap::new(),
             parameter_definitions: SmallSet::new(),
             attribute_declarations: SmallSet::new(),
@@ -1659,7 +1659,7 @@ impl Bindings {
                 signature_scopes
             },
             call_base_classes: builder.call_base_classes,
-            base_class_runtime_slices: builder.base_class_runtime_slices,
+            base_class_runtime_exprs: builder.base_class_runtime_exprs,
             class_field_definitions: builder.class_field_definitions,
             parameter_definitions: builder.parameter_definitions,
             attribute_declarations: builder.attribute_declarations,

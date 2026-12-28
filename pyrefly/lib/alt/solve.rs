@@ -3980,29 +3980,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             BindingExpect::TypeCheckBaseClassExpr(check) => {
                 let BaseClassCheck {
                     base: x,
-                    runtime_base,
                     undefined_forward_ref_names,
                 } = &**check;
-                // Check the base as Python evaluates it if its outermost subscript indexes a
-                // value. Otherwise its forward references are types.
-                let runtime = runtime_base.as_ref().unwrap_or(x);
-                let indexes_value = matches!(
-                    runtime,
-                    Expr::Subscript(subscript)
-                        if self
-                            .untype_opt(
-                                self.expr_infer(&subscript.value, &self.error_swallower()),
-                                subscript.range,
-                                &self.error_swallower(),
-                            )
-                            .is_none()
-                );
-                if indexes_value {
+                // Check the base as Python evaluates it if it indexes a value. Otherwise its
+                // forward references are types.
+                let runtime = BaseClassExpr::from_expr(x)
+                    .and_then(|base| self.base_class_indexed_value(&base));
+                if let Expr::Subscript(subscript) = x
+                    && runtime.is_some()
+                {
                     // Legacy type parameters are read from the names in a subscripted base
                     // without solving it, so a type variable in an index made the class generic.
-                    let Expr::Subscript(subscript) = x else {
-                        unreachable!("the runtime base is a subscript only if the base is")
-                    };
                     let mut names = Vec::new();
                     self.collect_type_expr_names(&subscript.slice, &mut names);
                     for name in names {
@@ -4031,7 +4019,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         );
                     }
                 }
-                let x = if indexes_value { runtime } else { x };
+                let x = runtime.as_ref().unwrap_or(x);
                 let ty = self.expr_untype(x, TypeFormContext::BaseClassList, errors);
                 if self
                     .bindings()

@@ -212,14 +212,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.apply_special_form(special, slice, range, type_form_context, errors)
             }
             Type::Any(style) => style.propagate(),
-            // Indexing a value, as in `kwargs["key"]`, gives an item that may be a class.
-            t => self.subscript_infer_for_type(
-                &t,
-                self.bindings()
-                    .base_class_runtime_slice(range)
-                    .unwrap_or(slice),
-                range,
+            t => self.error(
                 errors,
+                range,
+                ErrorKind::UnsupportedOperation,
+                format!(
+                    "`{}` is not a subscriptable type on base class list",
+                    self.display(t)
+                ),
             ),
         };
         (result, has_strict)
@@ -450,6 +450,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .iter()
             .enumerate()
             .filter_map(|(base_position, x)| match x {
+                BaseClass::BaseClassExpr(x)
+                    if let Some(runtime) = self.base_class_indexed_value(x) =>
+                {
+                    let mut ty = self.expr_untype(
+                        &runtime,
+                        TypeFormContext::BaseClassList,
+                        &fake_error_collector,
+                    );
+                    self.check_legacy_typevar_scoping(&mut ty, x.range(), errors);
+                    Some((ty, base_position))
+                }
                 BaseClass::BaseClassExpr(x) => {
                     let (mut ty, base_has_strict) = self.base_class_expr_untype(
                         x,

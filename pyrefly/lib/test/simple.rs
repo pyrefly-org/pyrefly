@@ -810,6 +810,7 @@ class Base[T]:
 
 class Person(TypedDict):
     base: Any
+    nested: dict[str, Any]
 
 def f(d: dict[str, Any], t: tuple[Any, ...], *args: Any, **kwargs: Unpack[Person]) -> None:
     x = 1
@@ -819,6 +820,7 @@ def f(d: dict[str, Any], t: tuple[Any, ...], *args: Any, **kwargs: Unpack[Person
     class D(t[0]): pass
     class E(args[0]): pass
     class F(kwargs['bad']): pass  # E: TypedDict `Person` does not have key `bad`
+    class K(kwargs['nested']['x']): pass
 
 class G(Base["H"]):
     pass
