@@ -2975,7 +2975,8 @@ This check is relatively conservative and only warns on limited cases where the 
 
 Default severity: `warn`
 
-This warning is raised when a builtin type constructor (`str`, `int`, `float`, `bool`, or `bytes`) or existing type is called on a value that is already of that type, making the conversion redundant.
+This warning is raised when a builtin type constructor (`str`, `int`, `bool`, or `bytes`)<Since version="1.6.0"> or existing type</Since> is called on a value that is already of that type, making the conversion redundant.
+
 ```python
 def f(x: str) -> None:
     y = str(x)  # unnecessary-type-conversion: `x` is already of type `str`
