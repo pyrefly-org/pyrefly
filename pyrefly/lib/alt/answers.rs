@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::hint::spin_loop;
+use std::iter;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::ops::Deref;
@@ -19,6 +20,7 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
@@ -31,13 +33,16 @@ use dupe::Dupe;
 use dupe::OptionDupedExt;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::base::RecursionLimitConfig;
-use pyrefly_config::error::ErrorDisplayConfig;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
+use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::params_are_gradual_variadic;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassDef;
 use pyrefly_types::class::ClassDefId;
@@ -66,8 +71,10 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
+use ruff_text_size::TextSize;
 use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::alt::alias_expansion::TupleAliasCost;
@@ -83,6 +90,7 @@ use crate::alt::class::class_field::ClassField;
 use crate::alt::class::class_field::DataclassMember;
 use crate::alt::traits::Solve;
 use crate::binding::binding::AnyIdx;
+use crate::binding::binding::Binding;
 use crate::binding::binding::Exported;
 use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
@@ -94,6 +102,8 @@ use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::table::TableKeyed;
+use crate::binding::use_def::DefUseIndex;
+use crate::binding::use_def::UseDefWalk;
 use crate::dispatch_anyidx;
 use crate::error::collector::ErrorCollector;
 use crate::error::collector::ModuleDiagnostics;
@@ -122,6 +132,12 @@ pub struct Index {
     /// A map from (import specifier (ModuleName), imported symbol (Name)) to all references to it
     /// in the current module.
     pub renamed_imports: SmallMap<(ModuleName, Name), Vec<TextRange>>,
+    /// A map from a module, by its absolute name, to the references to it in the current module: its
+    /// name in the `import` and `from` statements, as `b` for the module `a.b` and `a` for its
+    /// package `a` in `import a.b`, and the reads and `__all__` entries of the name that an
+    /// `import` binds to it. A submodule that `from a import b` or `a.b` finds is recorded as a
+    /// name of `a` instead, in `externally_defined_variable_references`.
+    pub module_references: SmallMap<ModuleName, Vec<TextRange>>,
     /// A map from (attribute definition module) to the references in the current module to
     /// attributes defined there.
     pub externally_defined_attribute_references:
@@ -163,6 +179,66 @@ pub struct IndexedAttributeReference {
 pub struct IndexedAttribute {
     pub(crate) cls: ClassDefId,
     pub(crate) name: Name,
+}
+
+impl Index {
+    /// Fills `module_references`.
+    fn record_module_references(&mut self, bindings: &Bindings, walk: &mut UseDefWalk<'_>) {
+        let source = bindings.module();
+        // Python allows whitespace and line continuations around the dots of a module's name.
+        let is_space = |c: char| c.is_whitespace() || c == '\\';
+        // The first component of each module's name, which is the name that `import a.b` binds.
+        let mut packages = SmallSet::new();
+        for (module, range) in bindings.imported_modules() {
+            packages.insert(module.first_component());
+            // From the last component to the first, `a.b` names the modules `a.b` and `a`.
+            let mut end = range.end();
+            for (module, component) in iter::successors(Some(*module), ModuleName::parent)
+                .zip(source.code_at(*range).rsplit('.'))
+            {
+                let start = end - TextSize::of(component.trim_start_matches(is_space));
+                let len = TextSize::of(component.trim_matches(is_space));
+                self.module_references
+                    .entry(module)
+                    .or_default()
+                    .push(TextRange::at(start, len));
+                end -= TextSize::of(component) + TextSize::of('.');
+            }
+        }
+        let reads = bindings
+            .reads()
+            .map(|(read, entry)| (entry.target, read.range()))
+            // A name in a docstring, or in a string whose escapes or parts shift the ranges of its
+            // names, is not a name in the source.
+            .filter(|(_, range)| {
+                !bindings.in_docstring_type(*range) && !bindings.in_inexact_string(*range)
+            });
+        let exports = bindings.dunder_all_entries().iter().filter_map(|entry| {
+            let key = bindings.dunder_all_binding(&entry.id)?;
+            Some((bindings.key_to_idx(key), entry.range))
+        });
+        for (target, range) in reads.chain(exports) {
+            // Most names are not of a package. Python normalizes names that are not ASCII, so such
+            // a name can be spelled unlike the package that it refers to.
+            let name = source.code_at(range);
+            if name.is_ascii() && !packages.contains(name) {
+                continue;
+            }
+            // Every import that a read of the name can reach without `as` finds the same module.
+            let _ = walk.walk(target, |end| {
+                match (bindings.idx_to_key(end), bindings.get(end)) {
+                    (Key::Import(import), Binding::Module(_)) => {
+                        self.module_references
+                            .entry(ModuleName::from_name(&import.0))
+                            .or_default()
+                            .push(range);
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                }
+            });
+        }
+    }
 }
 
 impl IndexedAttribute {
@@ -211,22 +287,15 @@ impl VisitMut<Type> for Traces {
     }
 }
 
-/// Receiver information that a callable signature alone cannot preserve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TraceReceiver {
-    /// The trace lacks binding information; the callee determines receiver handling.
-    Unknown,
-    /// The implicit receiver is still present in this bound-call signature.
-    Present,
-    /// Recovery has already removed the implicit receiver from the signature.
-    Stripped,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverloadTrace {
     pub(crate) callable: Callable,
     tparams: Option<Arc<TParams>>,
-    pub(crate) receiver: TraceReceiver,
+    /// Whether the first parameter is the receiver, which is not an argument of the call.
+    pub(crate) has_receiver: bool,
+    /// The function that declares the signature, whose docs describe the call. `None` if Pyrefly
+    /// synthesizes the function, as the `__init__` of a dataclass, if the callee isn't a function,
+    /// and for special methods, see `record_resolved_trace`.
     pub(crate) func_def_id: Option<Arc<FuncDefId>>,
 }
 
@@ -234,24 +303,47 @@ impl OverloadTrace {
     pub(crate) fn new(
         callable: Callable,
         tparams: Option<Arc<TParams>>,
-        receiver: TraceReceiver,
+        has_receiver: bool,
         func_def_id: Option<Arc<FuncDefId>>,
     ) -> Self {
         Self {
             callable,
-            tparams,
-            receiver,
+            tparams: tparams.filter(|tparams| !tparams.is_empty()),
+            has_receiver,
             func_def_id,
         }
     }
 
+    /// Whether the signature takes `*args: Any, **kwargs: Any`, or the equivalent `...`.
+    pub(crate) fn has_gradual_variadic_params(&self) -> bool {
+        match &self.callable.params {
+            Params::List(params) => params_are_gradual_variadic(params.items()),
+            params => matches!(params, Params::Ellipsis),
+        }
+    }
+
+    /// Whether the signature takes only `*args: Any, **kwargs: Any`, apart from the receiver, or the
+    /// equivalent `...`.
+    pub(crate) fn is_catch_all(&self) -> bool {
+        let Params::List(params) = &self.callable.params else {
+            return self.has_gradual_variadic_params();
+        };
+        let params = match params.items() {
+            // `*args` takes the receiver and also the arguments after it.
+            params @ [Param::Varargs(..), ..] => params,
+            [_, rest @ ..] if self.has_receiver => rest,
+            params => params,
+        };
+        params.len() == 2 && params_are_gradual_variadic(params)
+    }
+
     fn as_type(&self) -> Type {
         match &self.tparams {
-            Some(tparams) if !tparams.is_empty() => Type::Forall(Box::new(Forall {
+            Some(tparams) => Type::Forall(Box::new(Forall {
                 tparams: tparams.clone(),
                 body: Forallable::Callable(self.callable.clone()),
             })),
-            _ => Type::Callable(Box::new(self.callable.clone())),
+            None => Type::Callable(Box::new(self.callable.clone())),
         }
     }
 }
@@ -271,6 +363,33 @@ pub(crate) enum OverloadedCallee {
 }
 
 impl OverloadedCallee {
+    /// The signature that the call used, or the closest one if it fits none. Of alternatives, the
+    /// signature of the first.
+    pub(crate) fn closest_signature(&self) -> &OverloadTrace {
+        match self {
+            Self::Resolved { callable }
+            | Self::Candidates {
+                closest: callable, ..
+            } => callable,
+            Self::Alternatives(alternatives) => alternatives.first().closest_signature(),
+        }
+    }
+
+    pub(crate) fn for_each_signature_mut(&mut self, f: &mut dyn FnMut(&mut OverloadTrace)) {
+        match self {
+            Self::Resolved { callable } => f(callable),
+            Self::Candidates { all, closest, .. } => {
+                all.iter_mut().for_each(&mut *f);
+                f(closest);
+            }
+            Self::Alternatives(alternatives) => {
+                for alternative in alternatives {
+                    alternative.for_each_signature_mut(f);
+                }
+            }
+        }
+    }
+
     fn chosen_signature(&self) -> Option<&OverloadTrace> {
         match self {
             Self::Resolved { callable }
@@ -312,7 +431,7 @@ impl OverloadedCallee {
         }
     }
 
-    fn merge_alternative(&mut self, other: Self) {
+    pub(crate) fn merge_alternative(&mut self, other: Self) {
         if *self == other {
             return;
         }
@@ -339,19 +458,7 @@ impl OverloadedCallee {
 
 impl VisitMut<Type> for OverloadedCallee {
     fn recurse_mut(&mut self, f: &mut dyn FnMut(&mut Type)) {
-        match self {
-            Self::Resolved { callable } => callable.callable.visit_mut(f),
-            Self::Candidates { all, closest, .. } => {
-                for trace in all.iter_mut().chain(std::iter::once(closest)) {
-                    trace.callable.visit_mut(f);
-                }
-            }
-            Self::Alternatives(alternatives) => {
-                for alternative in alternatives {
-                    alternative.recurse_mut(f);
-                }
-            }
-        }
+        self.for_each_signature_mut(&mut |trace| trace.callable.visit_mut(f));
     }
 }
 
@@ -364,6 +471,8 @@ struct Traces {
     invoked_properties: SmallMap<TextRange, Arc<Type>>,
     /// A map from expression range to expected type at that position (for type checking)
     expected_types: SmallMap<TextRange, Arc<Type>>,
+    /// The ranges of the definitions whose types the solver inferred from their first uses.
+    first_use_inferences: SmallSet<TextRange>,
 }
 
 impl Traces {
@@ -381,6 +490,8 @@ impl Traces {
         for (k, v) in side_effects.expected_types {
             self.expected_types.insert(k, v);
         }
+        self.first_use_inferences
+            .extend(side_effects.first_use_inferences);
     }
 }
 
@@ -392,6 +503,7 @@ pub(crate) struct TraceSideEffects {
     pub(crate) overloaded_callees: SmallMap<TextRange, OverloadedCallee>,
     pub(crate) invoked_properties: SmallMap<TextRange, Arc<Type>>,
     pub(crate) expected_types: SmallMap<TextRange, Arc<Type>>,
+    pub(crate) first_use_inferences: SmallSet<TextRange>,
 }
 
 impl VisitMut<Type> for TraceSideEffects {
@@ -438,6 +550,7 @@ impl TraceSideEffects {
                 }
             }
         }
+        self.first_use_inferences.extend(other.first_use_inferences);
     }
 }
 
@@ -467,6 +580,8 @@ pub(crate) struct Answers {
     lambda_param_types: CachePadded<Mutex<SmallMap<LambdaParamId, Type>>>,
     /// Validated costs refer only to published raw rows in this exact module and answer epoch.
     tuple_alias_costs: Mutex<SmallMap<TypeAliasIndex, TupleAliasCost>>,
+    /// The uses of each definition of the module, built when an IDE request first asks for them.
+    def_use_index: OnceLock<DefUseIndex>,
 }
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1052,6 +1167,9 @@ pub struct Solutions {
     module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
+    /// The unchecked code that the binder found, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    unchecked: Arc<[TextRange]>,
     solve_errors: ModuleDiagnostics,
     data: Arc<SolutionsData>,
     metadata: Arc<BindingsMetadata>,
@@ -1167,6 +1285,10 @@ impl Solutions {
 
     pub(crate) fn binding_errors(&self) -> &ModuleDiagnostics {
         &self.binding_errors
+    }
+
+    pub(crate) fn unchecked(&self) -> &Arc<[TextRange]> {
+        &self.unchecked
     }
 
     pub(crate) fn solve_errors(&self) -> &ModuleDiagnostics {
@@ -1375,8 +1497,9 @@ impl Solutions {
     /// exist — e.g., the module was previously only computed up to Answers and is
     /// now computed to Solutions for the first time.
     ///
-    /// If a calculation in old answers was never forced, we skip it — nothing
-    /// could have depended on it, so there's no change to propagate.
+    /// If a calculation in old answers was never forced, a change to its value is
+    /// skipped, because nothing could have read it. A removed key is always reported,
+    /// because a module can depend on the existence of a name without reading its value.
     pub(crate) fn changed_exports_vs_answers(
         &self,
         old_answers: &Answers,
@@ -1417,6 +1540,13 @@ impl Solutions {
                         // Key didn't exist in old bindings — new export, treat as changed.
                         k.add_changed_answer(None, Some(new_val), ctx, changed);
                     }
+                }
+            }
+
+            for idx in old_bindings.keys::<K>() {
+                let k = old_bindings.idx_to_key(idx);
+                if !new_solutions.contains_key(k) {
+                    k.add_changed_answer(old_answers.get_idx::<K>(idx), None, ctx, changed);
                 }
             }
         }
@@ -1462,9 +1592,6 @@ pub(crate) trait LookupAnswer: Sized {
 
     /// Return the configured Django settings module and track configuration changes.
     fn django_settings_module(&self) -> Option<ModuleName>;
-
-    /// Resolved diagnostic policy of the module being solved, not its importer.
-    fn error_display_config(&self) -> Arc<ErrorDisplayConfig>;
 
     /// Whether an explicit consumer needs evidence from otherwise ignored diagnostics.
     fn needs_ignored_diagnostics(&self) -> bool;
@@ -1632,6 +1759,7 @@ impl Answers {
             trace,
             lambda_param_types: CachePadded::new(Mutex::new(SmallMap::new())),
             tuple_alias_costs: Mutex::new(SmallMap::new()),
+            def_use_index: OnceLock::new(),
         }
     }
 
@@ -1657,6 +1785,12 @@ impl Answers {
 
     pub(crate) fn bindings(&self) -> &Bindings {
         &self.bindings
+    }
+
+    /// The uses of each definition of the module (see `DefUseIndex`), built on the first call.
+    pub(crate) fn def_use_index(&self) -> &DefUseIndex {
+        self.def_use_index
+            .get_or_init(|| self.bindings.def_use_index())
     }
 
     fn answer_slot<K: Keyed>(&self, idx: Idx<K>) -> &AnswerSlot<K::Answer>
@@ -1813,9 +1947,13 @@ impl Answers {
                 // No point doing anything here.
                 return;
             }
+            // One scope serves every key, cleared between them: a new scope per key costs an
+            // allocation and the zeroing of its inline storage.
+            let mut answer_scope = AnswerScope::new();
             for idx in answers.bindings().keys::<K>() {
-                let answer_scope = AnswerScope::new();
+                debug_assert!(answer_scope.is_empty());
                 answers.for_answer_scope(&answer_scope).get_idx(idx);
+                answer_scope.clear();
             }
         }
         let recurser = &VarRecurser::new();
@@ -1867,11 +2005,13 @@ impl Answers {
         }
         if let Some(index) = &self.index {
             let mut index = index.lock();
+            let mut walk = bindings.use_def();
+            index.record_module_references(bindings, &mut walk);
             // Retain export occurrences so unopened reverse dependencies need no AST or answers.
             for entry in bindings.dunder_all_entries() {
                 if let Some(key) = bindings.dunder_all_binding(&entry.id)
                     && let Some(IntermediateDefinition::NamedImport(_, module, name, alias)) =
-                        key_to_intermediate_definition(bindings, bindings.key_to_idx(key))
+                        key_to_intermediate_definition(&mut walk, bindings.key_to_idx(key))
                     && !matches!(alias, ImportAlias::Renamed(_))
                 {
                     index
@@ -1882,14 +2022,22 @@ impl Answers {
                 }
             }
             // Index bindings with external definitions: the keys of the main table, at their
-            // ranges, and the reads, at theirs. A key computed for reads is indexed by them.
+            // ranges, and the reads, at theirs. A key computed for reads is indexed by them. An
+            // `Anywhere` is at one of the definitions that it joins and can find another one, so it
+            // is not indexed if it is at the name in an import, which the import's own key indexes.
+            let is_import = |range: TextRange| {
+                let key = Key::Definition(ShortIdentifier::from_text_range(range));
+                let import = bindings.key_to_idx_hashed_opt(Hashed::new(&key));
+                import.is_some_and(|idx| {
+                    matches!(bindings.get(idx), Binding::Import(x) if matches!(x.alias, ImportAlias::NoAlias))
+                })
+            };
             let references = bindings
                 .keys::<Key>()
-                .filter(|idx| {
-                    !matches!(
-                        bindings.idx_to_key(*idx),
-                        Key::ComputedRead(_) | Key::PromotedRead(_)
-                    )
+                .filter(|idx| match bindings.idx_to_key(*idx) {
+                    Key::ComputedRead(_) | Key::PromotedRead(_) => false,
+                    Key::Anywhere(x) => !is_import(x.1),
+                    _ => true,
                 })
                 .map(|idx| (idx, bindings.idx_to_key(idx).range()))
                 .chain(
@@ -1899,10 +2047,13 @@ impl Answers {
                 );
             for (idx, reference_range) in references {
                 let (imported_module_name, imported_name) =
-                    match key_to_intermediate_definition(bindings, idx) {
+                    match key_to_intermediate_definition(&mut walk, idx) {
                         None => continue,
-                        Some(IntermediateDefinition::Local(_)) => continue,
-                        Some(IntermediateDefinition::Module(..)) => continue,
+                        Some(
+                            IntermediateDefinition::Local(_)
+                            | IntermediateDefinition::Module(..)
+                            | IntermediateDefinition::Rebinding(..),
+                        ) => continue,
                         Some(IntermediateDefinition::NamedImport(
                             _import_key,
                             module_name,
@@ -1951,6 +2102,7 @@ impl Answers {
             module_info: bindings.module().dupe(),
             parse_errors: bindings.parse_errors().dupe(),
             binding_errors: bindings.binding_errors().dupe(),
+            unchecked: bindings.unchecked().dupe(),
             solve_errors: self.errors.take(),
             data: self.solutions.dupe(),
             metadata: bindings.metadata().dupe(),
@@ -2155,6 +2307,15 @@ impl Answers {
         Some(lock.types.get(&range)?.as_ref().clone())
     }
 
+    /// Whether the solver inferred the type of the definition at `range` from its first use: the
+    /// value of an unannotated assignment had a partial type, as `[]` does, which the first use of
+    /// the name pins. Only a module solved with traces records this.
+    pub(crate) fn inferred_from_first_use(&self, range: TextRange) -> bool {
+        self.trace
+            .as_ref()
+            .is_some_and(|trace| trace.lock().first_use_inferences.contains(&range))
+    }
+
     pub(crate) fn get_expected_type_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         Some(lock.expected_types.get(&range)?.as_ref().clone())
@@ -2168,6 +2329,23 @@ impl Answers {
     pub(crate) fn get_chosen_overload_trace(&self, range: TextRange) -> Option<Type> {
         let lock = self.trace.as_ref()?.lock();
         lock.overloaded_callees.get(&range)?.chosen_type()
+    }
+
+    /// Every range that has a type, an expected type, a callee or a property getter, in order.
+    #[cfg(test)]
+    pub(crate) fn traced_ranges(&self) -> Vec<TextRange> {
+        let lock = self.trace.as_ref().expect("traces are enabled").lock();
+        let mut ranges: Vec<TextRange> = lock
+            .types
+            .keys()
+            .chain(lock.expected_types.keys())
+            .chain(lock.overloaded_callees.keys())
+            .chain(lock.invoked_properties.keys())
+            .copied()
+            .collect();
+        ranges.sort_by_key(|range| (range.start(), range.end()));
+        ranges.dedup();
+        ranges
     }
 
     /// The selected declaration and all source declarations in its overload set.
@@ -2218,42 +2396,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self.current().solver
     }
 
+    /// Whether to record what is inferred at `loc`. An empty range is not the range of an
+    /// expression: internal lookups, such as the call of a context manager's `__exit__`, have it.
+    pub(crate) fn traces_at(&self, loc: TextRange) -> bool {
+        self.current().tracing_enabled() && !loc.is_empty()
+    }
+
+    /// Record the signature of a special method that an operator, or a builtin such as `len`, calls.
+    /// This leaves out the function, because its docs are not those of the operator or builtin.
     pub(crate) fn record_resolved_trace(&self, loc: TextRange, ty: &Type) {
-        if self.current().trace.is_some()
+        if self.traces_at(loc)
             && let Some(callable) = ty.clone().to_callable()
         {
-            let receiver = if matches!(ty, Type::BoundMethod(_)) {
-                TraceReceiver::Present
-            } else {
-                TraceReceiver::Unknown
-            };
-            self.trace_state().record_resolved_trace(
+            let has_receiver = matches!(ty, Type::BoundMethod(_));
+            self.record_callee(
                 loc,
                 OverloadedCallee::Resolved {
-                    callable: OverloadTrace::new(callable, None, receiver, None),
+                    callable: OverloadTrace::new(callable, None, has_receiver, None),
                 },
             );
         }
     }
 
-    /// Record all the overloads and the chosen overload.
-    /// The trace will be used to power signature help and hover for overloaded functions.
-    pub(crate) fn record_overload_trace(
-        &self,
-        loc: TextRange,
-        all_overloads: Vec<OverloadTrace>,
-        closest_overload: OverloadTrace,
-        is_closest_overload_chosen: bool,
-    ) {
-        if self.current().trace.is_some() {
-            self.trace_state().record_overload_trace(
-                loc,
-                OverloadedCallee::Candidates {
-                    all: all_overloads,
-                    closest: closest_overload,
-                    is_closest_chosen: is_closest_overload_chosen,
-                },
-            );
+    /// Record the signatures that hover and signature help show for a call.
+    pub(crate) fn record_callee(&self, loc: TextRange, callee: OverloadedCallee) {
+        if self.traces_at(loc) {
+            self.trace_state().record_callee(loc, callee);
         }
     }
 
@@ -2296,7 +2464,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && matches!(
                 self.get_dataclass_member(cls, name),
                 DataclassMember::Field(_, flags) | DataclassMember::InitVar(_, flags)
-                    if flags.init_by_name && (flags.init || metadata.is_pydantic_model())
+                    if flags.init_by_name && (flags.init || dataclass.kind.is_pydantic())
             )
             && !matches!(
                 self.attrs_init_param_name(cls, name, dataclass),
@@ -2403,16 +2571,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     pub(crate) fn record_property_getter(&self, loc: TextRange, getter_ty: &Type) {
-        if self.current().trace.is_some() && !loc.is_empty() {
+        if self.traces_at(loc) {
             self.trace_state()
                 .record_property_getter_trace(loc, Arc::new(getter_ty.clone()));
         }
     }
 
     pub(crate) fn record_type_trace(&self, loc: TextRange, ty: &Type) {
-        if self.current().trace.is_some() && !loc.is_empty() {
+        if self.traces_at(loc) {
             self.trace_state()
                 .record_type_trace(loc, Arc::new(ty.clone()));
+        }
+    }
+
+    /// Record that the type of the definition at `range` was inferred from its first use (see
+    /// `Answers::inferred_from_first_use`).
+    pub(crate) fn record_first_use_inference(&self, range: TextRange) {
+        if self.current().trace.is_some() {
+            self.trace_state().record_first_use_inference(range);
         }
     }
 }

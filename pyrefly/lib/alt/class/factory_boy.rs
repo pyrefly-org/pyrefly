@@ -8,13 +8,9 @@
 use std::iter;
 
 use pyrefly_python::dunder;
-use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
-use pyrefly_types::callable::ParamList;
 use pyrefly_types::callable::Required;
 use pyrefly_types::class::Class;
-use pyrefly_types::function::FuncMetadata;
-use pyrefly_types::function::Function;
 use pyrefly_types::types::Type;
 use ruff_python_ast::name::Name;
 use starlark_map::small_map::SmallMap;
@@ -148,7 +144,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // `model = User` assigns the class object, so the type is ClassDef(User).
         // Convert to the instance type.
         match model_field.ty() {
-            Type::ClassDef(class) => Some(self.instantiate(&class)),
+            Type::ClassDef(class) => Some(self.promote_silently(&class)),
             _ => None,
         }
     }
@@ -163,9 +159,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ret_type: Type,
     ) -> ClassSynthesizedField {
         params.push(Param::Kwargs(None, self.heap.mk_any_implicit()));
-        ClassSynthesizedField::new_classvar(self.heap.mk_function(Function {
-            signature: Callable::list(ParamList::new(params), ret_type),
-            metadata: FuncMetadata::method(self, cls, name.clone()),
-        }))
+        ClassSynthesizedField::new_classvar(self.synthesized_method(
+            cls,
+            name.clone(),
+            params,
+            ret_type,
+        ))
     }
 }

@@ -18,15 +18,14 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_types::annotation::Annotation;
 use pyrefly_types::class::Class;
-use pyrefly_types::class::ClassKind;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::display::ClassDisplayContext;
-use pyrefly_types::function::FunctionKind;
 use pyrefly_types::keywords::DataclassFieldKeywords;
 use pyrefly_types::keywords::DataclassKeywords;
 use pyrefly_types::keywords::DataclassTransformMetadata;
 use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::ExtraItem;
@@ -64,7 +63,6 @@ use crate::alt::types::class_metadata::DataclassKind;
 use crate::alt::types::class_metadata::DataclassMetadata;
 use crate::alt::types::class_metadata::EnumMetadata;
 use crate::alt::types::class_metadata::ExplicitSlots;
-use crate::alt::types::class_metadata::InitDefaults;
 use crate::alt::types::class_metadata::Metaclass;
 use crate::alt::types::class_metadata::NamedTupleMetadata;
 use crate::alt::types::class_metadata::ProtocolMetadata;
@@ -72,8 +70,9 @@ use crate::alt::types::class_metadata::SlotsInfo;
 use crate::alt::types::class_metadata::TotalOrderingMetadata;
 use crate::alt::types::class_metadata::TypedDictMetadata;
 use crate::alt::types::decorated_function::Decorator;
+use crate::alt::types::pydantic::PydanticClassKind;
 use crate::alt::types::pydantic::PydanticConfig;
-use crate::alt::types::pydantic::PydanticModelKind;
+use crate::alt::types::pydantic::PydanticMetadata;
 use crate::binding::base_class::BaseClass;
 use crate::binding::base_class::BaseClassExpr;
 use crate::binding::base_class::BaseClassGeneric;
@@ -84,10 +83,8 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyDecorator;
-use crate::binding::django::DjangoFieldInfo;
+use crate::binding::binding::ThirdPartyClassInfo;
 use crate::binding::pydantic::EXTRA;
-use crate::binding::pydantic::PydanticConfigDict;
-use crate::binding::pydantic::VALIDATION_ALIAS;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
 
@@ -245,11 +242,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         raw_keywords: &[Keyword],
         decorators: &[Idx<KeyDecorator>],
         is_new_type: bool,
-        pydantic_config_dict: &PydanticConfigDict,
-        pydantic_before_validator_fields: &[Name],
-        django_field_info: &DjangoFieldInfo,
+        third_party: &ThirdPartyClassInfo,
         errors: &ErrorCollector,
     ) -> ClassMetadata {
+        let ThirdPartyClassInfo {
+            pydantic_config_dict,
+            pydantic_decorator_configs,
+            dunder_pydantic_config,
+            pydantic_before_validator_fields,
+            django_field_info,
+        } = third_party;
         // Get class decorators.
         let decorators = decorators.map(|decorator_key| {
             (
@@ -335,7 +337,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 decorator
                     .ty
                     .kw_call()
-                    .is_some_and(|call| call.has_function_kind(FunctionKind::DataclassTransform))
+                    .is_some_and(|call| call.calls(KnownFunction::TypingDataclassTransform))
             }) || direct_metaclass.as_ref().is_some_and(|metaclass| {
                 self.get_metadata_for_class(metaclass.class_object())
                     .dataclass_transform_metadata()
@@ -353,7 +355,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     targ.transform_mut(&mut |ty| {
                         if let Type::Quantified(q) = ty {
                             *ty = q.as_gradual_type(self);
-                        } else if let Some(x) = ty.as_type_var_like() {
+                        } else if let Some(x) = ty.as_type_var() {
                             *ty = x.as_gradual_type(self);
                         }
                     });
@@ -431,6 +433,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let pydantic_config = self.pydantic_config(
             &bases_with_metadata,
             pydantic_config_dict,
+            pydantic_decorator_configs,
+            dunder_pydantic_config.as_ref(),
             &keyword_annotations,
             &decorators,
             errors,
@@ -479,7 +483,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let enum_metadata = self.enum_metadata(cls, metaclass, &bases_with_metadata, errors);
 
         let is_final = decorators.iter().any(|(decorator, _)| {
-            decorator.ty.callee_kind(self) == Some(CalleeKind::Function(FunctionKind::Final))
+            matches!(
+                decorator.ty.callee_kind(self),
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::TypingFinal)
+            )
         });
         let deprecation = self.get_deprecation_for_class(cls).cloned();
 
@@ -490,9 +497,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // an invalid TypedDict/Protocol target as disjoint would let narrowing
         // incorrectly intersect it to Never.
         let has_valid_disjoint_base_decorator = decorators.iter().any(|(decorator, range)| {
-            if decorator.ty.callee_kind(self)
-                != Some(CalleeKind::Function(FunctionKind::DisjointBase))
-            {
+            if !matches!(
+                decorator.ty.callee_kind(self),
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::TypingDisjointBase)
+            ) {
                 return false;
             }
             if is_typed_dict {
@@ -518,8 +526,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let total_ordering_metadata = decorators
             .iter()
             .position(|(decorator, _)| {
-                decorator.ty.callee_kind(self)
-                    == Some(CalleeKind::Function(FunctionKind::TotalOrdering))
+                matches!(
+                    decorator.ty.callee_kind(self),
+                    Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::FunctoolsTotalOrdering)
+                )
             })
             .map(|decorator| TotalOrderingMetadata { decorator });
 
@@ -570,8 +580,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // `KeyClassDisjointBase`.
         let is_local_disjoint_base = has_valid_disjoint_base_decorator
             || (!is_typed_dict && protocol_metadata.is_none() && has_nonempty_explicit_slots);
+        // Pydantic models allow any frozen-ness in subclasses, but Pydantic dataclasses follow the
+        // standard dataclass rule.
         if let Some(dm) = dataclass_metadata.as_ref()
-            && pydantic_config.is_none()
+            && !matches!(dm.kind, DataclassKind::PydanticModel { .. })
         {
             self.validate_frozen_dataclass_inheritance(cls, dm, &bases_with_metadata, errors);
         }
@@ -600,10 +612,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             )
         });
 
-        // get pydantic model info. A root model is by default also a base model, while not every base model is a root model
-        let pydantic_model_kind = pydantic_config
-            .as_ref()
-            .map(|m| m.pydantic_model_kind.clone());
+        let has_type_lookup_marker = decorators.iter().any(|(decorator, _)| {
+            matches!(
+                decorator.ty.callee_kind(self),
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::ShapeExtensionsTypeLookup)
+            )
+        });
 
         ClassMetadata::new(
             bases,
@@ -625,13 +640,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             total_ordering_metadata,
             dataclass_transform_metadata,
             is_dataclass_transform_root,
-            pydantic_model_kind,
-            is_attrs_class,
             django_model_metadata,
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
             is_factory_boy_factory,
             is_metaclass,
+            has_type_lookup_marker,
             explicit_slots,
         )
     }
@@ -647,7 +661,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let is_pydantic_model = inherits_known_class(
             bases_with_metadata,
             KnownClass::PydanticBaseModel,
-            ClassMetadata::is_pydantic_model,
+            |metadata| {
+                metadata
+                    .dataclass_metadata()
+                    .is_some_and(|dm| dm.kind.is_pydantic())
+            },
         );
         let keywords = keywords
             .iter()
@@ -902,7 +920,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         for (decorator, range) in decorators {
             match decorator.ty.callee_kind(self) {
-                Some(CalleeKind::Function(FunctionKind::RuntimeCheckable)) => {
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::TypingRuntimeCheckable) =>
+                {
                     if let Some(proto) = &mut protocol_metadata {
                         proto.is_runtime_checkable = true;
                     } else {
@@ -1176,7 +1196,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         for (decorator, _) in decorators {
             // `@dataclass_transform(...)`
             if let Some(call) = decorator.ty.kw_call()
-                && call.has_function_kind(FunctionKind::DataclassTransform)
+                && call.calls(KnownFunction::TypingDataclassTransform)
             {
                 dataclass_transform_metadata = Some(DataclassTransformMetadata::from_type_map(
                     &call.keywords,
@@ -1237,25 +1257,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .collect::<OrderedMap<_, _>>(),
             );
             let mut kws = DataclassKeywords::from_type_map(&map, &defaults, strict_default);
-
-            // Inject pydantic model configuration from ConfigDict.
-            // This path is for pydantic models (BaseModel, etc.), not pydantic dataclasses.
-            if let Some(pydantic) = pydantic_config {
-                if let Some(frozen) = pydantic.frozen {
-                    kws.frozen = frozen;
-                }
-                if let Some(extra) = pydantic.extra {
-                    kws.extra = extra;
-                }
-                if let Some(strict) = pydantic.strict {
-                    kws.strict = strict;
-                }
-            }
-
             kws.attrs_setattr_frozen = map
                 .0
                 .get(&DataclassFieldKeywords::ON_SETATTR)
-                .is_some_and(|ty| is_attrs_setters_frozen(ty, self));
+                .is_some_and(is_attrs_setters_frozen);
             dataclass_from_dataclass_transform = Some(TransformDataclass {
                 keywords: kws,
                 field_specifiers: defaults.field_specifiers,
@@ -1301,7 +1306,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .keywords
                     .0
                     .get(&DataclassFieldKeywords::ON_SETATTR)
-                    .is_some_and(|ty| is_attrs_setters_frozen(ty, self));
+                    .is_some_and(is_attrs_setters_frozen);
                 let attrs_hash =
                     if Self::field_specifiers_reference_attrs(&defaults.field_specifiers) {
                         self.validate_attrs_eq_order_cmp(&call.keywords, *decorator_range, errors);
@@ -1319,6 +1324,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 });
             }
         }
+        // Inject the Pydantic configuration.
+        if let Some(pydantic) = pydantic_config
+            && let Some(TransformDataclass { keywords: kws, .. }) =
+                &mut dataclass_from_dataclass_transform
+        {
+            if let Some(frozen) = pydantic.frozen {
+                kws.frozen = frozen;
+            }
+            if let Some(extra) = pydantic.extra {
+                kws.extra = extra;
+            }
+            if let Some(strict) = pydantic.strict {
+                kws.strict = strict;
+            }
+        }
         dataclass_from_dataclass_transform
     }
 
@@ -1333,7 +1353,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn local_dataclass_field_classification(
         &self,
         cls: &Class,
-        pydantic_config: Option<&PydanticConfig>,
+        kind: &DataclassKind,
     ) -> (SmallSet<Name>, SmallSet<Name>, SmallSet<Name>) {
         let mut instance = SmallSet::new();
         let mut pseudo_overrides = SmallSet::new();
@@ -1341,19 +1361,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Some(class_fields) = self.get_class_fields(cls) else {
             return (instance, pseudo_overrides, pydantic_privates);
         };
-        let pydantic_drops_private = pydantic_config.is_some_and(|pydantic| {
-            matches!(
-                pydantic.pydantic_model_kind,
-                PydanticModelKind::BaseModel
-                    | PydanticModelKind::RootModel
-                    | PydanticModelKind::BaseSettings
-            )
-        });
         for name in class_fields.class_body_fields() {
             if !class_fields.is_field_annotated(name) {
                 continue;
             }
-            if pydantic_drops_private && name.as_str().starts_with('_') {
+            if kind.excludes_field_name(name) {
                 pydantic_privates.insert(name.clone());
                 continue;
             }
@@ -1388,10 +1400,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         cls: &Class,
         bases_with_metadata: &[(Class, &ClassMetadata)],
-        pydantic_config: Option<&PydanticConfig>,
+        kind: &DataclassKind,
     ) -> SmallSet<Name> {
         let (local_instance, local_pseudo_overrides, local_pydantic_privates) =
-            self.local_dataclass_field_classification(cls, pydantic_config);
+            self.local_dataclass_field_classification(cls, kind);
         let mut pseudo_field_names = SmallSet::new();
         for (_, metadata) in bases_with_metadata.iter().rev() {
             if let Some(dm) = metadata.dataclass_metadata() {
@@ -1488,39 +1500,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         });
         let mut has_fresh_local_slots_decorator = false;
 
-        let init_defaults = pydantic_config
-            .map(|pyd| InitDefaults {
-                init_by_name: pyd.validation_flags.validate_by_name(),
-                init_by_alias: pyd.validation_flags.validate_by_alias(),
-                alias_generator: pyd.validation_alias_generator.clone(),
-                pydantic_validation_flags: pyd.validation_flags.clone(),
-            })
-            .unwrap_or_default();
-        let default_can_be_positional = pydantic_config.is_some() || is_attrs_class;
-
-        let mut alias_keyword = DataclassFieldKeywords::ALIAS;
-        if pydantic_config.is_some() {
-            alias_keyword = VALIDATION_ALIAS;
-        }
         let mut has_dataclass_decorator = false;
         for (decorator, _) in decorators {
             match decorator.ty.callee_kind(self) {
                 // `@dataclass`
-                Some(CalleeKind::Function(FunctionKind::Dataclass)) => {
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::DataclassesDataclass) =>
+                {
                     has_dataclass_decorator = true;
                     let kind = DataclassKind::Dataclass {
-                        field_specifiers: vec![
-                            CalleeKind::Function(FunctionKind::DataclassField),
-                            CalleeKind::Class(ClassKind::DataclassField),
-                        ],
+                        field_specifiers: Vec::new(),
                         is_stdlib_dataclass: true,
                     };
                     let fields = self.get_dataclass_fields(cls, bases_with_metadata, &kind);
-                    let pseudo_field_names = self.get_dataclass_pseudo_field_names(
-                        cls,
-                        bases_with_metadata,
-                        pydantic_config,
-                    );
+                    let pseudo_field_names =
+                        self.get_dataclass_pseudo_field_names(cls, bases_with_metadata, &kind);
                     let kws = DataclassKeywords::new();
                     // Bare `@dataclass` never sets slots.
                     has_fresh_local_slots_decorator = false;
@@ -1528,32 +1522,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         fields,
                         pseudo_field_names,
                         kws,
-                        alias_keyword: alias_keyword.clone(),
-                        init_defaults: init_defaults.clone(),
-                        default_can_be_positional,
-                        pydantic_before_validator_fields: SmallSet::new(),
                         kind,
                         is_inherited: false,
                     });
                 }
                 // `@dataclass(...)`
                 _ if let Some(call) = decorator.ty.kw_call()
-                    && call.has_function_kind(FunctionKind::Dataclass) =>
+                    && call.calls(KnownFunction::DataclassesDataclass) =>
                 {
                     has_dataclass_decorator = true;
                     let kind = DataclassKind::Dataclass {
-                        field_specifiers: vec![
-                            CalleeKind::Function(FunctionKind::DataclassField),
-                            CalleeKind::Class(ClassKind::DataclassField),
-                        ],
+                        field_specifiers: Vec::new(),
                         is_stdlib_dataclass: true,
                     };
                     let fields = self.get_dataclass_fields(cls, bases_with_metadata, &kind);
-                    let pseudo_field_names = self.get_dataclass_pseudo_field_names(
-                        cls,
-                        bases_with_metadata,
-                        pydantic_config,
-                    );
+                    let pseudo_field_names =
+                        self.get_dataclass_pseudo_field_names(cls, bases_with_metadata, &kind);
                     let kws = DataclassKeywords::from_type_map(
                         &call.keywords,
                         &DataclassTransformMetadata::new(),
@@ -1564,10 +1548,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         fields,
                         pseudo_field_names,
                         kws,
-                        alias_keyword: alias_keyword.clone(),
-                        init_defaults: init_defaults.clone(),
-                        default_can_be_positional,
-                        pydantic_before_validator_fields: SmallSet::new(),
                         kind,
                         is_inherited: false,
                     });
@@ -1597,15 +1577,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             attrs_hash,
         }) = dataclass_from_dataclass_transform
         {
-            // Inherit before-validator fields from base pydantic models, then add our own.
-            let mut inherited_before_validator_fields: SmallSet<Name> = bases_with_metadata
-                .iter()
-                .filter(|(_, metadata)| metadata.is_pydantic_model())
-                .filter_map(|(_, metadata)| metadata.dataclass_metadata())
-                .flat_map(|dm| dm.pydantic_before_validator_fields.iter().cloned())
-                .collect();
-            inherited_before_validator_fields
-                .extend(pydantic_before_validator_fields.iter().cloned());
             // TODO: a transform-derived spec silently drops the explicit
             // `@dataclass(...)` kws from the loop above. Needs a merge policy.
             has_fresh_local_slots_decorator = kws.slots;
@@ -1615,6 +1586,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     hash: attrs_hash,
                     field_specifiers,
                 }
+            } else if let Some(config) = pydantic_config {
+                // Inherit before-validator fields from base pydantic classes, then add our own.
+                let before_validator_fields = bases_with_metadata
+                    .iter()
+                    .filter_map(|(_, metadata)| metadata.dataclass_metadata()?.kind.pydantic())
+                    .flat_map(|pydantic| pydantic.before_validator_fields.iter())
+                    .chain(pydantic_before_validator_fields)
+                    .cloned()
+                    .collect();
+                let pydantic = PydanticMetadata {
+                    validation_flags: config.validation_flags.clone(),
+                    alias_generator: config.validation_alias_generator.clone(),
+                    before_validator_fields,
+                };
+                match &config.kind {
+                    PydanticClassKind::Model(model_kind) => DataclassKind::PydanticModel {
+                        model_kind: *model_kind,
+                        pydantic,
+                        field_specifiers,
+                    },
+                    PydanticClassKind::Dataclass(config) => DataclassKind::PydanticDataclass {
+                        pydantic,
+                        config: config.clone(),
+                        field_specifiers,
+                    },
+                }
             } else {
                 DataclassKind::Dataclass {
                     field_specifiers,
@@ -1623,15 +1620,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             let fields = self.get_dataclass_fields(cls, bases_with_metadata, &kind);
             let pseudo_field_names =
-                self.get_dataclass_pseudo_field_names(cls, bases_with_metadata, pydantic_config);
+                self.get_dataclass_pseudo_field_names(cls, bases_with_metadata, &kind);
             dataclass_metadata = Some(DataclassMetadata {
                 fields,
                 pseudo_field_names,
                 kws,
-                alias_keyword,
-                init_defaults,
-                default_can_be_positional,
-                pydantic_before_validator_fields: inherited_before_validator_fields,
                 kind,
                 is_inherited: false,
             });
@@ -1701,11 +1694,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             && let Some(quantified) = quantified
                             && quantified.is_type_var()
                             && matches!(
-                                quantified.restriction(self),
+                                &*quantified.restriction(self),
                                 Restriction::Unrestricted
                             )
                             && let Some(tparam) = forall.tparams.as_vec().first()
-                            && *quantified == *tparam
+                            && quantified == *tparam
                             && let [argument] = Ast::unpack_slice(slice)
                             && let Some(subscript_base_expr) =
                                 BaseClassExpr::from_expr(argument) =>

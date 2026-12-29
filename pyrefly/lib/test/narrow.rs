@@ -7,8 +7,237 @@
 
 use std::fmt::Write;
 
+use ruff_text_size::Ranged;
+
+use crate::binding::binding::Binding;
+use crate::binding::binding::Key;
+use crate::state::ide::find_definition_key_from;
+use crate::state::require::Require;
 use crate::test::util::TestEnv;
+use crate::test::util::mk_multi_file_state;
 use crate::testcase;
+
+// Check that we're testing the sparse back edge: the other stores must still have their
+// ordinary bindings, but only the final write of each field contributes to the loop head.
+#[test]
+fn test_loop_projects_only_last_write_per_field() {
+    let code = format!(
+        "class Foo:\n    a: int = 0\n    b: int = 0\ndef f(x: Foo, flag: bool) -> None:\n    x.a = 7\n    while flag:\n{}",
+        "        x.a = 3\n        x.b = 4\n".repeat(100)
+    );
+    let (handles, state) = mk_multi_file_state(&[("main", &code)], Require::Exports, true);
+    let answers = state.transaction().get_answers(&handles["main"]).unwrap();
+    let bindings = answers.bindings();
+    let mut stores = Vec::new();
+    for idx in bindings.keys::<Key>() {
+        if let Binding::AssignToAttribute(store) = bindings.get(idx) {
+            stores.push(store.effect.is_some());
+        }
+    }
+    assert_eq!(stores.len(), 201);
+    assert!(stores[..199].iter().all(|effect| !effect));
+    assert_eq!(stores[199..], [true, true]);
+}
+
+fn env_loop_field_projection_keeps_intermediate_writes() -> TestEnv {
+    let code = format!(
+        r#"
+from typing import Literal, assert_type
+class Foo:
+    a: int = 0
+    b: int = 0
+
+def f(x: Foo, flag: bool) -> None:
+    x.a = 7
+    while flag:
+        assert_type(x.a, Literal[3, 7])
+        assert_type(x.b, int)
+{}        x.a = 1
+        x.b = x.a
+        assert_type(x.b, Literal[1])
+        x.b = 'bad'  # E: is not assignable to attribute `b` with type `int`
+        x.a = 3
+        x.b = 4
+        assert_type(x.b, Literal[4])
+    assert_type(x.a, Literal[3, 7])
+    assert_type(x.b, int)
+"#,
+        "        x.b = 0\n".repeat(100)
+    );
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_loop_field_projection_keeps_intermediate_writes,
+    env_loop_field_projection_keeps_intermediate_writes(),
+    r#"
+from gen import f
+"#,
+);
+
+fn env_projected_writes_preserve_context_for_first_use() -> TestEnv {
+    let code = format!(
+        r#"
+from typing import assert_type
+
+class Box[T]:
+    value: T
+
+class Foo:
+    names: list[str] | None
+    values: dict[str, int] | None
+    box: Box[int] | None
+    count: int
+
+def collect(foo: Foo, rows: list[str]) -> None:
+    foo.count = 0
+    seen = []
+    vals = {{}}
+    box = Box()
+    for row in rows:
+{}        foo.names = seen
+        foo.values = vals
+        foo.box = box
+        foo.count = len(row)
+    assert_type(seen, list[str])
+    assert_type(vals, dict[str, int])
+    assert_type(box, Box[int])
+    seen.append(1)  # E: Argument `Literal[1]` is not assignable to parameter `object` with type `str`
+
+def inside(foo: Foo, rows: list[str]) -> None:
+    foo.count = 0
+    for row in rows:
+{}        seen = []
+        foo.names = seen
+        foo.count = len(row)
+        assert_type(seen, list[str])
+        seen.append(1)  # E: Argument `Literal[1]` is not assignable to parameter `object` with type `str`
+"#,
+        "        foo.count = 1\n".repeat(100),
+        "        foo.count = 1\n".repeat(100)
+    );
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_projected_writes_preserve_context_for_first_use,
+    env_projected_writes_preserve_context_for_first_use(),
+    r#"
+from gen import collect, inside
+"#,
+);
+
+// The final store reads a field through a temporary. A later write through the same name must
+// not change the value that the temporary saw. A projected read retains its original receiver
+// for navigation, not for solving.
+#[test]
+fn test_loop_projects_reads_of_last_stores() {
+    let code = format!(
+        r#"
+from typing import Literal, assert_type
+class Foo:
+    a: int = 0
+    b: int = 0
+    c: int = 0
+
+def f(x: Foo, flag: bool) -> None:
+    x.a = 7
+    while flag:
+        x.b = 1
+{}        tmp = x.b
+        x.a = tmp
+    assert_type(x.a, Literal[1, 7])
+
+def g(x: Foo, flag: bool) -> None:
+    x.a = 7
+    while flag:
+        x.b = 1
+        tmp = x.b
+{}        x.b = 2
+        x.a = tmp
+    assert_type(x.a, Literal[1, 7])
+"#,
+        "        x.c = 0\n".repeat(100),
+        "        x.c = 0\n".repeat(100)
+    );
+    let (handles, state) = mk_multi_file_state(&[("main", &code)], Require::Exports, true);
+    let answers = state.transaction().get_answers(&handles["main"]).unwrap();
+    let bindings = answers.bindings();
+    let mut projected = bindings
+        .keys::<Key>()
+        .filter(|idx| matches!(bindings.get(*idx), Binding::FieldRead { .. }));
+    let read = projected
+        .next()
+        .expect("the copy of the final store to x.b");
+    assert!(projected.next().is_none());
+    // The field supplies the type, but the receiver supplies the definition.
+    let mut walk = bindings.use_def();
+    let key = find_definition_key_from(&mut walk, read).unwrap();
+    assert_eq!(
+        bindings
+            .module()
+            .display_pos(key.range().start())
+            .to_string(),
+        "8:7"
+    );
+}
+
+// The first writes visit the fields in reverse order. The last writes form a forward copy chain.
+// Whichever end is demanded first, the read shortcuts must not bypass the recursion bound.
+fn env_loop_of_copied_fields() -> TestEnv {
+    const N: usize = 1200;
+    let mut code = String::from("from typing import Literal, assert_type\nclass Foo:\n");
+    for i in 0..N {
+        writeln!(code, "    b{i}: int = 0").unwrap();
+    }
+    code.push_str("def f(x: Foo, flag: bool) -> None:\n");
+    for i in 0..N {
+        writeln!(code, "    x.b{i} = 0").unwrap();
+    }
+    code.push_str("    while flag:\n");
+    for i in (0..N).rev() {
+        writeln!(code, "        x.b{i} = 2").unwrap();
+    }
+    code.push_str("        x.b0 = 1\n");
+    for i in 1..N {
+        writeln!(code, "        x.b{i} = x.b{}", i - 1).unwrap();
+    }
+    writeln!(code, "    assert_type(x.b{}, Literal[0, 1])", N - 1).unwrap();
+    TestEnv::one("gen", &code).with_recursion_depth_limit(500)
+}
+
+testcase!(
+    test_loop_of_copied_fields,
+    env_loop_of_copied_fields(),
+    r#"
+from gen import f
+"#,
+);
+
+#[test]
+fn test_short_loops_keep_direct_stores() {
+    let code = r#"
+class Foo:
+    a: int = 0
+    b: int = 0
+
+def f(x: Foo, values: list[int]) -> int:
+    x.a = 0
+    x.b = 0
+    for n in values:
+        x.b = x.a
+        x.a = x.b + n
+    return x.a
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, true);
+    let answers = state.transaction().get_answers(&handles["main"]).unwrap();
+    let bindings = answers.bindings();
+    assert!(
+        !bindings
+            .keys::<Key>()
+            .any(|idx| matches!(bindings.idx_to_key(idx), Key::AttributeEffect(_)))
+    );
+}
 
 testcase!(
     test_is,
@@ -82,6 +311,84 @@ from typing import assert_type
 def f(x: str | None):
     if x is not None:
         assert_type(x, str)
+    "#,
+);
+
+testcase!(
+    test_comparison_narrows_right_operand,
+    r#"
+from typing import assert_type, Literal
+def f(x: Literal[0, 1], y: str | None, t: tuple[int] | tuple[int, int], z: int | str):
+    if 0 == x:
+        assert_type(x, Literal[0])
+    else:
+        assert_type(x, Literal[1])
+    if None is not y:
+        assert_type(y, str)
+    else:
+        assert_type(y, None)
+    if 1 == len(t):
+        assert_type(t, tuple[int])
+    if int == type(z):
+        assert_type(z, int)
+    if 1 < len(t):
+        assert_type(t, tuple[int, int])
+    else:
+        assert_type(t, tuple[int])
+def g(x: Literal[0, 1], y: Literal[0]):
+    if y != x:
+        assert_type(x, Literal[1])
+    "#,
+);
+
+testcase!(
+    test_comparison_of_two_type_calls,
+    r#"
+from typing import assert_type
+def f(x: int | str, y: int):
+    if type(x) is type(y):
+        assert_type(x, int)
+    if type(y) == type(x):
+        assert_type(x, int)
+class C:
+    def __init__(self, v: int) -> None:
+        self.v = v
+    def __eq__(self, other: object) -> bool:
+        if type(other) is type(self):
+            return self.v == other.v
+        return NotImplemented
+    "#,
+);
+
+testcase!(
+    test_comparison_keeps_class_on_right,
+    r#"
+from typing import Any, reveal_type
+def f(x: int | Any, cls: type, t: type[Any]):
+    if type(x) is str:
+        reveal_type(str)  # E: revealed type: type[str]
+    if cls is str:
+        reveal_type(str)  # E: revealed type: type[str]
+    if t is int:
+        reveal_type(int)  # E: revealed type: type[int]
+    "#,
+);
+
+testcase!(
+    test_negated_comparison_of_two_attributes_of_one_name,
+    r#"
+from typing import Final, Literal, assert_type
+class C:
+    A: Final = "a"
+    state: Literal["a", "b"]
+    def f(self) -> None:
+        if self.state != self.A:
+            return
+        assert_type(self.state, Literal["a"])
+    def g(self) -> None:
+        if self.state == self.A:
+            return
+        assert_type(self.state, Literal["b"])
     "#,
 );
 
@@ -180,6 +487,109 @@ assert_type(UNSET, Literal[UnsetType.UNSET])
 def f(x: int | UnsetType) -> None:
     if x is UNSET:
         assert_type(x, Literal[UnsetType.UNSET])
+    "#,
+);
+
+testcase!(
+    test_is_not_single_member_enum_instance,
+    r#"
+from typing import Literal, assert_type
+import enum
+
+class Missing(enum.Enum):
+    MISSING = 1
+
+def f(x: int | Literal[Missing.MISSING], m: Missing) -> None:
+    if x is not m:
+        assert_type(x, int)
+    "#,
+);
+
+testcase!(
+    test_is_not_implemented,
+    r#"
+from typing import reveal_type
+def f(x: int) -> None:
+    if NotImplemented is x:
+        # Note: we can't use `assert_type` here due to
+        # https://github.com/pyrefly-org/pyrefly/issues/6109
+        reveal_type(NotImplemented)  # E: revealed type: NotImplementedType
+    "#,
+);
+
+// A class object is the only value of its type, so a narrow that rules it out shows only that
+// the branch is unreachable. `cls`, a value of type `type[E]`, is still narrowed to `Never`.
+testcase!(
+    test_impossible_narrow_keeps_class_object,
+    r#"
+from enum import Enum
+from typing import Never, assert_type
+class E(Enum):
+    A = 1
+    B = 2
+def f(x: E) -> None:
+    if x == E.A:
+        pass
+    elif E.B == x:
+        pass
+    else:
+        assert_type(E, type[E])
+def g(x: E) -> None:
+    if x is E.A:
+        pass
+    elif E.B is x:
+        pass
+    else:
+        assert_type(E, type[E])
+def h(x: E, cls: type[E]) -> None:
+    if x == E.A:
+        pass
+    elif cls.B == x:
+        pass
+    else:
+        assert_type(cls, Never)
+def k(cls: type[int]) -> None:
+    if E is cls:
+        assert_type(E, type[E])
+    "#,
+);
+
+// `y` holds a class object only after `isinstance(y, type)`, so ruling out that class still
+// narrows `y` to `Never`, and the class drops out of `y`'s type after the `return`.
+testcase!(
+    test_impossible_narrow_of_narrowed_class_object,
+    r#"
+from typing import assert_type
+def f(x: dict[str, int]) -> None:
+    y = ValueError if x else x
+    if isinstance(y, type) and issubclass(y, Exception):
+        return
+    assert_type(y, dict[str, int])
+def g(x: dict[str, int]) -> None:
+    y = ValueError if x else x
+    if isinstance(y, type):
+        if issubclass(y, Exception):
+            return
+    assert_type(y, dict[str, int])
+    "#,
+);
+
+testcase!(
+    test_impossible_narrow_keeps_module,
+    TestEnv::one(
+        "config",
+        "from typing import Final\nA: Final = 'a'\nB: Final = 'b'"
+    ),
+    r#"
+from typing import Literal, assert_type
+import config
+def f(x: Literal["a", "b"]) -> None:
+    if x == config.A:
+        pass
+    elif config.B == x:
+        pass
+    else:
+        assert_type(config.A, Literal["a"])
     "#,
 );
 
@@ -872,6 +1282,24 @@ def generic(xs: list[int], ys: list[Any]) -> None:
 def union_lhs(xs: list[int] | None, ys: list[Any]) -> None:
     if xs is ys:
         assert_type(xs, list[int])
+    "#,
+);
+
+testcase!(
+    test_is_class_object_by_type_any,
+    r#"
+# We explicitly test for `builtins.str` and `builtins.int` because the test
+# narrows the local `str` and `int` names.
+import builtins
+from typing import Any, assert_type
+
+def bare_type(cls: type) -> None:
+    if str is cls:
+        assert_type(str, type[builtins.str])
+
+def type_any(cls: type[Any]) -> None:
+    if int is cls:
+        assert_type(int, type[builtins.int])
     "#,
 );
 
@@ -2728,6 +3156,26 @@ class MyTest(TestCase):
         x = foo()
         self.assertNotIn(x, [1, 2])
         assert_type(x, Literal[3])
+"#,
+);
+
+testcase!(
+    test_unittest_assert_narrows_like_comparison,
+    r#"
+from typing import TypedDict, assert_type
+from unittest import TestCase
+class A(TypedDict, closed=True):
+    a: int
+class B(TypedDict, closed=True):
+    b: int
+class MyTest(TestCase):
+    def test_len(self, t: tuple[int] | tuple[int, int]) -> None:
+        self.assertEqual(len(t), 1)
+        assert_type(t, tuple[int])
+
+    def test_key(self, d: A | B) -> None:
+        self.assertIn("a", d)
+        assert_type(d, A)
 "#,
 );
 
@@ -4683,6 +5131,32 @@ def disjunction(x: int | None, xs: list[int]) -> None:
 "#,
 );
 
+// A stored condition that assigns a name after reading it does not narrow the name's attributes,
+// since a test of one may have read the name's earlier value. A read in a lambda's defaults counts,
+// as one in a call's arguments does: both run where the condition does, here before the walrus.
+testcase!(
+    test_stored_condition_writes_a_name_read_in_a_lambda_default,
+    r#"
+from typing import assert_type
+class Box:
+    item: int | None
+def make_from(f: object) -> Box: ...
+def use(b: Box) -> bool: ...
+def read_in_call(b: Box) -> None:
+    ok = (b := make_from(use(b))) and b.item is not None
+    if ok:
+        assert_type(b.item, int | None)
+def read_in_lambda_default(b: Box) -> None:
+    ok = (b := make_from(lambda p=b: p)) and b.item is not None
+    if ok:
+        assert_type(b.item, int | None)
+def no_earlier_read(b: Box) -> None:
+    ok = (b := make_from(1)) and b.item is not None
+    if ok:
+        assert_type(b.item, int)
+"#,
+);
+
 // A stored condition narrows an attribute of a name as long as neither it nor the attributes before
 // it are written after the test, inside the condition or after it. It does not narrow an item,
 // which `del` can remove without binding the name again.
@@ -4841,6 +5315,27 @@ def f2(x: dict[str, int]):
     if val:
         assert_type(x.get("k"), int | None)
     "#,
+);
+
+// When only one branch assigns `z = y`, testing `z` narrows `y` too. Two conditions of a
+// comprehension that test `z` must not give their narrows of `y` the same key.
+testcase!(
+    test_repeated_comprehension_conditions_narrow_assigned_name,
+    r#"
+from typing import Literal, assert_type
+def repeated(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    [assert_type(y, int) for _ in range(3) if z if z]  # E: `z` may be uninitialized
+def negated(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    [assert_type(y, Literal[0] | None) for _ in range(3) if not z if not z]  # E: `z` may be uninitialized
+def two_clauses(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    {assert_type(y, int) for _ in range(3) if z if x for _ in range(3) if z if z}  # E: `z` may be uninitialized
+"#,
 );
 
 // Regression test for a case that used to crash pyrefly due to duplicate narrow ranges
@@ -6211,6 +6706,150 @@ def chained[T: int | str | None](value: T) -> int:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6062
+testcase!(
+    test_compare_typevar_with_none,
+    r#"
+from typing import reveal_type
+
+def bounded[T: list[int] | None](x: T) -> T:
+    if x is not None:
+        reveal_type(x)  # E: revealed type: list[int] & T
+        x.append(1)
+        return x
+    reveal_type(x)  # E: revealed type: T & None
+    return x
+
+def constrained[T: (list[int], None)](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: T & None
+        return x
+    x.append(1)
+    return x
+
+def unbounded[T](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: T & None
+        x.foo  # E: Object of class `NoneType` has no attribute `foo`
+        return x
+    reveal_type(x)  # E: revealed type: T
+    return x
+
+def never_none[T: int](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: Never
+    return x
+"#,
+);
+
+testcase!(
+    test_compare_typevar_with_literal,
+    r#"
+from enum import Enum
+from typing import Literal, assert_never, reveal_type
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+def unbounded[T](x: T) -> T:
+    if x == "a":
+        reveal_type(x)  # E: revealed type: Literal['a'] & T
+        x.foo  # E: Object of class `str` has no attribute `foo`
+    return x
+
+def literals[T: Literal["a", "b", "c"]](x: T) -> T:
+    if x in ("a", "b"):
+        reveal_type(x)  # E: revealed type: (Literal['a'] & T) | (Literal['b'] & T)
+        if x != "a":
+            reveal_type(x)  # E: revealed type: Literal['b'] & T
+        return x
+    reveal_type(x)  # E: revealed type: Literal['c'] & T
+    return x
+
+def exhaustive[T: Color](x: T) -> T:
+    if x is Color.RED:
+        reveal_type(x)  # E: revealed type: Literal[Color.RED] & T
+        return x
+    elif x == Color.BLUE:
+        reveal_type(x)  # E: revealed type: Literal[Color.BLUE] & T
+        return x
+    else:
+        assert_never(x)
+
+def disjoint[T: int](x: T) -> T:
+    if x == "a":
+        reveal_type(x)  # E: revealed type: Never
+    return x
+"#,
+);
+
+testcase!(
+    test_match_typevar_with_scalar,
+    r#"
+from typing import reveal_type
+
+def f[T](x: T) -> T:
+    match x:
+        case None:
+            reveal_type(x)  # E: revealed type: T & None
+        case 1:
+            reveal_type(x)  # E: revealed type: Literal[1] & T
+        case _:
+            reveal_type(x)  # E: revealed type: T
+    return x
+
+def g[T: str | None](x: T) -> T:
+    match x:
+        case None:
+            reveal_type(x)  # E: revealed type: T & None
+        case "a":
+            reveal_type(x)  # E: revealed type: Literal['a'] & T
+        case _:
+            reveal_type(x)  # E: revealed type: str & T
+    return x
+"#,
+);
+
+// This is not specific to comparisons: `isinstance` and `if x` give the same type.
+testcase!(
+    bug = "The check only narrows `x`, so other values of type `T` should be accepted too",
+    test_container_of_compared_typevar,
+    r#"
+from typing import reveal_type
+
+def f[T: int | None](x: T, y: T) -> list[T]:
+    if x is not None:
+        r = [x]
+        reveal_type(r)  # E: revealed type: list[int & T]
+        r.append(y)  # E: Argument `T` is not assignable to parameter `object` with type `int & T`
+        return [x]
+    return [x]
+"#,
+);
+
+testcase!(
+    test_container_of_compared_typevar_with_hint,
+    r#"
+class Box[T]:
+    def __init__(self, item: T) -> None: ...
+
+def want_list(x: list[int]) -> None: ...
+
+def f[T: int | None](x: T, y: list[int] | None) -> list[int]:
+    if x is not None:
+        want_list([x])
+        a: list[int] = [x]
+        b: dict[str, int] = {"a": x}
+        c: set[int] = {x}
+        d: list[list[int]] = [[x]]
+        e: Box[int] = Box(x)
+        g: list[int] = y or [x]
+        return [x]
+    return []
+"#,
+);
+
 // Primitive truthiness narrowing assumes builtin boolean behavior. Overrides on
 // primitive subclasses are outside that model, including through TypeVar bounds.
 testcase!(
@@ -7070,7 +7709,8 @@ def f(x: str | None):
 );
 
 // A class body that reads a name from an enclosing scope keeps the enclosing value on the paths
-// of a merge that do not narrow the name.
+// of a merge that do not narrow the name. A class body that binds the name reads it from the
+// module's globals instead, which here do not have it.
 testcase!(
     test_class_body_merge_keeps_enclosing_value,
     r#"
@@ -7090,9 +7730,8 @@ def f(y: int | None) -> None:
 def g(z: int | None) -> None:
     class E:
         if cond():
-            assert z is not None
-        w = z
-        assert_type(w, int | None)
+            assert z is not None  # E: Could not find name `z`
+        w = z  # E: Could not find name `z`
         z = 1
 "#,
 );
@@ -7123,10 +7762,11 @@ def f(xs: list[float], flag: bool | None, box: Box) -> None:
 "#,
 );
 
-// `a < b < c` is `a < b and b < c`, so each comparison narrows its own left operand, and the
-// earlier operands that `is`, or `is` and `==`, chain to it are the same object, or equal to it.
+// `a < b < c` is `a < b and b < c`, so each comparison narrows its own operands, and the
+// earlier operands that `is`, or `is` and `==`, chain to a right operand are the same object as
+// it, or equal to it.
 testcase!(
-    test_chained_comparison_narrows_each_left_operand,
+    test_chained_comparison_narrows_operands_of_each_comparison,
     r#"
 from typing import Literal, assert_type
 def length(t: tuple[()] | tuple[int], n: Literal[0, 1]) -> None:
@@ -7135,7 +7775,7 @@ def length(t: tuple[()] | tuple[int], n: Literal[0, 1]) -> None:
         assert_type(n, Literal[1])
 def length_in_middle(t: tuple[()] | tuple[int] | tuple[int, int]) -> None:
     if 0 < len(t) <= 1:
-        assert_type(t, tuple[()] | tuple[int])
+        assert_type(t, tuple[int])
 def is_not(x: bool | None, y: Literal[True]) -> None:
     if x is not None is not y:  # E: Identity comparison `None is not True` is always True
         assert_type(x, bool)
@@ -7376,6 +8016,364 @@ fn env_cycle_with_many_attribute_narrows() -> TestEnv {
 testcase!(
     test_cycle_with_many_attribute_narrows,
     env_cycle_with_many_attribute_narrows(),
+    r#"
+from gen import f
+"#,
+);
+
+// A long chain of writes to the attributes of one name, as generated bindings to a native library
+// make, keeps the name's narrow and the narrows of all the attributes it writes.
+fn env_long_chain_of_writes_keeps_narrows() -> TestEnv {
+    const N: usize = 300;
+    let mut code = String::from(
+        "from typing import Literal, assert_type\n\nclass Function:\n    restype: object\n\n\
+         class Library:\n    def __getattr__(self, name: str) -> Function: ...\n\n\
+         def load() -> Library | None: ...\n\nlib = load()\nif lib is None:\n    raise ImportError()\n",
+    );
+    for i in 0..N {
+        writeln!(code, "lib.f{i}.restype = {i}").unwrap();
+    }
+    code.push_str("assert_type(lib, Library)\n");
+    code.push_str("assert_type(lib.f49.restype, Literal[49])\n");
+    writeln!(code, "assert_type(lib.f{0}.restype, Literal[{0}])", N - 1).unwrap();
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_long_chain_of_writes_keeps_narrows,
+    env_long_chain_of_writes_keeps_narrows(),
+    r#"
+from gen import lib
+"#,
+);
+
+// Solving the end of a very long chain of narrows first, as a function's inferred return type does,
+// must not exhaust the solver's stack.
+fn env_long_chain_solved_from_its_end() -> TestEnv {
+    const N: usize = 5000;
+    let mut code = String::from("class Foo:\n    a: int | None = None\n\ndef f(foo: Foo):\n");
+    for i in 0..N {
+        writeln!(code, "    foo.a = {i}").unwrap();
+    }
+    code.push_str("    return foo.a\n");
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_long_chain_solved_from_its_end,
+    env_long_chain_solved_from_its_end(),
+    r#"
+from typing import Literal, assert_type
+from gen import f, Foo
+assert_type(f(Foo()), Literal[4999])
+"#,
+);
+
+// Each `with` statement, each `try` statement with an `except` clause and each `if`/`else` joins its
+// paths into the chain of the names that it writes, so a function made of many of them builds a
+// long chain of merges. Solving its inferred return type from the end must not exhaust the stack,
+// whichever kind of statement makes the chain.
+fn env_long_chain_of_joining_statements() -> TestEnv {
+    const N: usize = 2000;
+    let mut code = String::from(
+        "from contextlib import nullcontext, suppress\n\nclass Foo:\n    a: int = 0\n\ndef f(x: Foo):\n",
+    );
+    code.push_str(&"    with nullcontext():\n        x.a = 1\n".repeat(N));
+    code.push_str("    return x.a\n\ndef g(x: Foo):\n");
+    code.push_str(&"    with suppress(Exception):\n        x.a = 1\n".repeat(N));
+    code.push_str("    return x.a\n\ndef h(x: Foo):\n");
+    code.push_str(&"    try:\n        x.a = 1\n    except Exception:\n        pass\n".repeat(N));
+    code.push_str("    return x.a\n\ndef k(x: Foo, c: bool):\n");
+    code.push_str(&"    if c:\n        x.a = 1\n    else:\n        x.a = 2\n".repeat(N));
+    code.push_str("    return x.a\n");
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_long_chain_of_joining_statements_solved_from_its_end,
+    env_long_chain_of_joining_statements(),
+    r#"
+from typing import Literal, assert_type
+from gen import f, g, h, k, Foo
+assert_type(f(Foo()), Literal[1])
+assert_type(g(Foo()), int)
+assert_type(h(Foo()), int)
+assert_type(k(Foo(), True), Literal[1, 2])
+"#,
+);
+
+// A merge whose join is the entry it started from leaves the entry as it was. In a class body,
+// whose names are unset entering its loop, a `for` loop that definitely runs then carries no entry
+// of its own for a name past its back edges, even where the loop's head is all an inner loop left.
+testcase!(
+    bug = "The empty loop in finally may leave the class slot unset at the deletion.",
+    test_class_body_loop_head_left_by_inner_loop,
+    r#"
+from typing import Literal, assert_type
+
+def more() -> bool: ...
+
+x = 1
+
+class InFor:
+    for _e in [1, 2]:
+        for _f in []:
+            print(x)
+        try:
+            int("1")
+        except ValueError as x:
+            pass
+    if _e:
+        del x  # E: Could not find name `x`
+
+class InFinally:
+    for _e in [1, 2]:
+        for _f in []:
+            print(x)
+        try:
+            pass
+        finally:
+            for x in []:
+                pass
+    if _e:
+        del x
+
+class InWhile:
+    for _e in [1, 2]:
+        while more():
+            print(x)
+        try:
+            int("1")
+        except ValueError as x:
+            pass
+    if _e:
+        del x  # E: Could not find name `x`
+
+class Nested:
+    for _e in [1, 2]:
+        for _g in [1, 2]:
+            for _f in []:
+                print(x)
+            try:
+                int("1")
+            except ValueError as x:
+                pass
+    if _e:
+        del x  # E: Could not find name `x`
+
+def control() -> None:
+    x = 1
+    for _e in [1, 2]:
+        for _f in []:
+            print(x)  # E: `x` may be uninitialized
+        try:
+            int("1")
+        except ValueError as x:
+            pass
+    if _e:
+        del x  # E: `x` may be uninitialized
+"#,
+);
+
+// A loop's head joins the writes that its back edges make to the attributes of the entry entering
+// the loop, also where that entry is a checkpoint of a long chain, as it is after 100 or 200
+// updates of the name: the write in the loop's body reaches the reads in the loop and after it.
+fn env_loop_entered_at_checkpoint() -> TestEnv {
+    let mut code = String::from(
+        "from typing import Literal, assert_type\n\nclass Foo:\n    a: int | str = 0\n    b: int = 0\n\n\
+         class Bar:\n    a: int | None = None\n    b: int | None = None\n",
+    );
+    for updates in [99, 100, 101, 199, 200, 201] {
+        writeln!(
+            code,
+            "\ndef writes_{updates}(x: Foo, flag: bool) -> None:\n    x.a = 1"
+        )
+        .unwrap();
+        for _ in 1..updates {
+            code.push_str("    x.b = 0\n");
+        }
+        code.push_str(
+            "    while flag:\n        assert_type(x.a, Literal[1, \"s\"])\n        x.a = \"s\"\n    \
+             assert_type(x.a, Literal[1, \"s\"])\n",
+        );
+        writeln!(
+            code,
+            "\ndef narrows_{updates}(x: Bar, flag: bool) -> None:\n    assert x.a is not None"
+        )
+        .unwrap();
+        for _ in 1..updates {
+            code.push_str("    assert x.b is not None\n");
+        }
+        code.push_str(
+            "    while flag:\n        assert_type(x.a, int | None)\n        x.a = None\n    \
+             assert_type(x.a, int | None)\n",
+        );
+    }
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_loop_entered_at_checkpoint_joins_back_edge_writes,
+    env_loop_entered_at_checkpoint(),
+    r#"
+from gen import Foo
+"#,
+);
+
+// A loop whose body makes a long chain of writes before it writes an attribute again: the
+// attribute's narrow before the loop and the body's write both reach the code after the loop.
+fn env_loop_body_with_long_chain() -> TestEnv {
+    let mut code = String::from(
+        "from typing import Literal, assert_type\n\nclass Foo:\n    a: str = \"\"\n    b: int = 0\n\n\
+         def f(x: Foo, k: int) -> None:\n    x.a = \"p\"\n",
+    );
+    for _ in 0..98 {
+        code.push_str("    x.b = 0\n");
+    }
+    code.push_str("    while k > 0:\n");
+    for _ in 0..99 {
+        code.push_str("        x.b = 1\n");
+    }
+    code.push_str(
+        "        x.a = \"s\"\n        k -= 1\n    assert_type(x.a, Literal[\"p\", \"s\"])\n",
+    );
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_loop_body_with_long_chain_keeps_both_values,
+    env_loop_body_with_long_chain(),
+    r#"
+from gen import f
+"#,
+);
+
+// Solving the end of a chain of merges, as a function's inferred return type does, recurses through
+// a bounded part of the chain, whether its branches make long chains of writes, just short of a
+// checkpoint or just long enough for one, or a single write each.
+fn env_long_chain_of_merges_solved_from_its_end() -> TestEnv {
+    let mut code = String::from(
+        "class Foo:\n    a: int | None = None\n    b: int | None = None\n\n\
+         def write_one(x: Foo, flag: bool):\n    x.b = 0\n",
+    );
+    for _ in 0..400 {
+        code.push_str("    if flag:\n        x.a = 1\n");
+    }
+    code.push_str("    return x.a\n");
+    for writes in [98, 99] {
+        writeln!(
+            code,
+            "\ndef write_{writes}(x: Foo, flag: bool):\n    x.b = 0"
+        )
+        .unwrap();
+        for _ in 0..5 {
+            code.push_str("    if flag:\n");
+            for _ in 0..writes {
+                code.push_str("        x.a = 1\n");
+            }
+            code.push_str("    else:\n");
+            for _ in 0..writes {
+                code.push_str("        x.a = 2\n");
+            }
+        }
+        code.push_str("    return x.a\n");
+    }
+    TestEnv::one("gen", &code).with_recursion_depth_limit(350)
+}
+
+testcase!(
+    test_long_chain_of_merges_solved_from_its_end,
+    env_long_chain_of_merges_solved_from_its_end(),
+    r#"
+from typing import Literal, assert_type
+from gen import Foo, write_one, write_98, write_99
+assert_type(write_one(Foo(), True), int | None)
+assert_type(write_98(Foo(), True), Literal[1, 2])
+assert_type(write_99(Foo(), True), Literal[1, 2])
+"#,
+);
+
+// A name that is unset entering a loop and written in a `finally` body that a `return` leaves the
+// loop through: its chain reaches a checkpoint after the loop, in the `finally` bodies around it.
+fn env_checkpoint_after_finally_leaves_loop() -> TestEnv {
+    let mut code =
+        String::from("class C:\n    a: int | None = None\n\ndef f(flag: bool) -> None:\n");
+    for i in 0..99 {
+        writeln!(code, "{}try:", "    ".repeat(i + 1)).unwrap();
+    }
+    let indent = "    ".repeat(100);
+    writeln!(
+        code,
+        "{indent}while flag:\n{indent}    try:\n{indent}        return"
+    )
+    .unwrap();
+    writeln!(code, "{indent}    finally:").unwrap();
+    writeln!(
+        code,
+        "{indent}        x.a = 1  # E: `x` may be uninitialized"
+    )
+    .unwrap();
+    writeln!(code, "{indent}    x = C()  # E: This code is unreachable").unwrap();
+    for i in (0..99).rev() {
+        writeln!(code, "{}finally:", "    ".repeat(i + 1)).unwrap();
+        writeln!(
+            code,
+            "{}x.a = 1  # E: `x` may be uninitialized",
+            "    ".repeat(i + 2)
+        )
+        .unwrap();
+    }
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_checkpoint_after_finally_leaves_loop,
+    env_checkpoint_after_finally_leaves_loop(),
+    r#"
+from gen import f
+"#,
+);
+
+// Solving the end of a chain of 30,000 writes solves its 300 checkpoints oldest first, in a loop,
+// so the recursion stays within two stretches between checkpoints, whatever the chain's length.
+fn env_long_chain_of_checkpoints_within_recursion_limit() -> TestEnv {
+    let mut code = String::from("class Foo:\n    a: int = 0\n\ndef f(foo: Foo):\n");
+    for _ in 0..30_000 {
+        code.push_str("    foo.a = 1\n");
+    }
+    code.push_str("    return foo.a\n");
+    TestEnv::one("gen", &code).with_recursion_depth_limit(250)
+}
+
+testcase!(
+    test_long_chain_of_checkpoints_within_recursion_limit,
+    env_long_chain_of_checkpoints_within_recursion_limit(),
+    r#"
+from typing import Literal, assert_type
+from gen import f, Foo
+assert_type(f(Foo()), Literal[1])
+"#,
+);
+
+// A name narrowed 150 times in a loop: the chain since the loop's head bottoms out at the head's
+// phi, which the binder binds only after the loop, and a condition on the name still finds the
+// binding before narrowing past the checkpoints.
+fn env_condition_after_long_chain_in_loop() -> TestEnv {
+    let mut code = String::from(
+        "def f(x: int | None, flag: bool) -> None:\n    while flag:\n        if x is None:\n",
+    );
+    for _ in 0..150 {
+        code.push_str("            assert x is None\n");
+    }
+    code.push_str(
+        "            if x:  # E: `None` used as condition. It's equivalent to `False`\n                pass\n        x = 1\n",
+    );
+    TestEnv::one("gen", &code)
+}
+
+testcase!(
+    test_condition_after_long_chain_in_loop,
+    env_condition_after_long_chain_in_loop(),
     r#"
 from gen import f
 "#,

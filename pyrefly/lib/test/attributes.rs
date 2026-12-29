@@ -2407,6 +2407,43 @@ assert_type(r.resolve(r, b""), str)
 "#,
 );
 
+// Python passes the instance to a function that is an attribute of the class.
+testcase!(
+    test_function_as_class_attribute,
+    r#"
+from typing import overload
+
+@overload
+def read(path: str) -> str: ...
+@overload
+def read(path: bytes) -> bytes: ...
+def read(path: str | bytes) -> str | bytes: ...
+def count() -> int: ...
+
+class A:
+    read = read
+    count = count
+
+A().read()  # E: No matching overload found for function `read` with receiver `A`
+A().count()  # E: Expected 0 positional arguments, got 1 (including implicit `self`) in function `count`
+"#,
+);
+
+testcase!(
+    bug = "The calls work, because functions written in C do not take the instance",
+    test_c_function_as_class_attribute,
+    r#"
+import os
+
+class A:
+    getpid = os.getpid
+    listdir = os.listdir
+
+A().getpid()  # E: Expected 0 positional arguments, got 1 (including implicit `self`) in function `os.getpid`
+A().listdir(".")  # E: No matching overload found for function `os.listdir` with receiver `A`
+"#,
+);
+
 testcase!(
     test_class_access_of_instance_only_attribute,
     r#"
@@ -5109,6 +5146,46 @@ def f[T](x: T) -> T:
     "#,
 );
 
+// See https://github.com/pyrefly-org/pyrefly/issues/5807
+testcase!(
+    test_getitem_on_type_of_class,
+    r#"
+from typing import Any, Self, assert_type
+
+class Meta(type):
+    def __getitem__[T](cls: type[T], key: int) -> list[T]: ...
+
+class A(metaclass=Meta):
+    @classmethod
+    def make(cls) -> None:
+        assert_type(cls[0], list[Self])
+
+class B(A): ...
+
+class HasClassGetitem:
+    def __class_getitem__(cls, key: int) -> str: ...
+
+class C: ...
+
+def test[T: A](
+    a: type[A],
+    union: type[A] | type[B],
+    var: type[T],
+    has_class_getitem: type[HasClassGetitem],
+    gradual: type[Any],
+    c: type[C],
+) -> None:
+    assert_type(A[0], list[A])
+    assert_type(a[0], list[A])
+    assert_type(union[0], list[A] | list[B])
+    assert_type(var[0], list[T])
+    assert_type(has_class_getitem[0], str)
+    assert_type(gradual[0], Any)
+    a[""]  # E: Cannot index into `type[A]`
+    c[0]  # E: `type[C]` is not subscriptable
+    "#,
+);
+
 testcase!(
     test_getitem_on_constrained_typevar,
     r#"
@@ -6694,7 +6771,7 @@ class AnnotationOnly:
     def __init__(self) -> None:
         class Local:
             self: Other
-            self.x = 1
+            self.x = 1  # E: Could not find name `self`
         self.x = 2  # E: Cannot set field `x`
 
 assert_type(C().x, int)

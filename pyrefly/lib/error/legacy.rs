@@ -5,12 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write;
 use std::path::Path;
 
 use pyrefly_config::config::BaselineFormat;
 use pyrefly_config::config::BaselineMatchingMode;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_util::absolutize::Absolutize;
 use pyrefly_util::thread_pool::in_thread_pool;
@@ -138,6 +140,41 @@ impl LegacyError {
 
     pub(crate) fn is_baselined(&self) -> bool {
         self.baselined == Some(true)
+    }
+}
+
+/// How many errors of one kind ignore comments or a baseline suppress in one file.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct SuppressedCount {
+    path: String,
+    name: ErrorKind,
+    count: usize,
+}
+
+impl SuppressedCount {
+    /// Count the error-severity diagnostics in `suppressed` by file and error kind, in order.
+    pub(crate) fn from_suppressed<'a, E: ReportedError + 'a>(
+        relative_to: &Path,
+        suppressed: impl IntoIterator<Item = &'a E>,
+    ) -> Vec<Self> {
+        let mut counts = BTreeMap::new();
+        for reported in suppressed {
+            if reported.severity() == Severity::Error {
+                let error = reported.error();
+                let (_, count) = counts
+                    .entry((error.path(), error.error_kind().to_name()))
+                    .or_insert((error, 0));
+                *count += 1;
+            }
+        }
+        counts
+            .into_values()
+            .map(|(error, count)| Self {
+                path: relative_path(relative_to, error),
+                name: error.error_kind(),
+                count,
+            })
+            .collect()
     }
 }
 

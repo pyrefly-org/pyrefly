@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::slice;
 use std::sync::Arc;
@@ -18,8 +19,8 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::quantified::QuantifiedKind;
-use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::shaped_array::is_int_tuples_type;
 use pyrefly_types::type_level_dsl::DslIntegerDomain;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
@@ -294,13 +295,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             *self.bindings().sys_info(),
         ) {
             Ok(validated) => Arc::new(validated),
+            // The body is checked as the definition of a transform, which does not depend on its
+            // statements running, so dead code in it reports the error too.
             Err(error) => {
-                self.error(
-                    errors,
-                    error.range,
-                    ErrorKind::InvalidArgument,
-                    format!("@shape_transform {}", error.message),
-                );
+                errors
+                    .error_builder(
+                        error.range,
+                        ErrorKind::InvalidArgument,
+                        format!("@shape_transform {}", error.message),
+                    )
+                    .regardless_of_reachability()
+                    .emit();
                 return None;
             }
         };
@@ -365,12 +370,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ) {
                         Ok(validated) => Some(Arc::new(validated)),
                         Err(error) => {
-                            self.error(
-                                errors,
-                                error.range,
-                                ErrorKind::InvalidArgument,
-                                format!("@shape_transform {}", error.message),
-                            );
+                            errors
+                                .error_builder(
+                                    error.range,
+                                    ErrorKind::InvalidArgument,
+                                    format!("@shape_transform {}", error.message),
+                                )
+                                .regardless_of_reachability()
+                                .emit();
                             None
                         }
                     }
@@ -964,11 +971,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Some(CalleeKind::Function(function_kind)) = callee.callee_kind(self) else {
             return None;
         };
-        if function_kind == FunctionKind::Len {
+        if function_kind.is(KnownFunction::Len) {
             return Some(TypeShapeDslIntrinsic::Len);
         }
         if let FunctionKind::TypeShapeDsl(ref id, _) = function_kind
-            && id.has_toplevel_qname(self, "shape_extensions", "gufunc_broadcast")
+            && id.is(KnownFunction::ShapeExtensionsGufuncBroadcast)
         {
             return Some(TypeShapeDslIntrinsic::GufuncBroadcast);
         }
@@ -1035,8 +1042,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match callee.callee_kind(self) {
             Some(CalleeKind::Function(FunctionKind::TypeShapeDsl(_, function))) => self
                 .parse_user_defined_type_level_dsl_call(call, function, type_form_context, errors),
-            Some(CalleeKind::Function(FunctionKind::Def(id)))
-                if id.has_toplevel_qname(self, "shape_extensions", "index_shape") =>
+            Some(CalleeKind::Function(kind))
+                if kind.is(KnownFunction::ShapeExtensionsIndexShape) =>
             {
                 self.parse_index_shape_type_level_dsl_call(call, type_form_context, errors)
             }
@@ -1302,11 +1309,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::TypeLevelDslCall(call) => {
                 return call.result_domain(self) == Some(TypeShapeDslDomain::IntTuple);
             }
-            Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => q.restriction(self),
-            Type::TypeVar(type_var) => type_var.restriction(self),
+            Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => q.restriction(self),
+            Type::TypeVar(type_var) => Cow::Borrowed(type_var.restriction(self)),
             _ => return false,
         };
-        match restriction {
+        match &*restriction {
             Restriction::Bound(bound) => matches!(bound, Type::IntTuple(_)),
             Restriction::Constraints(constraints) => {
                 !constraints.is_empty()
@@ -1326,11 +1333,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::TypeLevelDslCall(call) => {
                 return call.result_domain(self) == Some(TypeShapeDslDomain::IntTuples);
             }
-            Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => q.restriction(self),
-            Type::TypeVar(type_var) => type_var.restriction(self),
+            Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => q.restriction(self),
+            Type::TypeVar(type_var) => Cow::Borrowed(type_var.restriction(self)),
             _ => return false,
         };
-        match restriction {
+        match &*restriction {
             Restriction::Bound(bound) => is_int_tuples_type(bound, self),
             Restriction::Constraints(constraints) => {
                 !constraints.is_empty() && constraints.iter().all(|x| is_int_tuples_type(x, self))
@@ -1367,18 +1374,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             },
             TypeShapeDslInputDomain::Flag(domain) => domain.accepts_with_str_subclasses(
                 ty,
-                |member| match member {
-                    Type::ClassType(cls) | Type::SelfType(cls) => {
+                |member| {
+                    member.general_class_type(self).is_some_and(|cls| {
                         self.has_superclass(cls.class_object(), self.stdlib.str().class_object())
-                    }
-                    _ => false,
+                    })
                 },
                 self,
             ),
             TypeShapeDslInputDomain::NamedInts => match ty {
                 Type::Any(_) => true,
                 Type::NamedInts(_) => true,
-                Type::Quantified(q) if q.kind == QuantifiedKind::TypeVar => {
+                Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVar => {
                     q.restriction_kind() == RestrictionKind::NamedInts
                 }
                 Type::TypeVar(type_var) => {

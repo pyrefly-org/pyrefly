@@ -75,7 +75,6 @@ use pyrefly_types::literal::Lit;
 use pyrefly_types::module::ModuleType as PyreflyModuleType;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedOrigin;
-use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::sentinel::Sentinel;
 #[cfg(test)]
 use pyrefly_types::test_type_env::TestTypeEnv;
@@ -501,14 +500,6 @@ impl TypeConverter<'_> {
                 let qname = tv.qname(self.env);
                 TspType::Var(make_typevar_declared(qname))
             }
-            PyreflyType::ParamSpec(ps) => {
-                let qname = ps.qname(self.env);
-                TspType::Var(make_typevar_declared(qname))
-            }
-            PyreflyType::TypeVarTuple(tvt) => {
-                let qname = tvt.qname(self.env);
-                TspType::Var(make_typevar_declared(qname))
-            }
 
             // --- Quantified / QuantifiedValue (type params during solving) ---
             // These are TypeVar-like solver-internal placeholders. Emit them as
@@ -567,13 +558,13 @@ impl TypeConverter<'_> {
             PyreflyType::Intersect(pair) => self.convert(&pair.1),
 
             // --- ElementOfTypeVarTuple → TypeVar ---
-            PyreflyType::ElementOfTypeVarTuple(q) => synthesized_typevar(q.name.as_str()),
+            PyreflyType::ElementOfTypeVarTuple(q) => synthesized_typevar(q.name().as_str()),
 
             // --- ParamSpec-related internal types → TypeVar ---
             PyreflyType::Args(q)
             | PyreflyType::Kwargs(q)
             | PyreflyType::ArgsValue(q)
-            | PyreflyType::KwargsValue(q) => synthesized_typevar(q.name.as_str()),
+            | PyreflyType::KwargsValue(q) => synthesized_typevar(q.name().as_str()),
 
             // --- ParamSpecValue → typing.ParamSpec ---
             PyreflyType::ParamSpecValue(_) => {
@@ -603,10 +594,16 @@ impl TypeConverter<'_> {
             PyreflyType::Materialization => builtin("unknown"),
 
             // --- `Falsy` and `Truthy` only appear inside an intersection, which converts to its fallback ---
-            PyreflyType::Falsy | PyreflyType::Truthy => builtin("unknown"),
+            PyreflyType::Falsy | PyreflyType::Truthy | PyreflyType::HasAttr(_) => {
+                builtin("unknown")
+            }
 
             // --- Type-level DSL calls are forced at function-call return boundaries ---
             PyreflyType::TypeLevelDslCall(_) => builtin("unknown"),
+
+            // A symbolic lookup can cross a return boundary without being reduced.
+            // TSP does not represent the deferred computation.
+            PyreflyType::TypeLookupApplication(_) => builtin("unknown"),
 
             // --- Named integer packs are internal shape-extension values ---
             PyreflyType::NamedInts(_) => builtin("unknown"),
@@ -826,7 +823,7 @@ impl TypeConverter<'_> {
     fn convert_quantified(&self, q: &Quantified) -> TspType {
         if let Some(resolve) = self.resolve_export {
             let identity = q.identity();
-            if let Some((module_path, lsp_range)) = resolve(identity.module.name(), &q.name) {
+            if let Some((module_path, lsp_range)) = resolve(identity.module.name(), q.name()) {
                 // A PEP 695 type parameter (`def f[T]()`) is a real type-param
                 // declaration; a legacy `T = TypeVar("T")` resolves to a module-
                 // level *variable* in the consumer. Use the matching category so
@@ -839,7 +836,7 @@ impl TypeConverter<'_> {
                     declaration: Declaration::Regular(RegularDeclaration {
                         category,
                         kind: DeclarationKind::Regular,
-                        name: Some(q.name.to_string()),
+                        name: Some(q.name().to_string()),
                         node: Node {
                             range: lsp_range_to_tsp(lsp_range),
                             uri: path_to_uri(&module_path),
@@ -853,7 +850,7 @@ impl TypeConverter<'_> {
             }
         }
 
-        synthesized_typevar(q.name.as_str())
+        synthesized_typevar(q.name().as_str())
     }
 
     /// Build a declaration for a function described by `kind`.
@@ -861,8 +858,8 @@ impl TypeConverter<'_> {
     /// Resolution order:
     ///  1. For a source definition, use its `FuncDefId` to resolve the binding-table range.
     ///  2. Otherwise, resolve the function by `(module, name)` through the
-    ///     export-location resolver. This covers special functions that do not
-    ///     retain source identity.
+    ///     export-location resolver. This covers functions without a source
+    ///     definition, such as synthesized functions.
     ///  3. Fall back to a zero range pointing at the known defining module, or
     ///     a synthesized declaration when the module is unknown.
     fn function_declaration(&self, kind: &FunctionKind) -> Declaration {
@@ -1296,7 +1293,7 @@ mod tests {
     use pyrefly_types::tuple::Tuple;
     use pyrefly_types::type_alias::TypeAliasIndex;
     use pyrefly_types::type_var::PreInferenceVariance;
-    use pyrefly_types::type_var_tuple::TypeVarTuple;
+    use pyrefly_types::type_var::TypeVar;
     use pyrefly_types::types::AnyStyle;
     use pyrefly_types::types::NeverStyle;
     use pyrefly_types::types::Type as PyreflyType;
@@ -1486,7 +1483,7 @@ mod tests {
             ModulePath::bundled_typeshed(PathBuf::from("mod.pyi")),
             Arc::new(String::new()),
         );
-        let middle = PyreflyType::TypeVarTuple(TypeVarTuple::new(env.define_type_var(
+        let middle = PyreflyType::TypeVar(TypeVar::new(env.define_type_var(
             &QName::new(
                 Identifier::new(Name::new("Ts"), TextRange::default()),
                 NestingContext::toplevel(),
@@ -1876,7 +1873,7 @@ mod tests {
         // TypeVar converts to a `TspType::Var`, and the `Type(inner)` arm must
         // propagate the INSTANTIABLE flag onto it rather than dropping it.
         let tv = make_quantified("T", "mod", QuantifiedOrigin::Pep695);
-        let ty = PyreflyType::type_of(PyreflyType::Quantified(Box::new(tv)));
+        let ty = PyreflyType::type_of(PyreflyType::Quantified(tv));
         let tsp = convert_type(&env, &ty);
         match tsp {
             TspType::Var(v) => assert!(
@@ -2155,11 +2152,7 @@ mod tests {
     fn test_convert_quantified_without_resolver_is_synthesized_typevar() {
         let env = TestTypeEnv::new();
         // No export resolver → a locationless synthesized TypeVar.
-        let ty = PyreflyType::Quantified(Box::new(make_quantified(
-            "T",
-            "mod",
-            QuantifiedOrigin::Pep695,
-        )));
+        let ty = PyreflyType::Quantified(make_quantified("T", "mod", QuantifiedOrigin::Pep695));
         match convert_type(&env, &ty) {
             TspType::Var(v) => {
                 assert_eq!(v.kind, TypeKind::Typevar);
@@ -2179,11 +2172,7 @@ mod tests {
         let env = TestTypeEnv::new();
         // A PEP 695 type parameter resolves to a Typeparam declaration at the
         // resolved source location.
-        let ty = PyreflyType::Quantified(Box::new(make_quantified(
-            "T",
-            "mymod",
-            QuantifiedOrigin::Pep695,
-        )));
+        let ty = PyreflyType::Quantified(make_quantified("T", "mymod", QuantifiedOrigin::Pep695));
         let range = lsp_types::Range {
             start: lsp_types::Position {
                 line: 3,
@@ -2230,11 +2219,11 @@ mod tests {
     fn test_convert_legacy_quantified_with_resolver_is_variable_category() {
         let env = TestTypeEnv::new();
         // A legacy `T = TypeVar("T")` resolves to a module-level *variable*.
-        let ty = PyreflyType::Quantified(Box::new(make_quantified(
+        let ty = PyreflyType::Quantified(make_quantified(
             "T",
             "mymod",
             QuantifiedOrigin::ScopedLegacy,
-        )));
+        ));
         let resolver = |_module: ModuleName, _name: &Name| {
             Some((
                 ModulePath::filesystem(PathBuf::from("/repo/mymod.py")),
@@ -2263,11 +2252,7 @@ mod tests {
     fn test_convert_args_is_synthesized_typevar() {
         let env = TestTypeEnv::new();
         // ParamSpec-related internal placeholders become synthesized TypeVars.
-        let ty = PyreflyType::Args(Box::new(make_quantified(
-            "P",
-            "m",
-            QuantifiedOrigin::ScopedLegacy,
-        )));
+        let ty = PyreflyType::Args(make_quantified("P", "m", QuantifiedOrigin::ScopedLegacy));
         match convert_type(&env, &ty) {
             TspType::Var(v) => {
                 assert_eq!(v.kind, TypeKind::Typevar);
@@ -2300,7 +2285,7 @@ mod tests {
         let func = Function {
             signature: callable,
             metadata: FuncMetadata {
-                kind: FunctionKind::Overload,
+                kind: FunctionKind::Lambda(ModuleName::from_str("test")),
                 flags: FuncFlags::default(),
             },
         };
@@ -2376,17 +2361,19 @@ mod tests {
     }
 
     #[test]
-    fn test_function_declaration_resolves_special_function_via_export() {
+    fn test_function_declaration_resolves_synthesized_function_via_export() {
         let env = TestTypeEnv::new();
-        // `typing.overload` is FunctionKind::Overload (not a Def). The export
+        // A synthesized function has no source definition. The export
         // resolver should give it a real declaration location.
+        let module = Module::new(
+            ModuleName::typing(),
+            ModulePath::filesystem(PathBuf::from("/typeshed/typing.pyi")),
+            Arc::new(String::new()),
+        );
         let callable = Callable::list(ParamList::new(vec![]), PyreflyType::None);
         let func = Function {
             signature: callable,
-            metadata: FuncMetadata {
-                kind: FunctionKind::Overload,
-                flags: FuncFlags::default(),
-            },
+            metadata: FuncMetadata::synthesized(&module, None, Name::new("overload")),
         };
         let ty = PyreflyType::Function(Box::new(func));
         let range = lsp_types::Range {

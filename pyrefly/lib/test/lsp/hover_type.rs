@@ -13,6 +13,7 @@ use ruff_text_size::TextSize;
 
 use crate::state::require::Require;
 use crate::state::state::State;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
 use crate::test::util::mk_multi_file_state_assert_no_errors;
@@ -830,7 +831,7 @@ Hover Result: `int`
 fn exception_handler_hover() {
     let code = r#"
 try:
-    pass
+    int("1")
 except ValueError as e:
 #                    ^
     pass
@@ -938,5 +939,49 @@ def f(o: object) -> None:
     assert_eq!(
         traced_types(code, "\"name\""),
         vec![Some("Literal['name']".to_owned())]
+    );
+}
+
+#[test]
+fn hover_type_after_long_narrow_chain() {
+    // The narrows of `x.a0`, the first attribute narrowed, and of `x.a149`, the last, hold past
+    // the checkpoints.
+    let code =
+        code_after_long_narrow_chain("    x.a0\n#     ^\n    x.a149\n#     ^\n    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(
+        report.matches("Hover Result: `int`").count(),
+        2,
+        "got: {report}"
+    );
+    assert!(report.contains("Hover Result: `C`"), "got: {report}");
+}
+
+// A call in a lambda default shows the chosen overload, as it does elsewhere.
+#[test]
+fn overloaded_function_in_lambda_default_test() {
+    let code = r#"
+from typing import overload
+
+@overload
+def over(a: int) -> int: ...
+@overload
+def over(a: str) -> str: ...
+def over(a: int | str) -> int | str:
+    return a
+
+g = lambda p=over(1): p
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 | g = lambda p=over(1): p
+                   ^
+Hover Result: `(a: int) -> int`
+"#
+        .trim(),
+        report.trim(),
     );
 }

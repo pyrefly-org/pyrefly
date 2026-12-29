@@ -49,7 +49,8 @@ x: int = 1  # pyrefly: ignore[bad-assignment, unused-ignore]
 ```
 
 This also suppresses the diagnostic when `unused-ignore` is the only listed code.
-Other suppression comments still produce unused-ignore diagnostics.
+Other suppression comments still produce unused-ignore diagnostics, except in
+unreachable or inactive code, where a comment is never reported as unused.
 Explicit cleanup with `pyrefly suppress --remove-unused` still removes unused
 suppressions, including comments that contain `unused-ignore`.
 
@@ -131,7 +132,7 @@ By default, `pyrefly suppress` places suppression comments on the line before th
 pyrefly suppress --comment-location=same-line
 ```
 
-## Baseline Files (Experimental)
+## Baseline Files
 
 Pyrefly also supports storing errors in a baseline file. Any errors matching the baseline will be ignored and only new errors will be reported.
 This is useful when introducing type checking to a project for the first time, or when rolling out changes that require many suppression comments.
@@ -309,8 +310,6 @@ Run the commands with the same working directory relative to the project root so
 that relative paths in the reports and baseline refer to the same files.
 
 </Since>
-
-This feature is experimental, so please submit any feedback or requests you have on our Github repo.
 
 ## Upgrading Pyrefly (And other changes that introduce new type errors)
 

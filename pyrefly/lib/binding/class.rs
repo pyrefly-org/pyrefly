@@ -29,6 +29,7 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::ExprDict;
 use ruff_python_ast::ExprList;
 use ruff_python_ast::ExprName;
+use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::ExprTuple;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Keyword;
@@ -82,6 +83,7 @@ use crate::binding::binding::KeyTParams;
 use crate::binding::binding::KeyVariance;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::MethodSelfKind;
+use crate::binding::binding::ThirdPartyClassInfo;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
 use crate::binding::bindings::InitializedInClass;
@@ -128,6 +130,21 @@ fn apply_adjacent_defaults(default_elts: &[Expr], n_members: usize, defaults: &m
     for (i, elt) in default_elts[start..].iter().enumerate() {
         defaults[n_members - n_defaults + i] = Some(elt.clone());
     }
+}
+
+/// The field names in a string such as `'x y'` or `'x, y'`, which functional enums and named
+/// tuples accept in place of a list of names.
+fn split_field_names(x: &ExprStringLiteral) -> Vec<(String, TextRange, Option<Expr>)> {
+    let s = x.value.to_str();
+    let names: Vec<&str> = if s.contains(',') {
+        s.split(',').map(str::trim).collect()
+    } else {
+        s.split_whitespace().collect()
+    };
+    names
+        .into_iter()
+        .map(|name| (name.to_owned(), x.range(), None))
+        .collect()
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -274,6 +291,21 @@ impl<'a> BindingsBuilder<'a> {
             })
             .map(Box::new);
         let mut pydantic_config_dict = PydanticConfigDict::default();
+        let pydantic_decorator_configs = x
+            .decorator_list
+            .iter()
+            .filter_map(|decorator| {
+                let call = decorator.expression.as_call_expr()?;
+                let config = call.arguments.find_keyword("config")?;
+                (!config.value.is_none_literal_expr()).then(|| {
+                    (
+                        decorator.range,
+                        self.extract_pydantic_config_dict(&config.value),
+                    )
+                })
+            })
+            .collect();
+        let mut dunder_pydantic_config = None;
         let doc_ranges = class_doc_ranges(&x);
         let body = mem::take(&mut x.body);
         let helper_initialized_attributes = constructor_helper_attributes(&body);
@@ -281,9 +313,10 @@ impl<'a> BindingsBuilder<'a> {
         let pydantic_before_validator_fields = self.extract_field_validator_fields(&body);
         let mut attrs_decorators = AttrsDecoratorMethods::default();
         collect_attrs_decorator_methods(&body, &mut attrs_decorators);
-        // This uses the full statement range; see `ShapeDeclarations::enclosing_class`.
-        self.shape_declarations
-            .push_class(x.range, class_indices.class_idx);
+        // The class's row covers its whole statement, so shape declarations resolve in its
+        // decorators and bases (see `ShapeDeclarations::enclosing`).
+        self.scopes
+            .reserve_class_row(x.range, class_indices.class_idx);
         self.record_shape_declaration(
             &x.decorator_list,
             &x.name,
@@ -306,7 +339,7 @@ impl<'a> BindingsBuilder<'a> {
         // annotation scope, where the type parameters are bound.
         let is_generic = x.type_params.is_some();
         if is_generic {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes.push_annotation(x.range, true);
         }
 
         if let Some(tp) = x.type_params.as_mut() {
@@ -323,8 +356,12 @@ impl<'a> BindingsBuilder<'a> {
         // use a type variable.
         let mut may_have_legacy_tparams = false;
         let bases_range = x.arguments.as_ref().map(|arguments| arguments.range);
-        let bases = x.bases().map(|base| {
-            let mut base = base.clone();
+        let (bases, mut keywords) = x
+            .arguments
+            .take()
+            .map(|args| (args.args, args.keywords))
+            .unwrap_or_default();
+        let bind_base = |mut base: Expr| {
             if self.shape_comments.annotations.contains_key(&base.range())
                 && !matches!(
                     self.base_class_of(base.clone(), BaseClassSite::ClassStatement),
@@ -413,7 +450,8 @@ impl<'a> BindingsBuilder<'a> {
                 );
             }
             base_class
-        });
+        };
+        let bases: Arc<[BaseClass]> = bases.into_iter().map(bind_base).collect();
 
         let mut has_protocol_base = false;
         for base in bases.iter() {
@@ -434,34 +472,28 @@ impl<'a> BindingsBuilder<'a> {
             }
         }
 
-        let mut keywords = Vec::new();
-        if let Some(args) = &mut x.arguments {
-            args.keywords.iter_mut().for_each(|keyword| {
-                if keyword
-                    .arg
-                    .as_ref()
-                    .is_some_and(|name| name.id == "extra_items")
-                {
-                    // TypedDict's `extra_items` keyword is a type expression.
-                    may_have_legacy_tparams = true;
-                    self.with_evaluated_types(|this| {
-                        this.ensure_type(&mut keyword.value, Evaluation::Eager)
-                    });
-                } else {
-                    self.ensure_expr(&mut keyword.value, class_object.usage());
-                }
-                keywords.push(keyword.clone());
-            });
+        for keyword in &mut keywords {
+            if keyword
+                .arg
+                .as_ref()
+                .is_some_and(|name| name.id == "extra_items")
+            {
+                // TypedDict's `extra_items` keyword is a type expression.
+                may_have_legacy_tparams = true;
+                self.with_evaluated_types(|this| {
+                    this.ensure_type(&mut keyword.value, Evaluation::Eager)
+                });
+            } else {
+                self.ensure_expr(&mut keyword.value, class_object.usage());
+            }
         }
         // Once its bases and keywords are evaluated, a class statement runs its body and calls its
         // metaclass, either of which may raise before the class's name is bound. The body runs in
         // the state here, since it stores its names in a namespace of its own.
         self.scopes.raise_point(Op::MetaclassCall);
         if !is_generic {
-            self.scopes.push(Scope::annotation(x.range));
+            self.scopes.push_annotation(x.range, false);
         }
-        let bases: Arc<[BaseClass]> = Arc::from(bases.into_boxed_slice());
-
         self.insert_binding_idx(
             class_indices.base_type_idx,
             BindingClassBaseType {
@@ -512,7 +544,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_body_scope(&body, Some(class_indices.class_idx), legacy_tparams);
         let django_queryset_only = collect_django_queryset_only(&body);
-        self.init_static_scope(&body, false);
+        self.init_static_scope(&body, None);
         self.stmts(
             body,
             &NestingContext::class(
@@ -522,8 +554,11 @@ impl<'a> BindingsBuilder<'a> {
             ),
         );
         self.finish_classmethod_receivers();
-        let (mut field_definitions, nn_module_registrations, redefinitions) =
+        let (mut field_definitions, nn_module_registrations, redefinitions, captured_writes) =
             self.scopes.finish_class_and_get_field_definitions();
+        if !captured_writes.is_empty() {
+            self.define_class_captured_writes(captured_writes, x.range);
+        }
         for name in helper_initialized_attributes {
             if let Some((
                 ClassFieldDefinition::DeclaredByAnnotation {
@@ -570,7 +605,13 @@ impl<'a> BindingsBuilder<'a> {
             if let ClassFieldDefinition::AssignedInBody { value, .. } = &definition
                 && let ExprOrBinding::Expr(e) = value.as_ref()
             {
-                self.extract_pydantic_config_dict(e, &name, &mut pydantic_config_dict);
+                match name.as_str() {
+                    "model_config" => pydantic_config_dict = self.extract_pydantic_config_dict(e),
+                    "__pydantic_config__" => {
+                        dunder_pydantic_config = Some(self.extract_pydantic_config_dict(e));
+                    }
+                    _ => {}
+                }
             }
             let is_django_relation_candidate = django_field_info.relation_fields.contains(&name);
             let (is_initialized_on_class, is_annotated, is_defined_in_class_body) =
@@ -756,18 +797,23 @@ impl<'a> BindingsBuilder<'a> {
                 class_idx: class_indices.class_idx,
             },
         );
+        let third_party = ThirdPartyClassInfo {
+            pydantic_config_dict,
+            pydantic_decorator_configs,
+            dunder_pydantic_config,
+            pydantic_before_validator_fields: pydantic_before_validator_fields.into_boxed_slice(),
+            django_field_info,
+        };
         self.insert_binding_idx(
             class_indices.metadata_idx,
             BindingClassMetadata {
                 class_idx: class_indices.class_idx,
                 bases,
-                keywords: keywords.into_boxed_slice(),
+                keywords: keywords.into(),
                 decorators: decorators.into_boxed_slice(),
                 is_new_type: false,
-                pydantic_config_dict,
-                pydantic_before_validator_fields: pydantic_before_validator_fields
-                    .into_boxed_slice(),
-                django_field_info: Box::new(django_field_info),
+                third_party: (third_party != ThirdPartyClassInfo::default())
+                    .then(|| Box::new(third_party)),
             },
         );
         self.insert_binding_idx(
@@ -786,13 +832,15 @@ impl<'a> BindingsBuilder<'a> {
         for (i, stmt) in body.iter().enumerate() {
             if let Stmt::FunctionDef(func_def) = stmt {
                 let first_range = *first_function_ranges
-                    .entry(func_def.name.id.clone())
+                    .entry(&func_def.name.id)
                     .or_insert(func_def.name.range);
                 let doc_ranges = function_doc_ranges(func_def);
                 if !doc_ranges.is_empty() {
-                    field_docstrings.insert(func_def.name.range, doc_ranges.clone());
                     // Class field metadata points at the first declaration in an overload chain,
                     // while its documentation belongs to the implementation.
+                    if first_range != func_def.name.range {
+                        field_docstrings.insert(func_def.name.range, doc_ranges.clone());
+                    }
                     field_docstrings.insert(first_range, doc_ranges);
                 }
                 // A field defined in a method is keyed by its first assignment there.
@@ -829,19 +877,7 @@ impl<'a> BindingsBuilder<'a> {
         let fields = match members {
             // namedtuple('Point', 'x y')
             // namedtuple('Point', 'x, y')
-            [Expr::StringLiteral(x)] => {
-                let s = x.value.to_str();
-                if s.contains(',') {
-                    s.split(',')
-                        .map(str::trim)
-                        .map(|s| (s.to_owned(), x.range(), None))
-                        .collect()
-                } else {
-                    s.split_whitespace()
-                        .map(|s| (s.to_owned(), x.range(), None))
-                        .collect()
-                }
-            }
+            [Expr::StringLiteral(x)] => split_field_names(x),
             // namedtuple('Point', []), namedtuple('Point', ())
             [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                 if elts.is_empty() =>
@@ -879,17 +915,9 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 fields
             }
-            // namedtuple('Point', ['x', 'y']) or namedtuple('Point', [X, Y]) with Final variables
-            [Expr::List(ExprList { elts, .. })]
-                if matches!(
-                    elts.as_slice(),
-                    [Expr::StringLiteral(_) | Expr::Name(_), ..]
-                ) =>
-            {
-                self.extract_string_literals(elts, true)
-            }
-            // namedtuple('Point', ('x', 'y')) or namedtuple('Point', (X, Y)) with Final variables
-            [Expr::Tuple(ExprTuple { elts, .. })]
+            // namedtuple('Point', ['x', 'y']), namedtuple('Point', ('x', 'y')), or the same with
+            // Final variables
+            [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                 if matches!(
                     elts.as_slice(),
                     [Expr::StringLiteral(_) | Expr::Name(_), ..]
@@ -916,30 +944,20 @@ impl<'a> BindingsBuilder<'a> {
     /// Parse fields for `typing.NamedTuple`: list/tuple of (name, type) pairs.
     /// `members` is a slice of the positional arguments after the name string.
     /// `error_range` is used for the fallback error.
-    ///
-    /// Returns a tuple of (fields, has_dynamic_fields) where has_dynamic_fields is true
-    /// if the fields couldn't be statically resolved.
     fn parse_typing_namedtuple_fields(
         &mut self,
         members: &mut [Expr],
         error_range: TextRange,
-    ) -> (Vec<(String, TextRange, Option<Expr>)>, bool) {
-        let mut has_dynamic_fields = false;
-        let fields = match members {
+    ) -> Vec<(String, TextRange, Option<Expr>)> {
+        match members {
             // NamedTuple('Point', []), NamedTuple('Point', ())
             [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                 if elts.is_empty() =>
             {
                 Vec::new()
             }
-            // NamedTuple('Point', [('x', int), ('y', int)])
-            [Expr::List(ExprList { elts, .. })]
-                if matches!(elts.as_slice(), [Expr::Tuple(_), ..]) =>
-            {
-                self.decompose_key_value_pairs(elts, true)
-            }
-            // NamedTuple('Point', (('x', int), ('y', int)))
-            [Expr::Tuple(ExprTuple { elts, .. })]
+            // NamedTuple('Point', [('x', int), ('y', int)]), NamedTuple('Point', (('x', int),))
+            [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                 if matches!(elts.as_slice(), [Expr::Tuple(_), ..]) =>
             {
                 self.decompose_key_value_pairs(elts, true)
@@ -953,11 +971,9 @@ impl<'a> BindingsBuilder<'a> {
                 for member in members.iter_mut() {
                     self.bind_unread_argument(member);
                 }
-                has_dynamic_fields = true;
                 Vec::new()
             }
-        };
-        (fields, has_dynamic_fields)
+        }
     }
 
     /// `ensure_unmatched` binds the items this does not read a name out of, for
@@ -1241,9 +1257,7 @@ impl<'a> BindingsBuilder<'a> {
                 keywords,
                 decorators: Box::new([]),
                 is_new_type,
-                pydantic_config_dict: PydanticConfigDict::default(),
-                pydantic_before_validator_fields: Box::default(),
-                django_field_info: Box::default(),
+                third_party: None,
             },
         );
         self.insert_binding_idx(
@@ -1355,19 +1369,7 @@ impl<'a> BindingsBuilder<'a> {
             match members {
                 // Enum('Color', 'RED, GREEN, BLUE')
                 // Enum('Color', 'RED GREEN BLUE')
-                [Expr::StringLiteral(x)] => {
-                    let s = x.value.to_str();
-                    if s.contains(',') {
-                        s.split(',')
-                            .map(str::trim)
-                            .map(|s| (s.to_owned(), x.range(), None))
-                            .collect()
-                    } else {
-                        s.split_whitespace()
-                            .map(|s| (s.to_owned(), x.range(), None))
-                            .collect()
-                    }
-                }
+                [Expr::StringLiteral(x)] => split_field_names(x),
                 // Enum('Color', 'RED', 'GREEN', 'BLUE')
                 [Expr::StringLiteral(_), ..] => self.extract_string_literals(members, false),
                 // Enum('Color', []), Enum('Color', ())
@@ -1375,26 +1377,14 @@ impl<'a> BindingsBuilder<'a> {
                     Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. }),
                     ..,
                 ] if elts.is_empty() => Vec::new(),
-                // Enum('Color', ['RED', 'GREEN', 'BLUE'])
-                [Expr::List(ExprList { elts, .. })]
+                // Enum('Color', ['RED', 'GREEN', 'BLUE']), Enum('Color', ('RED', 'GREEN', 'BLUE'))
+                [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                     if matches!(elts.as_slice(), [Expr::StringLiteral(_), ..]) =>
                 {
                     self.extract_string_literals(elts, false)
                 }
-                // Enum('Color', ('RED', 'GREEN', 'BLUE'))
-                [Expr::Tuple(ExprTuple { elts, .. })]
-                    if matches!(elts.as_slice(), [Expr::StringLiteral(_), ..]) =>
-                {
-                    self.extract_string_literals(elts, false)
-                }
-                // Enum('Color', [('RED', 1), ('GREEN', 2), ('BLUE', 3)])
-                [Expr::List(ExprList { elts, .. })]
-                    if matches!(elts.as_slice(), [Expr::Tuple(_), ..]) =>
-                {
-                    self.decompose_key_value_pairs(elts, false)
-                }
-                // Enum('Color', (('RED', 1), ('GREEN', 2), ('BLUE', 3)))
-                [Expr::Tuple(ExprTuple { elts, .. })]
+                // Enum('Color', [('RED', 1), ('GREEN', 2)]), Enum('Color', (('RED', 1), ('GREEN', 2)))
+                [Expr::List(ExprList { elts, .. }) | Expr::Tuple(ExprTuple { elts, .. })]
                     if matches!(elts.as_slice(), [Expr::Tuple(_), ..]) =>
                 {
                     self.decompose_key_value_pairs(elts, false)
@@ -1582,8 +1572,7 @@ impl<'a> BindingsBuilder<'a> {
             self.anon_class_object_and_indices(&class_name)
         };
         self.ensure_expr(func, class_object.usage());
-        let (parsed_fields, _has_dynamic) =
-            self.parse_typing_namedtuple_fields(members, class_name.range);
+        let parsed_fields = self.parse_typing_namedtuple_fields(members, class_name.range);
         let n_members = parsed_fields.len();
         let mut defaults: Vec<Option<Expr>> = vec![None; n_members];
         if let Some(mut default_elts) = adjacent_defaults {

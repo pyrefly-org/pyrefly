@@ -1692,7 +1692,7 @@ token-type: method
 fn exception_handler_name_test() {
     let code = r#"
 try:
-    pass
+    {}[0]
 except Exception as e:
     e
 "#;
@@ -6353,7 +6353,7 @@ fn rebinding_target_declaration_test() {
     let code = r#"
 f = None
 with open("x") as f: ...
-try: ...
+try: {}[0]
 except Exception as f: ...
 match 1:
     case f: ...
@@ -6474,4 +6474,73 @@ fn test_lambda_parameter_read_is_parameter() {
         .map(|(_, _, _, token_type)| token_type)
         .collect();
     assert_eq!(tokens, ["parameter", "parameter"]);
+}
+
+// The names in a lambda's defaults get their tokens, as in any other expression.
+#[test]
+fn lambda_default_test() {
+    let code = r#"
+foo = 1
+f = lambda p=foo: p
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 0, length: 3, text: foo
+token-type: variable, token-modifiers: [declaration]
+
+line: 2, column: 0, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 2, column: 11, length: 1, text: p
+token-type: parameter, token-modifiers: [declaration]
+
+line: 2, column: 13, length: 3, text: foo
+token-type: variable
+
+line: 2, column: 18, length: 1, text: p
+token-type: parameter
+"#,
+    );
+}
+
+// Narrowing in the annotations of a function without type parameters writes to its annotation
+// scope, which has no row in the scope table; a parameter rebound in the body is still a
+// redefinition.
+#[test]
+fn redefinition_in_function_without_type_params_test() {
+    let code = r#"
+def foo(x: int or str, y: int if True else str) -> None:  # pyrefly: ignore
+    x = 1
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 4, length: 3, text: foo
+token-type: function, token-modifiers: [declaration, definition]
+
+line: 1, column: 8, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 1, column: 11, length: 3, text: int
+token-type: class, token-modifiers: [builtin, defaultLibrary]
+
+line: 1, column: 18, length: 3, text: str
+token-type: class, token-modifiers: [builtin, defaultLibrary]
+
+line: 1, column: 23, length: 1, text: y
+token-type: parameter, token-modifiers: [declaration]
+
+line: 1, column: 26, length: 3, text: int
+token-type: class, token-modifiers: [builtin, defaultLibrary]
+
+line: 1, column: 43, length: 3, text: str
+token-type: class, token-modifiers: [builtin, defaultLibrary]
+
+line: 2, column: 4, length: 1, text: x
+token-type: parameter
+"#,
+    );
 }

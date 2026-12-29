@@ -662,7 +662,7 @@ To generate (or re-generate) the baseline file, run:
 pyrefly check --baseline="<path to baseline file>" --update-baseline
 ```
 
-See the [Error Suppressions docs](./error-suppressions.mdx#baseline-files-experimental) for
+See the [Error Suppressions docs](./error-suppressions.mdx#baseline-files) for
 more details on how baseline files work.
 
 - Type: path to a JSON file
@@ -1022,7 +1022,6 @@ Enables additional error codes on top of the default for stricter checking.
 The [`overlapping-overload`](./error-kinds.mdx#overlapping-overload) diagnostic is
 promoted from warning to error.
 
-- Sets [`strict-callable-subtyping`](#strict-callable-subtyping) `= true`
 - Enables or raises to errors: [`bad-descriptor-inheritance`](./error-kinds.mdx#bad-descriptor-inheritance), [`bad-override-descriptor`](./error-kinds.mdx#bad-override-descriptor), [`direct-abstract-base-instantiation`](./error-kinds.mdx#direct-abstract-base-instantiation), [`implicit-any`](./error-kinds.mdx#implicit-any) (covers every implicit-`Any` sub-kind), [`instance-var-assign`](./error-kinds.mdx#instance-var-assign), <Since version="1.6.0">[`invalid-variance-data-field`](./error-kinds.mdx#invalid-variance-data-field)</Since>, [`method-assign`](./error-kinds.mdx#method-assign), [`missing-override-decorator`](./error-kinds.mdx#missing-override-decorator), [`open-unpacking`](./error-kinds.mdx#open-unpacking), [`possibly-uninitialized-attribute`](./error-kinds.mdx#possibly-uninitialized-attribute), [`potential-bad-keyword-argument`](./error-kinds.mdx#potential-bad-keyword-argument), [`property-type-mismatch`](./error-kinds.mdx#property-type-mismatch), [`unused-ignore`](./error-kinds.mdx#unused-ignore)
 
 <Since version="1.1.0">
@@ -1036,7 +1035,6 @@ for more stability and an opt-in experience for new errors.
 
 Enables every error kind at `error` severity. Directives like `reveal-type` remain informational, and hints about inactive and unused code remain hints.
 
-- Sets [`strict-callable-subtyping`](#strict-callable-subtyping) `= true`
 - Enables every error kind at `error` severity
 
 </Since>
@@ -1104,9 +1102,9 @@ Specifies the Django settings module. Pyrefly reads its `AUTH_USER_MODEL` to typ
 django-settings-module = "myproject.settings"
 ```
 
-`AUTH_USER_MODEL = "accounts.User"` resolves to `accounts.models.User`. For nested
-apps, include the model module in `django-model-modules`. Custom `AppConfig.label`
-values and dynamically computed settings are not supported.
+For `AUTH_USER_MODEL = "accounts.User"`, Pyrefly checks matching `django-model-modules`
+entries before `accounts.models`. Pyrefly does not support custom `AppConfig.label`
+values or dynamic settings.
 
 - Type: module name
 - Default: unset
@@ -1118,9 +1116,8 @@ values and dynamically computed settings are not supported.
 
 ### `django-model-modules`
 
-Lists modules that declare Django models. Pyrefly uses these modules to discover reverse
-relationships whose source and target models are defined in different modules. Relationships
-between models in the same module are discovered automatically.
+Lists modules that declare Django models. Pyrefly uses them to resolve `"app_label.Model"`
+references and discover reverse relationships across modules. Local relationships need no configuration.
 
 ```toml
 django-model-modules = [
@@ -1129,10 +1126,10 @@ django-model-modules = [
 ]
 ```
 
-List every module that directly contains model definitions with `ForeignKey`, `OneToOneField`, or
-`ManyToManyField` relationships. Pyrefly loads only the listed modules when it needs cross-module
-reverse relationships; it does not scan all project or currently loaded modules.
-Pyrefly reports a configuration warning if a listed module cannot be resolved.
+List each module that defines models with `ForeignKey`, `OneToOneField`, or `ManyToManyField` fields.
+If another module refers to a model as `"app_label.Model"`, list the module that defines it.
+Pyrefly loads only listed modules for this lookup. It does not scan the project or loaded modules.
+Pyrefly warns if it cannot resolve a listed module.
 
 - Type: list of module names
 - Default: `[]`
@@ -1394,26 +1391,6 @@ class-decorator-behavior = "ignore"
 - Flag equivalent: `--class-decorator-behavior`
 
 </Since>
-
-### `strict-callable-subtyping`
-
-Controls whether Pyrefly enforces strict parameter compatibility when checking
-callable subtyping for signatures with `*args: Any, **kwargs: Any`.
-
-When set to `false` (the default), `*args: Any, **kwargs: Any` in a signature
-is treated as gradual, like `...` (ellipsis): it is compatible with any
-parameters, while the other parameters in the signature are still checked.
-This is a pragmatic default because many real-world stubs and decorators use
-`*args: Any, **kwargs: Any` as a wildcard signature.
-
-When set to `true`, parameter list compatibility is checked strictly even when
-`*args: Any, **kwargs: Any` is present.
-
-[Try it in the sandbox.](https://pyrefly.org/sandbox/?project=N4IgZglgNgpgziAXKOBDAdgEwEYHsAeAdAA4CeSIAxlKnHAAQCCiAOuvR-ZjGPWABRwYUMABp6AKlQAnAOZxxEiQGsA7jPkBKRPUJ621WgwBC-Rtrad6AYnoARHqgCuUAC71%2BYVFCHb66XHoYaWlcaXpAFAJ6DFJ6OAhZdFRXJ2kYeggGSlwAW2JkiGxYelUIVwALegADfik5OB1GdFJFFXV6xubNKstOWwBlV2kISnd%2BIacYP2DQ8Kia-B0IdFdurlx4f1x3VEpKGGIdqChouSccmBX6KEzXBgrk6tqNBqZm1rUXztI1zA24Xocbi8ARCETiRYZFZ%2BPSEECiEBkNJgKCkQiuXJQCi2AAKpGRqLiGBwBHo2XQkFkqQKuHQhDYAxg6XKrlcxAaAHoOUieKjCGFZBzLhy-pQ4BzyZTqa4ILSOXwwtEAG6oaCoIrpSUJaWy9i4Q66uD09BkCq0gC0SuC8Vp9AAvPQWCAAMyEACMACYnWw4EMRq5zZRvDQNea4E5sK5SMRlrJ7fQJjA2ABtGZhOAAXTYTnQEDyYVcMEw5swEDSowgVvjAHIEgE0tW2AEA2kAI5OMtF83KGCkc27fZ0GvtdCN9AgAC%2BCN2MqtADFoDAKGgsHgiGRJ0A)
-
-- Type: `bool`
-- Default: `false`
-- Flag equivalent: `--strict-callable-subtyping`
 
 <Since version="1.3.0">
 

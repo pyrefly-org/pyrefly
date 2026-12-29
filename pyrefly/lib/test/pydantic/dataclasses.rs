@@ -62,3 +62,171 @@ c = C()
 c._x = 1  # E: frozen
     "#,
 );
+
+pydantic_testcase!(
+    test_decorator_config,
+    r#"
+from typing import Callable, TypeVar
+from pydantic import ConfigDict, Field
+from pydantic.dataclasses import dataclass
+
+T = TypeVar("T")
+
+@dataclass(config=ConfigDict(strict=True))
+class Strict:
+    x: int
+Strict(x="1")  # E: Argument `Literal['1']` is not assignable to parameter `x` with type `int`
+
+@dataclass(config=ConfigDict(validate_by_name=True))
+class ByName:
+    x: int = Field(validation_alias="y")
+ByName(x=1)
+ByName(y=1)
+
+@dataclass(config=ConfigDict(frozen=True))
+class Frozen:
+    x: int
+Frozen(x=1).x = 2  # E: Cannot set field `x`
+
+def register(config: object) -> Callable[[T], T]: ...
+
+# Only the config passed to the pydantic decorator configures the class.
+@register(config=object())
+@dataclass(config=ConfigDict(frozen=True))
+class Registered:
+    x: int
+Registered(x=1).x = 2  # E: Cannot set field `x`
+    "#,
+);
+
+pydantic_testcase!(
+    test_dunder_pydantic_config,
+    r#"
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
+
+@dataclass
+class Strict:
+    __pydantic_config__ = ConfigDict(strict=True)
+    x: int
+Strict(x="1")  # E: Argument `Literal['1']` is not assignable to parameter `x` with type `int`
+
+# The decorator's `config` argument takes priority over `__pydantic_config__`.
+@dataclass(config=ConfigDict(strict=False))
+class Lax:
+    __pydantic_config__ = ConfigDict(strict=True)
+    x: int
+Lax(x="1")
+    "#,
+);
+
+pydantic_testcase!(
+    test_model_config_is_ignored,
+    r#"
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
+
+# Unlike a model, a pydantic dataclass does not read `model_config`.
+@dataclass
+class A:
+    model_config = ConfigDict(strict=True)
+    x: int
+A(x="1")
+    "#,
+);
+
+pydantic_testcase!(
+    test_inherited_config,
+    r#"
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
+
+@dataclass(config=ConfigDict(strict=True))
+class Parent:
+    x: int
+
+@dataclass
+class Child(Parent):
+    y: int = 0
+Child(x="1")  # E: Argument `Literal['1']` is not assignable to parameter `x` with type `int`
+
+# A subclass's own config replaces the inherited one as a whole.
+@dataclass(config=ConfigDict(validate_by_name=True))
+class LaxChild(Parent):
+    y: int = 0
+LaxChild(x="1")
+
+@dataclass(config=ConfigDict(frozen=True))
+class FrozenParent:
+    x: int
+
+# The inherited config makes this subclass frozen too.
+@dataclass
+class FrozenByConfig(FrozenParent):
+    y: int = 0
+FrozenByConfig(x=1).y = 1  # E: Cannot set field `y`
+
+# The decorator's `frozen` argument takes priority over the config.
+@dataclass(frozen=False)
+class NotFrozen(FrozenParent):  # E: Cannot inherit non-frozen dataclass `NotFrozen` from frozen dataclass `FrozenParent`
+    y: int = 0
+    "#,
+);
+
+pydantic_testcase!(
+    test_frozen_inheritance,
+    r#"
+from pydantic.dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Frozen:
+    x: int
+
+# Like a standard dataclass, this raises a `TypeError` at runtime.
+@dataclass
+class NotFrozen(Frozen):  # E: Cannot inherit non-frozen dataclass `NotFrozen` from frozen dataclass `Frozen`
+    y: int
+NotFrozen(x=1, y=1).x = 2  # E: Cannot set field `x`
+
+@dataclass
+class Base:
+    x: int
+
+@dataclass(frozen=True)
+class FrozenChild(Base):  # E: Cannot inherit frozen dataclass `FrozenChild` from non-frozen dataclass `Base`
+    y: int
+    "#,
+);
+
+pydantic_testcase!(
+    test_field_frozen_is_ignored,
+    r#"
+from pydantic import Field
+from pydantic.dataclasses import dataclass
+
+# Unlike on a model, `Field(frozen=True)` has no effect on a pydantic dataclass.
+@dataclass
+class A:
+    x: int = Field(default=0, frozen=True)
+A().x = 1
+    "#,
+);
+
+pydantic_testcase!(
+    test_stdlib_dataclass_subclass,
+    r#"
+import dataclasses
+from pydantic import Field
+from pydantic.dataclasses import dataclass
+
+@dataclass
+class A:
+    x: int = Field(gt=1)
+
+# The standard decorator gives `B` the standard `__init__`, which does not validate.
+@dataclasses.dataclass
+class B(A):
+    y: int = 0
+B(x=0)
+    "#,
+);

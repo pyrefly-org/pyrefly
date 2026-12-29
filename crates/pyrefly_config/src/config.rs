@@ -1534,6 +1534,37 @@ impl ConfigFile {
         self.resolved(path).errors.dupe()
     }
 
+    /// Whether `kind` can be enabled for some file this config applies to. Settings resolve
+    /// per file from the root config, sub-configs, build-system target configs and the presets
+    /// they choose, so `kind` can be enabled only by its default severity or by one of their
+    /// error maps. Answering per config avoids resolving every file's settings.
+    pub fn can_report(&self, kind: ErrorKind) -> bool {
+        let target_configs = self
+            .source_db
+            .as_ref()
+            .and_then(|source_db| source_db.as_live_source_database())
+            .map_or_else(Vec::new, |source_db| source_db.get_config_names())
+            .iter()
+            .filter_map(|name| self.target_config(name))
+            .collect::<Vec<_>>();
+        kind.default_severity().is_enabled()
+            || once(&self.root)
+                .chain(
+                    self.sub_configs
+                        .iter()
+                        .map(|sub_config| &sub_config.settings),
+                )
+                .chain(target_configs.iter().map(|config| &**config))
+                .any(|layer| {
+                    let preset_errors = layer.preset.and_then(|preset| preset.apply().errors);
+                    layer
+                        .errors
+                        .iter()
+                        .chain(&preset_errors)
+                        .any(|errors| errors.can_enable(kind))
+                })
+    }
+
     pub fn replace_imports_with_any(&self, path: Option<&ModulePath>, module: ModuleName) -> bool {
         self.module_matches_config(path, module, ConfigBase::get_replace_imports_with_any)
     }
@@ -1602,13 +1633,6 @@ impl ConfigFile {
         self.resolved(path)
             .settings
             .infer_with_first_use
-            .expect(RESOLVED_SETTING)
-    }
-
-    pub fn strict_callable_subtyping(&self, path: &ModulePath) -> bool {
-        self.resolved(path)
-            .settings
-            .strict_callable_subtyping
             .expect(RESOLVED_SETTING)
     }
 
@@ -3042,6 +3066,15 @@ mod tests {
         fn get_default_config_name(&self) -> Option<ConfigName> {
             self.default_config_name.dupe()
         }
+
+        fn get_config_names(&self) -> Vec<ConfigName> {
+            match &self.reloaded_configs {
+                Some(reloaded) if self.reloaded.load(Ordering::Relaxed) => reloaded.keys(),
+                _ => self.configs.keys(),
+            }
+            .cloned()
+            .collect()
+        }
     }
 
     #[test]
@@ -3264,7 +3297,6 @@ mod tests {
              ignore-missing-imports = []
              ignore-errors-in-generated-code = false
              infer-with-first-use = false
-             strict-callable-subtyping = false
              [sub-config.errors]
              assert-type = false
              invalid-yield = false
@@ -3335,7 +3367,6 @@ mod tests {
                     ignore_errors_in_generated_code: Some(true),
                     infer_with_first_use: None,
                     pytorch_efficiency_lints: None,
-                    strict_callable_subtyping: None,
                     strict_partial_subtyping: None,
                     replace_imports_with_any: Some(vec![ModuleWildcard::new("fibonacci").unwrap()]),
                     ignore_missing_imports: Some(vec![ModuleWildcard::new("sprout").unwrap()]),
@@ -3372,7 +3403,6 @@ mod tests {
                         ignore_errors_in_generated_code: Some(false),
                         infer_with_first_use: Some(false),
                         pytorch_efficiency_lints: None,
-                        strict_callable_subtyping: Some(false),
                         strict_partial_subtyping: None,
                         replace_imports_with_any: Some(Vec::new()),
                         ignore_missing_imports: Some(Vec::new()),
@@ -4283,7 +4313,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),
@@ -4346,6 +4375,79 @@ output-format = "omit-errors"
     }
 
     #[test]
+    fn test_can_report() {
+        let enable_import_cycle = || {
+            Some(ErrorDisplayConfig::new(HashMap::from([(
+                ErrorKind::ImportCycle,
+                Severity::Error,
+            )])))
+        };
+        let config_name: ConfigName = serde_json::from_str("\"target\"").unwrap();
+        let configs = [
+            (ConfigFile::default(), false),
+            (
+                ConfigFile {
+                    root: ConfigBase {
+                        errors: Some(ErrorDisplayConfig::new(HashMap::from([(
+                            ErrorKind::ImportCycle,
+                            Severity::Ignore,
+                        )]))),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ConfigFile {
+                    root: ConfigBase {
+                        errors: enable_import_cycle(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ConfigFile {
+                    sub_configs: vec![SubConfig {
+                        matches: Glob::new("tests/**".to_owned()).unwrap().into(),
+                        settings: ConfigBase {
+                            errors: enable_import_cycle(),
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                ConfigFile {
+                    source_db: Some(ArcId::new(Box::new(TestSourceDatabase {
+                        configs: HashMap::from([(
+                            config_name,
+                            serde_json::json!({"errors": {"import-cycle": "error"}}),
+                        )]),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+                true,
+            ),
+        ];
+        for (index, (mut config, expected)) in configs.into_iter().enumerate() {
+            config.configure();
+            assert_eq!(
+                config.can_report(ErrorKind::ImportCycle),
+                expected,
+                "config {index}"
+            );
+        }
+        // A kind whose default severity is enabled can always be reported.
+        assert!(ConfigFile::default().can_report(ErrorKind::BadAssignment));
+    }
+
+    #[test]
     fn test_target_config_replaces_sub_configs() {
         let config_name: ConfigName = serde_json::from_str("\"target\"").unwrap();
         let mut config = ConfigFile {
@@ -4362,7 +4464,6 @@ output-format = "omit-errors"
                 check_unannotated_defs: Some(true),
                 infer_return_types: Some(InferReturnTypes::Checked),
                 infer_with_first_use: Some(true),
-                strict_callable_subtyping: Some(false),
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
@@ -4403,7 +4504,6 @@ output-format = "omit-errors"
         assert!(!config.check_unannotated_defs(&path));
         assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
         assert!(config.infer_with_first_use(&path));
-        assert!(!config.strict_callable_subtyping(&path));
 
         assert!(
             config.replace_imports_with_any(Some(&path), ModuleName::from_str("target.module"))
@@ -4454,7 +4554,7 @@ output-format = "omit-errors"
                 )]))),
                 check_unannotated_defs: Some(false),
                 infer_with_first_use: Some(true),
-                strict_callable_subtyping: Some(true),
+                strict_partial_subtyping: Some(true),
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
@@ -4489,11 +4589,11 @@ output-format = "omit-errors"
         assert!(config.check_unannotated_defs(&path));
         let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Warn);
-        // The default config sets these to `false` and `warn`. Neither it nor the
-        // sub-config applies, so they come from the root and the built-in default.
+        // The target omits strict-partial-subtyping and bad-return. They fall back to the
+        // root and built-in defaults, not the default config or matching sub-config.
+        assert!(config.strict_partial_subtyping(&path));
         assert!(config.infer_with_first_use(&path));
         assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Error);
-        assert!(config.strict_callable_subtyping(&path));
     }
 
     #[test]
@@ -5108,7 +5208,6 @@ output-format = "omit-errors"
             errors.severity(ErrorKind::UnannotatedReturn),
             Severity::Ignore
         );
-        assert!(config.strict_callable_subtyping(&path));
         assert!(config.strict_partial_subtyping(&path));
     }
 
@@ -5187,9 +5286,11 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let errors = config.errors(&test_path("foo.py"));
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::UnusedIgnore), Severity::Error);
         assert_eq!(errors.severity(ErrorKind::UnusedParameter), Severity::Hint);
+        assert!(config.strict_partial_subtyping(&path));
     }
 
     #[test]
@@ -6261,7 +6362,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),
@@ -6308,7 +6408,6 @@ output-format = "omit-errors"
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
                 pytorch_efficiency_lints: None,
-                strict_callable_subtyping: Some(false),
                 strict_partial_subtyping: Some(false),
                 extras: Default::default(),
                 permissive_ignores: Some(false),

@@ -7,6 +7,7 @@
 
 //! Tests of the `State` object.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,9 +20,11 @@ use std::time::Duration;
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_build::module_resolver::DirEntryCache;
+use pyrefly_build::source_db::ConfigName;
 use pyrefly_build::source_db::LiveSourceDatabase;
 use pyrefly_build::source_db::ModuleEnumerator;
 use pyrefly_build::source_db::SourceDatabase;
+use pyrefly_build::source_db::Target;
 use pyrefly_build::source_db::map_db::MapDatabase;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::ConfigSource;
@@ -40,14 +43,18 @@ use pyrefly_types::types::Type;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::events::CategorizedEvents;
+use pyrefly_util::interned_path::InternedPath;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::prelude::SliceExt;
+use pyrefly_util::telemetry::TelemetrySourceDbRebuildInstanceStats;
 use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
 use pyrefly_util::thread_pool::ThreadCount;
 use pyrefly_util::thread_pool::ThreadPool;
+use pyrefly_util::watch_pattern::WatchPattern;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
+use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use tempfile::TempDir;
 
@@ -68,6 +75,7 @@ use crate::module::typeshed::typeshed;
 use crate::state::load::FileContents;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
+use crate::state::module_timings::ModuleTimings;
 use crate::state::require::Require;
 use crate::state::require::RequireLevels;
 use crate::state::state::State;
@@ -358,6 +366,86 @@ fn test_overload_error_policy_config_reload() {
     enabled_state.commit_transaction(enabled, None);
 }
 
+/// A dependency's errors are not collected, so its overload sets are not checked for
+/// consistency until a request needs its errors, as opening the file in an editor does.
+#[test]
+fn test_overload_consistency_only_where_errors_are_collected() {
+    let root = TempDir::new().unwrap();
+    fs::write(
+        root.path().join(ConfigFile::PYREFLY_FILE_NAME),
+        "skip-interpreter-query = true\n",
+    )
+    .unwrap();
+    let overloads = "from typing import Any, overload\n\
+         @overload\ndef f(x: object) -> int: ...\n\
+         @overload\ndef f(x: int) -> str: ...\n\
+         def f(x: Any) -> Any: ...\n";
+    fs::write(root.path().join("lib.py"), overloads).unwrap();
+    let source_path = root.path().join("main.py");
+    fs::write(&source_path, format!("{overloads}from lib import f as g\n")).unwrap();
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::filesystem(source_path),
+        SysInfo::default(),
+    );
+    let overlap_count = |errors: Vec<Error>| {
+        errors
+            .iter()
+            .filter(|error| error.error_kind() == ErrorKind::OverlappingOverload)
+            .count()
+    };
+    let mut transaction = state.new_committable_transaction(Require::Exports, None);
+    transaction
+        .as_mut()
+        .run(&[handle.dupe()], Require::Errors, None);
+    let dependency = transaction
+        .as_mut()
+        .import_handle(&handle, ModuleName::from_str("lib"), None)
+        .finding()
+        .unwrap();
+    assert_eq!(
+        overlap_count(
+            transaction
+                .as_mut()
+                .get_errors([&handle])
+                .collect_display_errors()
+        ),
+        1
+    );
+    assert!(
+        !transaction
+            .as_mut()
+            .get_answers(&dependency)
+            .unwrap()
+            .overload_check_required(),
+        "a dependency whose errors are discarded must not run the check"
+    );
+    assert_eq!(
+        overlap_count(
+            transaction
+                .as_mut()
+                .get_errors([&dependency])
+                .collect_display_errors()
+        ),
+        0
+    );
+    transaction
+        .as_mut()
+        .run(&[dependency.dupe()], Require::Errors, None);
+    assert_eq!(
+        overlap_count(
+            transaction
+                .as_mut()
+                .get_errors([&dependency])
+                .collect_display_errors()
+        ),
+        1,
+        "requesting a dependency's errors must run the check"
+    );
+    state.commit_transaction(transaction, None);
+}
+
 #[test]
 fn test_ignored_overload_raw_diagnostics_reentry() {
     let root = TempDir::new().unwrap();
@@ -455,6 +543,220 @@ fn test_use_shape_comments_and_stubs_config_reload() {
             "only comment diagnostics should follow the compatibility setting: {errors:?}"
         );
         state.commit_transaction(transaction, None);
+    }
+}
+
+/// Settings that decide what the steps of a module compute: each with two values, the source of a
+/// module, and how many errors the module has with each value.
+const STEP_SETTINGS: [(&str, [(&str, usize); 2], &str); 5] = [
+    (
+        "check-unannotated-defs",
+        [("true", 1), ("false", 0)],
+        "def f():\n    x: int = ''\n",
+    ),
+    (
+        "infer-return-types",
+        [("\"checked\"", 1), ("\"never\"", 0)],
+        "def f(x: int):\n    return x\ny: str = f(1)\n",
+    ),
+    (
+        "infer-with-first-use",
+        [("true", 1), ("false", 0)],
+        "x = []\nx.append(1)\ny: list[str] = x\n",
+    ),
+    (
+        "treat-all-caps-as-final",
+        [("true", 1), ("false", 0)],
+        "FOO = 1\nFOO = 2\n",
+    ),
+    // An ignored error is not looked for, so the module has none to show once it is enabled.
+    (
+        "errors.overlapping-overload",
+        [("\"ignore\"", 0), ("\"error\"", 1)],
+        "from typing import overload\n\
+         @overload\n\
+         def f(x: int) -> int: ...\n\
+         @overload\n\
+         def f(x: int) -> int: ...\n\
+         def f(x: int) -> int:\n    return x\n",
+    ),
+];
+
+// A change of a setting rebuilds the modules that it applies to, though neither their sources nor
+// anything they import changes.
+#[test]
+fn test_step_settings_config_reload() {
+    for (setting, values, code) in STEP_SETTINGS {
+        let root = TempDir::new().unwrap();
+        let source_path = root.path().join("main.py");
+        fs::write(&source_path, code).unwrap();
+        let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+        let handle = Handle::new(
+            ModuleName::from_str("main"),
+            ModulePath::filesystem(source_path),
+            SysInfo::default(),
+        );
+        for (value, count) in values.into_iter().chain(values) {
+            fs::write(
+                root.path().join(ConfigFile::PYREFLY_FILE_NAME),
+                format!("skip-interpreter-query = true\n{setting} = {value}\n"),
+            )
+            .unwrap();
+            let mut transaction = state.new_committable_transaction(Require::Exports, None);
+            transaction.as_mut().invalidate_config();
+            transaction
+                .as_mut()
+                .run(&[handle.dupe()], Require::Errors, None);
+            let errors = transaction
+                .as_mut()
+                .get_errors([&handle])
+                .collect_display_errors();
+            assert_eq!(errors.len(), count, "{setting} = {value}: {errors:?}");
+            state.commit_transaction(transaction, None);
+        }
+    }
+}
+
+/// A build system whose target of each module `foo` has the config `foo`, the module's entry in
+/// `configs`.
+#[derive(Debug)]
+pub(crate) struct TargetConfigs {
+    pub(crate) modules: MapDatabase,
+    pub(crate) configs: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+}
+
+impl TargetConfigs {
+    fn name(path: &Path) -> Option<String> {
+        Some(path.file_stem()?.to_str()?.to_owned())
+    }
+}
+
+impl SourceDatabase for TargetConfigs {
+    fn may_contain_module(&self, module: ModuleName) -> bool {
+        self.modules.may_contain_module(module)
+    }
+
+    fn lookup(
+        &self,
+        module: ModuleName,
+        origin: Option<&Path>,
+        style: Option<ModuleStyle>,
+    ) -> Option<ModulePath> {
+        self.modules.lookup(module, origin, style)
+    }
+
+    fn handle_from_module_path(&self, module_path: &ModulePath) -> Option<Handle> {
+        self.modules.handle_from_module_path(module_path)
+    }
+
+    fn as_live_source_database(&self) -> Option<&dyn LiveSourceDatabase> {
+        Some(self)
+    }
+}
+
+impl LiveSourceDatabase for TargetConfigs {
+    fn query_source_db(
+        &self,
+        _: SmallSet<InternedPath>,
+        _: bool,
+    ) -> (anyhow::Result<bool>, TelemetrySourceDbRebuildInstanceStats) {
+        (Ok(true), TelemetrySourceDbRebuildInstanceStats::default())
+    }
+
+    fn get_paths_to_watch(&self) -> SmallSet<WatchPattern> {
+        SmallSet::new()
+    }
+
+    fn get_target(&self, _: Option<&Path>) -> Option<Target> {
+        Some(Target::from_string("//foo:bar".to_owned()))
+    }
+
+    fn get_generated_files(&self) -> SmallSet<InternedPath> {
+        SmallSet::new()
+    }
+
+    fn get_target_root(&self, _: Option<&Path>) -> Option<PathBuf> {
+        None
+    }
+
+    fn get_target_config_name(&self, origin: Option<&Path>) -> Option<ConfigName> {
+        serde_json::from_value(serde_json::Value::String(Self::name(origin?)?)).ok()
+    }
+
+    fn get_default_config_name(&self) -> Option<ConfigName> {
+        None
+    }
+
+    fn get_config(&self, name: &ConfigName) -> Option<serde_json::Value> {
+        self.configs.lock().get(&name.to_string()).cloned()
+    }
+
+    fn get_config_names(&self) -> Vec<ConfigName> {
+        self.configs
+            .lock()
+            .keys()
+            .filter_map(|name| serde_json::from_value(serde_json::Value::String(name.clone())).ok())
+            .collect()
+    }
+}
+
+// A reload of the build system can change the settings of a module without replacing its config.
+#[test]
+fn test_step_settings_build_system_reload() {
+    for (setting, values, code) in STEP_SETTINGS {
+        let target_config = |value: &str| {
+            let value: serde_json::Value = serde_json::from_str(value).unwrap();
+            let config = setting
+                .rsplit('.')
+                .fold(value, |value, key| serde_json::json!({key: value}));
+            HashMap::from([("main".to_owned(), config)])
+        };
+        let configs = Arc::new(Mutex::new(target_config(values[0].0)));
+        let mut config = ConfigFile::default();
+        config.python_environment.set_empty_to_default();
+        config.interpreters.skip_interpreter_query = true;
+        let sys_info = config.get_sys_info();
+        let mut modules = MapDatabase::new(sys_info.dupe());
+        let path = PathBuf::from("main.py");
+        let handle = Handle::new(
+            ModuleName::from_str("main"),
+            ModulePath::memory(path.clone()),
+            sys_info,
+        );
+        modules.insert(handle.module(), handle.path().dupe());
+        config.source_db = Some(ArcId::new(Box::new(TargetConfigs {
+            modules,
+            configs: configs.dupe(),
+        })));
+        config.configure();
+        let config = ArcId::new(config);
+        let state = State::new(ConfigFinder::new_constant(config.dupe()), TEST_THREAD_COUNT);
+        let mut memory = vec![(
+            path,
+            Some(Arc::new(FileContents::from_source(code.to_owned()))),
+        )];
+        for (value, count) in values.into_iter().chain(values) {
+            *configs.lock() = target_config(value);
+            ConfigFile::query_source_db(
+                &SmallMap::from_iter([(config.dupe(), SmallSet::new())]),
+                true,
+                None,
+            );
+            let mut transaction = state.new_committable_transaction(Require::Exports, None);
+            transaction.as_mut().set_memory(std::mem::take(&mut memory));
+            transaction
+                .as_mut()
+                .invalidate_find_for_configs(SmallSet::from_iter([config.dupe()]));
+            transaction
+                .as_mut()
+                .run(&[handle.dupe()], Require::Errors, None);
+            let errors = transaction
+                .as_mut()
+                .get_errors([&handle])
+                .collect_display_errors();
+            assert_eq!(errors.len(), count, "{setting} = {value}: {errors:?}");
+            state.commit_transaction(transaction, None);
+        }
     }
 }
 
@@ -811,6 +1113,114 @@ fn test_one_shot_transaction_rejects_export_changes() {
     transaction.run(&handles, Require::Errors, None);
 }
 
+/// The `(module, step)` rows of `timings`' report for the modules in `modules`.
+fn timing_rows(timings: &ModuleTimings, modules: &[&str]) -> Vec<(String, String)> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("timings.csv");
+    timings.report(&path).unwrap();
+    let mut rows = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let [module, step, _] = line.split(',').collect::<Vec<_>>()[..] else {
+                panic!("malformed row: {line}");
+            };
+            modules
+                .contains(&module)
+                .then(|| (module.to_owned(), step.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+fn memory_handle(env: &TestEnv, name: &str) -> Handle {
+    Handle::new(
+        ModuleName::from_str(name),
+        ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+        env.sys_info(),
+    )
+}
+
+/// The `(module, step)` rows of the timing report of checking `main`, for `main` and `foo`.
+fn report_timings_rows(main: &str, foo: &str) -> Vec<(String, String)> {
+    let mut env = TestEnv::new();
+    env.add("main", main);
+    env.add("foo", foo);
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_one_shot_transaction(Require::Exports);
+    transaction.set_memory(env.get_memory());
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "main")], Require::Errors, None);
+    timing_rows(&timings, &["main", "foo"])
+}
+
+fn rows(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.map(|(module, step)| ((*module).to_owned(), (*step).to_owned()))
+}
+
+/// https://github.com/pyrefly-org/pyrefly/issues/6039
+#[test]
+fn test_report_timings_of_dependency_importing_itself() {
+    assert_eq!(
+        report_timings_rows("import foo\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Load"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A key of a dependency that is solved on demand is timed as work of the dependency's
+/// Solutions step, although the dependency never runs that step.
+#[test]
+fn test_report_timings_of_key_solved_on_demand() {
+    assert_eq!(
+        report_timings_rows("import foo\nfoo.x\n", "import foo\nx = lambda: foo.x\n"),
+        rows(&[
+            ("foo", "Answers"),
+            ("foo", "Ast"),
+            ("foo", "Exports"),
+            ("foo", "Load"),
+            ("foo", "Solutions"),
+            ("main", "Answers"),
+            ("main", "Ast"),
+            ("main", "Exports"),
+            ("main", "Load"),
+            ("main", "Solutions"),
+        ])
+    );
+}
+
+/// A star import forces the wildcard calculation of the imported module, whose Exports step ran in
+/// an earlier transaction. That is timed as work of the imported module's Exports step.
+#[test]
+fn test_report_timings_of_exports_forced_later() {
+    let mut env = TestEnv::new();
+    env.add("main", "from foo import x\n");
+    env.add("star", "from foo import *\n");
+    env.add("foo", "x = 1\n");
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_committable_transaction(Require::Exports, None);
+    transaction.as_mut().set_memory(env.get_memory());
+    transaction
+        .as_mut()
+        .run(&[memory_handle(&env, "main")], Require::Errors, None);
+    state.commit_transaction(transaction, None);
+
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
+    transaction.run(&[memory_handle(&env, "star")], Require::Errors, None);
+    assert_eq!(timing_rows(&timings, &["foo"]), rows(&[("foo", "Exports")]));
+}
+
 #[test]
 fn test_ad_hoc_solve_does_not_persist_diagnostics() {
     let mut env = TestEnv::new();
@@ -920,6 +1330,32 @@ def g(n: int):
         .expect("lazily reached module should retain answers");
     // `A <: SupportsBar` is checked while the return types of `f` and `g` form a cycle. The
     // check reads no provisional answer from that cycle, so its result is cached.
+    assert_eq!(answers.solver().protocol_cache_len(), 1);
+}
+
+/// A recursive check assumes its own success while it runs. Once it is done, nothing is left to
+/// assume, so another query can reuse the result.
+#[test]
+fn test_recursive_protocol_check_is_cached() {
+    let mut env = TestEnv::new();
+    env.add(
+        "main",
+        r#"
+from __future__ import annotations
+from typing import Protocol
+class Foo(Protocol):
+    def foo(self) -> Foo: ...
+class A:
+    def foo(self) -> A: ...
+def takes(x: Foo) -> None: ...
+takes(A())
+"#,
+    );
+    let (state, handle) = env.to_state();
+    let answers = state
+        .transaction()
+        .get_answers(&handle("main"))
+        .expect("a checked module should retain its answers");
     assert_eq!(answers.solver().protocol_cache_len(), 1);
 }
 
@@ -3151,12 +3587,12 @@ fn test_environment_outside_any_config() {
     assert!(errors.is_empty(), "expected no errors, got {errors:?}");
 
     let app_dep = import_handle(&transaction, &main, "dep");
-    assert!(app_dep.importer_site_package_path().is_some());
+    assert!(app_dep.importer_environment().is_some());
     assert_eq!(
         import_handle(&transaction, &app_dep, "dep2"),
         import_handle(&transaction, &main, "dep2")
     );
-    assert_eq!(dep.importer_site_package_path(), None);
+    assert_eq!(dep.importer_environment(), None);
     assert_eq!(app_dep.path(), dep.path());
 }
 
@@ -3241,10 +3677,7 @@ fn test_library_all_errors_reported_once() {
             .filter(|handle| handle.path().as_path() == lib_path)
             .collect::<Vec<_>>();
         assert_eq!(lib_handles.len(), 1, "{lib_handles:?}");
-        assert_eq!(
-            lib_handles[0].importer_site_package_path().is_none(),
-            own_handle
-        );
+        assert_eq!(lib_handles[0].importer_environment().is_none(), own_handle);
         let errors = transaction
             .get_all_errors()
             .collect_display_errors()
@@ -3256,4 +3689,215 @@ fn test_library_all_errors_reported_once() {
     check(&transaction, false);
     transaction.run(&[mylib], Require::Errors, None);
     check(&transaction, true);
+}
+
+#[test]
+fn test_bundled_third_party_stub_uses_importer_environment() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+
+    for (app, env, field, field_type) in [
+        ("app_a", "env_a", "tag_a", "int"),
+        ("app_b", "env_b", "tag_b", "str"),
+    ] {
+        let app_dir = root.join(app);
+        let env_dir = root.join(env);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(env_dir.join("sklearn")).unwrap();
+        fs::create_dir_all(env_dir.join("numpy")).unwrap();
+        fs::create_dir_all(env_dir.join("docker/transport")).unwrap();
+        fs::create_dir_all(env_dir.join("requests")).unwrap();
+        fs::create_dir_all(env_dir.join("urllib3")).unwrap();
+
+        fs::write(
+            app_dir.join(ConfigFile::PYREFLY_FILE_NAME),
+            format!(
+                "python-version = '3.12'\nsite-packages-path = ['../{env}']\nskip-interpreter-query = true\n[errors]\nuntyped-import = false\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(env_dir.join("sklearn/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("sklearn/dummy.py"), "").unwrap();
+
+        fs::write(env_dir.join("numpy/py.typed"), "").unwrap();
+        fs::write(
+            env_dir.join("numpy/__init__.pyi"),
+            format!("class ndarray:\n    {field}: {field_type}\n"),
+        )
+        .unwrap();
+        fs::write(env_dir.join("numpy/random.pyi"), "class RandomState: ...\n").unwrap();
+
+        fs::write(env_dir.join("docker/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("docker/transport/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("docker/transport/basehttpadapter.py"), "").unwrap();
+
+        fs::write(env_dir.join("requests/__init__.py"), "").unwrap();
+        fs::write(env_dir.join("requests/adapters.py"), "").unwrap();
+
+        fs::write(env_dir.join("urllib3/py.typed"), "").unwrap();
+        fs::write(env_dir.join("urllib3/__init__.pyi"), "").unwrap();
+        fs::write(
+            env_dir.join("urllib3/connectionpool.pyi"),
+            format!("class HTTPConnectionPool:\n    {field}: {field_type}\n"),
+        )
+        .unwrap();
+
+        fs::write(
+            app_dir.join("main.py"),
+            format!(
+                "from typing import assert_type\n\
+                 from docker.transport.basehttpadapter import BaseHTTPAdapter\n\
+                 from numpy import ndarray\n\
+                 from sklearn.dummy import DummyClassifier\n\
+                 from urllib3.connectionpool import HTTPConnectionPool\n\
+                 \n\
+                 arr = DummyClassifier().predict(None)\n\
+                 assert_type(arr, ndarray)\n\
+                 assert_type(arr.{field}, {field_type})\n\
+                 \n\
+                 pool = BaseHTTPAdapter().get_connection_with_tls_context(None, None)\n\
+                 assert_type(pool, HTTPConnectionPool)\n\
+                 assert_type(pool.{field}, {field_type})\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let main_a =
+        handle_from_module_path(&state, ModulePath::filesystem(root.join("app_a/main.py")));
+    let main_b =
+        handle_from_module_path(&state, ModulePath::filesystem(root.join("app_b/main.py")));
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.run(&[main_a.dupe(), main_b.dupe()], Require::Everything, None);
+    let errors = transaction
+        .get_errors([&main_a, &main_b])
+        .collect_display_errors();
+    assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+}
+
+/// Two apps share a Python environment, and each has its own `numpy` in its `search-path`. A
+/// bundled third-party stub that they import still resolves `numpy` in the environment.
+///
+/// This is currently intentional. A stub takes the importer's site-package path, because that path
+/// describes the Python environment that both run in. A `search-path` belongs to the project whose
+/// config sets it, and does not apply to the modules that the project imports. Checking the
+/// project's directory or passing `--config` are options for using one config for every module.
+#[test]
+fn test_bundled_third_party_stub_ignores_importer_search_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let write_numpy = |dir: &str, field: &str| {
+        let numpy = root.join(dir).join("numpy");
+        fs::create_dir_all(&numpy).unwrap();
+        fs::write(numpy.join("py.typed"), "").unwrap();
+        fs::write(
+            numpy.join("__init__.pyi"),
+            format!("class ndarray:\n    {field}: int\n"),
+        )
+        .unwrap();
+        fs::write(numpy.join("random.pyi"), "class RandomState: ...\n").unwrap();
+    };
+    write_numpy("env", "installed");
+    fs::create_dir_all(root.join("env/sklearn")).unwrap();
+    fs::write(root.join("env/sklearn/__init__.py"), "").unwrap();
+    fs::write(root.join("env/sklearn/dummy.py"), "").unwrap();
+    for (app, field) in [("app_a", "tag_a"), ("app_b", "tag_b")] {
+        write_numpy(&format!("{app}/stubs"), field);
+        fs::write(
+            root.join(app).join(ConfigFile::PYREFLY_FILE_NAME),
+            "search-path = ['stubs']\nsite-packages-path = ['../env']\nskip-interpreter-query = true\n[errors]\nuntyped-import = false\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(app).join("main.py"),
+            format!(
+                "from typing import assert_type\n\
+                 from numpy import ndarray\n\
+                 from sklearn.dummy import DummyClassifier\n\
+                 arr = DummyClassifier().predict(None)\n\
+                 assert_type(arr, ndarray)\n\
+                 assert_type(arr.{field}, int)\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let state = State::new(default_config_finder(None), TEST_THREAD_COUNT);
+    let mains = ["app_a", "app_b"].map(|app| {
+        handle_from_module_path(
+            &state,
+            ModulePath::filesystem(root.join(app).join("main.py")),
+        )
+    });
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.run(&mains, Require::Everything, None);
+    for main in &mains {
+        let stub = import_handle(&transaction, main, "sklearn.dummy");
+        assert_ne!(
+            import_handle(&transaction, &stub, "numpy"),
+            import_handle(&transaction, main, "numpy")
+        );
+        let errors = transaction.get_errors([main]).collect_display_errors();
+        assert!(!errors.is_empty());
+    }
+}
+
+/// A notebook's cells can run separately, so an exit in one cell leaves the code of the next cells
+/// checked, with the names that the earlier cells bound. The defaults of a named tuple may be set in
+/// the cell after the one that defines it.
+#[test]
+fn test_notebook_exit_in_cell_leaves_later_cells_checked() {
+    let temp_dir = TempDir::new().unwrap();
+    let notebook_path = temp_dir.path().join("test.ipynb");
+    let cell = |source: &str| {
+        format!(
+            r#"{{"cell_type": "code", "execution_count": null, "metadata": {{}}, "outputs": [], "source": {}}}"#,
+            serde_json::to_string(source).unwrap()
+        )
+    };
+    let cells = [
+        cell("import sys\nx: int = 1\nraise ValueError()"),
+        cell("y: int = x\nz: int = \"bad\"\nsys.exit(1)"),
+        cell("w: int = \"also bad\"\nmissing"),
+        cell("from collections import namedtuple\nP = namedtuple(\"P\", [\"a\"])"),
+        cell("P.__new__.__defaults__ = (1,)\nP().b"),
+    ];
+    let notebook = format!(
+        r#"{{"cells": [{}], "metadata": {{}}, "nbformat": 4, "nbformat_minor": 4}}"#,
+        cells.join(", ")
+    );
+    fs::write(&notebook_path, notebook).unwrap();
+
+    let mut config = ConfigFile::default();
+    config.python_environment.set_empty_to_default();
+    config.configure();
+    let config = ArcId::new(config);
+    let sys_info = config.get_sys_info();
+    let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+    let handle = Handle::new(
+        ModuleName::from_str("test"),
+        ModulePath::filesystem(notebook_path),
+        sys_info,
+    );
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().run(&[handle.dupe()], Require::Errors, None);
+    state.commit_transaction(t, None);
+    let errors = state.transaction().get_errors([&handle]).collect_errors();
+    assert!(errors.hints.is_empty(), "no cell is labeled unreachable");
+    let errors = errors
+        .ordinary
+        .into_iter()
+        .map(|e| e.msg().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        vec![
+            "`Literal['bad']` is not assignable to `int`".to_owned(),
+            "`Literal['also bad']` is not assignable to `int`".to_owned(),
+            "Could not find name `missing`".to_owned(),
+            "Object of class `P` has no attribute `b`".to_owned(),
+        ]
+    );
 }

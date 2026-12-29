@@ -94,7 +94,7 @@ impl<'a, 'b> HintRef<'a, 'b> {
         hint.filter(|hint| {
             targs
                 .iter_paired()
-                .any(|(param, ty)| matches!(ty, Type::Quantified(q) if q.as_ref() == param))
+                .any(|(param, ty)| matches!(ty, Type::Quantified(q) if q == param))
                 || targs
                     .as_slice()
                     .iter()
@@ -335,13 +335,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// The type of `next(iter(x))` for `x: ty`. Matching structurally against the protocols that
+    /// typeshed uses for `iter` and `next` means that an overridden `__iter__` or `__next__` takes
+    /// precedence over a nominal `Iterable[T]` base. Nesting them keeps a single type variable, so
+    /// for a union, members that produce no element type (such as an empty tuple) contribute
+    /// nothing, as in `unwrap_iterable`.
+    ///
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
-    pub(crate) fn unwrap_iterator(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn unwrap_iteration(&self, ty: &Type) -> Option<Type> {
         let elem_ty = self.fresh_var();
-        let iterator_ty = self
+        let supports_next = self
             .heap
-            .mk_class_type(self.stdlib.iterator(elem_ty.to_type(self.heap)));
-        if self.is_subset_eq(ty, &iterator_ty) {
+            .mk_class_type(self.stdlib.supports_next(elem_ty.to_type(self.heap)));
+        let supports_iter = self
+            .heap
+            .mk_class_type(self.stdlib.supports_iter(supports_next));
+        if self.is_subset_eq(ty, &supports_iter) {
             Some(self.resolve_var(ty, elem_ty))
         } else {
             None
@@ -537,7 +546,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         elements.push(*unbounded_middle);
                     }
                     Type::Quantified(q) if q.is_type_var_tuple() => {
-                        elements.push(self.heap.mk_element_of_type_var_tuple((*q).clone()))
+                        elements.push(self.heap.mk_element_of_type_var_tuple(q.clone()))
                     }
                     _ => {
                         // We can't figure out the middle, fall back to `object`

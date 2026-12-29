@@ -1166,6 +1166,24 @@ fn insertion_test_implicit_import() {
             "def f(items: list[int]):\n    import foo\n    for _ in items:\n        print(foo.bar.x)\n        import foo\n",
             None,
         ),
+        (
+            &format!(
+                "import foo\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            ),
+            Some(&format!(
+                "import foo.bar\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            )),
+        ),
+        // The fix does not look past a join, however long the chain of narrows after it.
+        (
+            &format!(
+                "def f(flag: bool):\n    import foo\n    if flag:\n        assert foo is not None\n    else:\n        assert foo is not None\n{}    return foo.bar.x\n",
+                "    assert foo is not None\n".repeat(98)
+            ),
+            None,
+        ),
     ] {
         let env = || {
             let mut env = TestEnv::new();
@@ -7500,11 +7518,11 @@ def sink(values):
 
 #[test]
 fn inline_variable_preserves_exception_rebinding() {
-    let code = "value = 1\nprint(value)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+    let code = "value = 1\nprint(value)\n#     ^\ntry:\n    int()\nexcept ValueError as value:\n    print(value)\n";
     let updated =
         apply_first_inline_variable_action(code).expect("expected inline variable action");
     let expected =
-        "print(1)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+        "print(1)\n#     ^\ntry:\n    int()\nexcept ValueError as value:\n    print(value)\n";
     assert_eq!(expected, updated);
 }
 
@@ -8222,6 +8240,30 @@ fn pytest_fixture_annotation_import_binding_order() {
         code.replace("def item():", "def item() -> Foo:")
     );
     assert_eq!(actual, expected);
+}
+
+// The binder skips a suite that a static test rules out, so a fixture there has no inferred type.
+#[test]
+fn pytest_fixture_in_skipped_suite_has_no_annotation_action() {
+    let code = "import pytest\n\nif False:\n    class Foo:\n        @pytest.fixture\n        def item(self):\n            return 1\n";
+    let (handles, state) = mk_multi_file_state(
+        &[
+            ("main", code),
+            ("pytest", "def fixture(f):\n    return f\n"),
+        ],
+        Require::Everything,
+        false,
+    );
+    let cursor = TextSize::try_from(code.find("def item").unwrap()).unwrap();
+    let actions = state
+        .transaction()
+        .pytest_fixture_type_annotation_code_actions(
+            handles.get("main").unwrap(),
+            TextRange::empty(cursor),
+            ImportFormat::Absolute,
+        )
+        .unwrap_or_default();
+    assert!(actions.is_empty());
 }
 
 #[test]
@@ -9152,4 +9194,54 @@ def local():
             code.replace("item = make()", "item: int = make()"),
         )]
     );
+}
+
+// The call after an `if` that defines `foo` and an `else` that defines it again may call either
+// function. Change signature rewrites only the calls that go-to-definition takes to the function,
+// so removing a parameter of the second `foo` leaves the call, which goes to the first.
+#[test]
+fn change_signature_leaves_a_call_that_another_branch_may_serve() {
+    let code = r#"
+if bool():
+    def foo(a: int, unused: int) -> None: ...
+else:
+    def foo(b: int, unused: int) -> None: ...
+#                    ^
+foo(1, 2)
+"#;
+    let updated = apply_change_signature_action(code, "Remove parameter `unused`")
+        .expect("expected remove-parameter action");
+    let expected = r#"
+if bool():
+    def foo(a: int, unused: int) -> None: ...
+else:
+    def foo(b: int) -> None: ...
+#                    ^
+foo(1, 2)
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+// A call that either of two functions may serve gives each of them the type of its argument.
+#[test]
+fn infer_parameter_annotations_from_a_call_that_either_branch_may_serve() {
+    let code = "if bool():\n    def foo(a): ...\nelse:\n    def foo(b): ...\nfoo(1)\n";
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let argument = transaction
+        .get_type_trace(handle, find_nth_range(code, "1", 1))
+        .unwrap();
+    let annotations =
+        transaction.infer_parameter_annotations(handle, &mut state.cancellable_transaction());
+    let types: Vec<_> = annotations.into_iter().map(|a| a.ty).collect();
+    assert_eq!(types, [Some(argument.clone()), Some(argument)]);
+}
+
+// A variable that another branch assigns too has no single value to inline.
+#[test]
+fn inline_variable_rejects_a_variable_assigned_on_two_branches() {
+    let code = "if bool():\n    x = 1\n#   ^\nelse:\n    x = 2\nprint(x)\n";
+    assert_eq!(apply_first_inline_variable_action(code), None);
 }

@@ -24,6 +24,7 @@ use crate::type_ord::TypeOrdCtx;
 use crate::type_ord::cmp_union_members;
 use crate::type_var::Restriction;
 use crate::types::Type;
+use crate::types::UnionDisplay;
 
 /// Turn unions of unions into a flattened list for one union, and return the deduped list.
 ///
@@ -153,6 +154,17 @@ fn simplify_intersections(xs: &mut [Type], heap: &TypeHeap) {
     }
 }
 
+/// The alias of the named unions in `xs`, if they all name the same alias. A union displayed in
+/// terms of several aliases is not supported, to keep display simple.
+fn alias_display(xs: &[Type]) -> Option<UnionDisplay> {
+    let mut displays = xs.iter().filter_map(|x| match x {
+        Type::Union(u) => u.display(),
+        _ => None,
+    });
+    let first = displays.next()?;
+    displays.all(|d| d == first).then(|| first.clone())
+}
+
 /// After literal/enum squashing, a union with more than this many members is widened to
 /// `Any` to bound type complexity.
 static MAX_UNION_MEMBERS: usize = 4096;
@@ -164,6 +176,7 @@ fn unions_internal(
     enum_members: Option<&dyn Fn(&Class) -> Option<usize>>,
     heap: &TypeHeap,
 ) -> Type {
+    let display = alias_display(&xs);
     try_collapse(xs, heap).unwrap_or_else(|xs| {
         let ctx = &TypeOrdCtx::new(env);
         let mut res = flatten_and_dedup(xs, ctx, heap);
@@ -187,7 +200,8 @@ fn unions_internal(
             return heap.mk_any_implicit();
         }
         // `res` is collapsible again if `flatten_and_dedup` drops `xs` to 0 or 1 elements
-        try_collapse(res, heap).unwrap_or_else(|members| heap.mk_union(members))
+        try_collapse(res, heap)
+            .unwrap_or_else(|members| heap.mk_union_with_display(members, display))
     })
 }
 
@@ -544,7 +558,8 @@ fn collapse_quantifieds(
     let mut quantifieds_to_collapse = Vec::new();
     for (q, ts) in quantified_intersects {
         let extension_types;
-        let restrictions = match q.restriction(ctx.env()) {
+        let restriction = q.restriction(ctx.env());
+        let restrictions = match &*restriction {
             Restriction::Constraints(cs) => cs.iter().collect(),
             Restriction::Bound(Type::Union(u)) => u.members.iter().collect(),
             Restriction::Bound(b) => vec![b],
@@ -784,7 +799,7 @@ fn collect_unpacked_member(ty: &Type, heap: &TypeHeap, out: &mut Vec<Type>) {
             collect_tuple_elements(tuple, heap, out);
         }
         Type::Quantified(q) if q.is_type_var_tuple() => {
-            out.push(heap.mk_element_of_type_var_tuple((**q).clone()));
+            out.push(heap.mk_element_of_type_var_tuple(q.clone()));
         }
         other => {
             out.push(other.clone());
@@ -800,7 +815,6 @@ mod tests {
     use crate::class::ClassType;
     use crate::env::TypeEnv;
     use crate::heap::TypeHeap;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::quantified::AnchorIndex;
@@ -845,13 +859,7 @@ mod tests {
         for named in [false, true] {
             let members = (0..3).map(|i| LitInt::new(i).to_implicit_type()).collect();
             let alias = if named {
-                Type::Union(Box::new(Union {
-                    members,
-                    display_name: IdentityIgnored(Some((
-                        ModuleName::unknown(),
-                        Name::new_static("Alias"),
-                    ))),
-                }))
+                named_alias(members)
             } else {
                 heap.mk_union(members)
             };
@@ -867,6 +875,36 @@ mod tests {
                 assert_eq!(visits, 5 * depth + 1, "named={named}, depth={depth}");
             }
         }
+    }
+
+    fn named_alias(members: Vec<Type>) -> Type {
+        let mut alias = Union::new(members);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        Type::Union(Box::new(alias))
+    }
+
+    #[test]
+    fn test_union_alias_keeps_all_extra_members() {
+        let env = &TestTypeEnv::new();
+        let heap = TypeHeap::new();
+        let alias = named_alias((0..3).map(|i| LitInt::new(i).to_implicit_type()).collect());
+        let optional = unions(vec![alias.clone(), Type::None], env, &heap);
+        let extended = unions(vec![optional.clone(), Type::Ellipsis], env, &heap);
+        let Type::Union(extended) = extended else {
+            panic!("Expected a union");
+        };
+        let extras = extended.display().unwrap().extras(&extended.members);
+        assert_eq!(extras, Some(vec![&Type::Ellipsis, &Type::None]));
+
+        // Two values that use the same alias keep it.
+        let joined = unions(vec![optional, alias], env, &heap);
+        let Type::Union(joined) = joined else {
+            panic!("Expected a union");
+        };
+        assert_eq!(
+            joined.display().unwrap().extras(&joined.members),
+            Some(vec![&Type::None])
+        );
     }
 
     #[test]

@@ -8,7 +8,6 @@
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::keywords::ConverterMap;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
@@ -50,7 +49,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .collect();
         let mut union_type = self.unions(expanded_types);
         if let Type::Union(ref mut boxed_union) = union_type {
-            boxed_union.display_name = IdentityIgnored(Some((ModuleName::unknown(), display_name)));
+            boxed_union.set_alias(Some((ModuleName::unknown(), display_name)));
         }
         union_type
     }
@@ -251,10 +250,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if self.pydantic_type_has_custom_schema(ty)
                     || metadata.dataclass_metadata().is_some_and(|dataclass| {
                         dataclass.pydantic_validator_replaces_all_input()
-                            || dataclass
-                                .init_defaults
-                                .pydantic_validation_flags
-                                .may_validate_from_attributes()
+                            || dataclass.kind.pydantic().is_some_and(|pydantic| {
+                                pydantic.validation_flags.may_validate_from_attributes()
+                            })
                     })
                 {
                     return self.heap.mk_any_explicit();
@@ -265,17 +263,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     return self.expand_type_for_lax_mode(&self.heap.mk_class_type(base.clone()));
                 }
-                if metadata.is_pydantic_model()
-                    || metadata.dataclass_metadata().is_some_and(|dataclass| {
-                        matches!(
+                if metadata.dataclass_metadata().is_some_and(|dataclass| {
+                    dataclass.kind.is_pydantic()
+                        || matches!(
                             dataclass.kind,
                             DataclassKind::Dataclass {
                                 is_stdlib_dataclass: true,
                                 ..
                             }
                         )
-                    })
-                {
+                }) {
                     let mapping = self.heap.mk_class_type(self.stdlib.mapping(
                         self.heap.mk_class_type(self.stdlib.str().clone()),
                         self.heap.mk_any_explicit(),

@@ -155,7 +155,7 @@ assert_words!(BindingAnnotation, 11);
 assert_words!(BindingClass, 10);
 assert_words!(BindingTParams, 6);
 assert_words!(BindingClassBaseType, 3);
-assert_words!(BindingClassMetadata, 11);
+assert_words!(BindingClassMetadata, 8);
 assert_words!(BindingDjangoRelations, 2);
 assert_bytes!(BindingClassMro, 4);
 assert_bytes!(BindingClassChecks, 4);
@@ -929,6 +929,8 @@ pub(crate) enum Key {
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
+    /// A checked attribute write, independent of the other fields its receiver carries.
+    AttributeEffect(ShortIdentifier),
     /// I am a name on a path out of the `finally` body of the `try` statement at this location,
     /// which assigned some of its attributes or items: the path that reached the end of the
     /// statement, or the n-th that left it early.
@@ -973,6 +975,11 @@ pub(crate) enum Key {
     MatchSubject(TextRange),
     /// I am the result of joining several branches.
     Phi(Box<(Name, TextRange)>),
+    /// I am a checkpoint of a long chain of narrows and merges of a name, after the narrow with
+    /// this key and at its range (see `Binding::FlowCheckpoint`).
+    FlowCheckpoint(Box<(Idx<Key>, TextRange)>),
+    /// The assignments to a class slot when the read at the same join also sees a global.
+    ClassSlot(Box<(Name, TextRange)>),
     /// I am the result of narrowing a type. The two ranges are the range at which the operation is
     /// defined and the one at which it is used. For example, in:
     ///   if x is None:
@@ -1004,8 +1011,14 @@ pub(crate) enum Key {
     /// Whether a context manager of the `with` statement at this range may suppress an
     /// exception, which decides whether the code after it runs where its body raised.
     SuppressedException(TextRange),
-    /// A suppression-only query for a narrow view, separate from normal with completion.
-    SuppressionNarrow(TextRange),
+    /// Whether the end of the body of the `with` statement at this range reaches the code after
+    /// it, when the end may be dead: where the end is live, or where no context manager may
+    /// suppress an exception, so that the code after the statement is dead and keeps the end's
+    /// values.
+    WithEnd(TextRange),
+    /// Whether the code after the `with` statement at this range runs, when its body may end
+    /// dead: where a manager may suppress an exception or the end is live.
+    AfterWith(TextRange),
     /// The value, the second key, of a path that the join of the statement at this range takes
     /// only where the path's key, the first, is not `Never` (see `Binding::Gated`).
     Gated(Box<(Idx<Key>, Idx<Key>, TextRange)>),
@@ -1042,7 +1055,7 @@ impl Ranged for Key {
             Self::OverlayImport(x) => x.1,
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
-            Self::FacetAssign(x) => x.range(),
+            Self::FacetAssign(x) | Self::AttributeEffect(x) => x.range(),
             Self::FinallyFacets(x) => x.1,
             Self::LoopBackEdge(x) => x.1,
             Self::LoopUnset(x) => *x,
@@ -1051,6 +1064,7 @@ impl Ranged for Key {
             Self::ReturnType(x) => x.range(),
             Self::ComputedRead(x) => x.range(),
             Self::PromotedRead(x) => x.1,
+            Self::FlowCheckpoint(x) => x.1,
             Self::Anon(r) => *r,
             Self::InvalidTarget(r) => *r,
             Self::StmtExpr(r) => *r,
@@ -1058,7 +1072,7 @@ impl Ranged for Key {
             Self::ContextValue(r) => *r,
             Self::ContextExit(r) => *r,
             Self::MatchSubject(r) => *r,
-            Self::Phi(x) => x.1,
+            Self::Phi(x) | Self::ClassSlot(x) => x.1,
             Self::Narrow(x) => x.1,
             Self::Anywhere(x) => x.1,
             Self::SuperInstance(r) => *r,
@@ -1068,7 +1082,7 @@ impl Ranged for Key {
             Self::Delete(r) => *r,
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
-            Self::SuppressedException(r) | Self::SuppressionNarrow(r) => *r,
+            Self::SuppressedException(r) | Self::WithEnd(r) | Self::AfterWith(r) => *r,
             Self::Gated(x) => x.2,
             Self::FlowTermination(r) => *r,
             Self::LoopDeletion(x) => x.1,
@@ -1096,6 +1110,7 @@ impl DisplayWith<Module> for Key {
             Self::UpstreamExport(n) => write!(f, "Key::UpstreamExport({n})"),
             Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
+            Self::AttributeEffect(x) => write!(f, "Key::AttributeEffect({})", short(ctx, *x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
             Self::LoopUnset(x) => write!(f, "Key::LoopUnset({})", ctx.display(x)),
             Self::FinallyFacets(x) => {
@@ -1118,6 +1133,9 @@ impl DisplayWith<Module> for Key {
             Self::PromotedRead(x) => {
                 write!(f, "Key::PromotedRead({:?} {})", x.0, ctx.display(&x.1))
             }
+            Self::FlowCheckpoint(x) => {
+                write!(f, "Key::FlowCheckpoint({:?} {})", x.0, ctx.display(&x.1))
+            }
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
             Self::StmtExpr(r) => write!(f, "Key::StmtExpr({})", ctx.display(r)),
@@ -1126,6 +1144,7 @@ impl DisplayWith<Module> for Key {
             Self::ContextExit(r) => write!(f, "Key::ContextExit({})", ctx.display(r)),
             Self::MatchSubject(r) => write!(f, "Key::MatchSubject({})", ctx.display(r)),
             Self::Phi(x) => write!(f, "Key::Phi({} {})", x.0, ctx.display(&x.1)),
+            Self::ClassSlot(x) => write!(f, "Key::ClassSlot({} {})", x.0, ctx.display(&x.1)),
             Self::Narrow(x) => {
                 write!(
                     f,
@@ -1151,7 +1170,10 @@ impl DisplayWith<Module> for Key {
             Self::SuppressedException(r) => {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
             }
-            Self::SuppressionNarrow(r) => write!(f, "Key::SuppressionNarrow({})", ctx.display(r)),
+            Self::WithEnd(r) => {
+                write!(f, "Key::WithEnd({})", ctx.display(r))
+            }
+            Self::AfterWith(r) => write!(f, "Key::AfterWith({})", ctx.display(r)),
             Self::Gated(x) => write!(f, "Key::Gated({:?} {:?} {})", x.0, x.1, ctx.display(&x.2)),
             Self::FlowTermination(r) => write!(f, "Key::FlowTermination({})", ctx.display(r)),
             Self::LoopDeletion(x) => {
@@ -1209,8 +1231,8 @@ pub(crate) enum KeyExpect {
     ImplicitAliasCheck(TextRange),
     /// Validate an implementation's implicit return against its annotation.
     ValidateImplicitReturn(TextRange),
-    /// Check an overload implementation against its overloads.
-    OverloadImplementation(TextRange),
+    /// Check an overload set for consistency among its signatures and with its implementation.
+    OverloadConsistency(TextRange),
     /// Reachability of the code following a `with` whose body ended in a jump.
     GatedSuiteReachability(TextRange),
     /// Reachability of all suites in an `if`/`elif`/`else` chain.
@@ -1235,7 +1257,7 @@ impl Ranged for KeyExpect {
             | KeyExpect::ForwardRefUnion(range)
             | KeyExpect::ImplicitAliasCheck(range)
             | KeyExpect::ValidateImplicitReturn(range)
-            | KeyExpect::OverloadImplementation(range)
+            | KeyExpect::OverloadConsistency(range)
             | KeyExpect::GatedSuiteReachability(range)
             | KeyExpect::BranchSuiteReachability(range) => *range,
         }
@@ -1260,7 +1282,7 @@ impl DisplayWith<Module> for KeyExpect {
             KeyExpect::ForwardRefUnion(r) => ("ForwardRefUnion", r),
             KeyExpect::ImplicitAliasCheck(r) => ("ImplicitAliasCheck", r),
             KeyExpect::ValidateImplicitReturn(r) => ("ValidateImplicitReturn", r),
-            KeyExpect::OverloadImplementation(r) => ("OverloadImplementation", r),
+            KeyExpect::OverloadConsistency(r) => ("OverloadConsistency", r),
             KeyExpect::GatedSuiteReachability(r) => ("GatedSuiteReachability", r),
             KeyExpect::BranchSuiteReachability(r) => ("BranchSuiteReachability", r),
         };
@@ -1486,6 +1508,35 @@ pub(crate) struct MatchCaseNegations {
     pub(crate) declared_subject_idx: Idx<Key>,
 }
 
+/// A checkpoint of a long chain of narrows and merges of a name (see `Binding::FlowCheckpoint`).
+#[derive(Clone, Debug)]
+pub(crate) struct FlowCheckpoint {
+    /// The chain's newest narrow, whose answer the checkpoint has.
+    pub(crate) target: Idx<Key>,
+    /// The checkpoints that the paths back from `target` reach first.
+    pub(crate) previous: Box<[Idx<Key>]>,
+    /// How far the walk to the binding that a read starts from before narrowing gets from
+    /// `target` with the bindings that existed when the binder made the checkpoint (see
+    /// `Binding::before_narrowing_step`), which spares walking the chain on every read.
+    pub(crate) before_narrowing: Idx<Key>,
+}
+
+/// A class body's read of a name that the class binds, where the class may have left the name
+/// unset: the class's value, joined with the module's or the builtins' binding of the name, which
+/// the read finds where the class has not set it (`LOAD_NAME`). Where termination keys decide
+/// whether the paths that leave the name unset reach the read, the module's binding joins only if
+/// one of them does.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassFallback {
+    /// The class's value of the name.
+    pub(crate) class: Idx<Key>,
+    /// The module's or the builtins' binding of the name.
+    pub(crate) module: Idx<Key>,
+    /// The paths that leave the name unset in the class, where termination keys decide whether
+    /// they reach the read, or `None` where some of them do.
+    pub(crate) unset_nodes: Option<Box<[UnsetNodeId]>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum BindingExpect {
     /// An expression where we need to check for type errors, but don't need the result type.
@@ -1513,12 +1564,14 @@ pub(crate) enum BindingExpect {
         has_explicit_return: bool,
         diverges_without_exit: bool,
     },
-    /// Check that a function that follows `@overload` definitions is consistent with them, if it
-    /// is their implementation. This is separate from the function's binding so that the
-    /// overloaded type, which is all that callers see, doesn't depend on the implementation's
-    /// type, which includes its inferred return type.
-    OverloadImplementation {
-        implementation: Idx<KeyDecoratedFunction>,
+    /// If `function` ends an overload set, check the set's signatures against each other and, if
+    /// `function` is their implementation, against it. This is separate from the function's
+    /// binding so that the overloaded type, which is all that callers see, doesn't depend on the
+    /// implementation's type, which includes its inferred return type. It also keeps the checks
+    /// out of an exported answer, which several threads may compute at once, so that each set is
+    /// checked once.
+    OverloadConsistency {
+        function: Idx<KeyDecoratedFunction>,
         predecessor: Idx<Key>,
     },
     /// Expression used in a boolean context (`bool()`, `if`, or `while`)
@@ -1699,13 +1752,13 @@ impl DisplayWith<Bindings> for BindingExpect {
                 ctx.display(*annotation),
                 ctx.display(*implicit_return),
             ),
-            Self::OverloadImplementation {
-                implementation,
+            Self::OverloadConsistency {
+                function,
                 predecessor,
             } => write!(
                 f,
-                "OverloadImplementation({}, {})",
-                ctx.display(*implementation),
+                "OverloadConsistency({}, {})",
+                ctx.display(*function),
                 ctx.display(*predecessor),
             ),
             Self::PrivateAttributeAccess(expectation) => write!(
@@ -1926,11 +1979,36 @@ pub(crate) enum ReadKind {
     Computed,
 }
 
-/// The entry of a read in the read table: the key whose answer is the read's type.
+/// Whether a read's name is set where it is read, as the binder decided it for a read that
+/// checks it (see `InitializationStatus`). For `Deferred`, the read's
+/// `KeyExpect::UninitializedCheck` holds the paths on which it is unset, which the solver
+/// decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadInitialization {
+    NotChecked,
+    Set,
+    PossiblyUnset,
+    Unset,
+    Deferred,
+}
+
+/// The entry of a read in the read table: the key whose answer is the read's type, and whether
+/// its name is set there.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadEntry {
     pub(crate) target: Idx<Key>,
+    /// Promote the expression result even if the read itself needs a different
+    /// binding, e.g. a forward to the first use of a partial type.
+    pub(crate) promote: bool,
     pub(crate) kind: ReadKind,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The use-def queries have no consumer outside their tests yet."
+        )
+    )]
+    pub(crate) initialization: ReadInitialization,
 }
 
 impl DisplayWith<Bindings> for ReadEntry {
@@ -2670,6 +2748,8 @@ pub(crate) enum FirstUse {
 /// A phi node for a name defined above a loop that the loop may reassign.
 #[derive(Clone, Debug)]
 pub(crate) struct LoopPhi {
+    /// On a back edge consisting solely of direct attribute stores, the last write to each field.
+    pub(crate) effects: Option<Box<[(Name, Idx<Key>)]>>,
     /// The type from above the loop.
     pub(crate) prior: Idx<Key>,
     /// The value entering the loop, one of `branches`, which the solver starts from when the
@@ -2814,6 +2894,8 @@ pub(crate) struct TypeAliasRefBinding {
 /// Data for assigning to an attribute.
 #[derive(Clone, Debug)]
 pub(crate) struct AssignToAttribute {
+    /// When the write contributes independently to a loop head, share its check with the head.
+    pub(crate) effect: Option<Idx<Key>>,
     pub(crate) attr: ExprAttribute,
     pub(crate) value: Box<ExprOrBinding>,
     /// `Final` fields may be assigned inside `__init__`
@@ -2854,7 +2936,7 @@ pub(crate) enum GateCondition {
     /// A `with` whose body ended in a jump. Control continues past it only if one of these
     /// managers suppresses the exception that reached it, so the code after is dead when every
     /// one of them is known not to.
-    ManagerSuppresses { exits: Box<[Idx<Key>]> },
+    ManagerSuppresses { exits: ManagerExits },
     /// An expression statement. Control continues past it only if evaluating it returned, so
     /// the code after is dead when its type is `Never`.
     ExpressionReturns { result: Idx<Key> },
@@ -2864,17 +2946,52 @@ pub(crate) enum GateCondition {
     SomePathReturns { last_exprs: Box<[Box<[LastPath]>]> },
 }
 
-/// Data for the reachability of the code following a `with` statement whose body
-/// raised, or may have raised before executing a terminating jump.
+/// The `Key::ContextExit` of the context managers of a `with` statement that may suppress what a
+/// gate asks about, the first `len` of the statement's managers, outermost first. The gates of one
+/// statement share the list of its managers' exits.
+#[derive(Clone, Debug)]
+pub(crate) struct ManagerExits {
+    exits: Arc<[Idx<Key>]>,
+    len: usize,
+}
+
+impl ManagerExits {
+    pub(crate) fn new(exits: Box<[Idx<Key>]>) -> Self {
+        let len = exits.len();
+        Self {
+            exits: exits.into(),
+            len,
+        }
+    }
+
+    /// The exits of the first `len` of these managers.
+    pub(crate) fn prefix(&self, len: usize) -> Self {
+        debug_assert!(len <= self.len, "a prefix of the managers");
+        Self {
+            exits: self.exits.dupe(),
+            len,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Idx<Key>> + '_ {
+        self.exits[..self.len].iter().copied()
+    }
+}
+
+/// Whether the code after a `with` statement sees the states where its body may raise, or the end
+/// of its body. With `when_suppressed`, this solves to `Never` unless a manager may suppress an
+/// exception or `end` is live: the code after the statement runs. Without it, this solves to
+/// `Never` unless `end` is live or no manager may suppress an exception: the end's values reach
+/// the code after the statement, which is dead in the second case and keeps them.
 #[derive(Clone, Debug)]
 pub(crate) struct SuppressedException {
-    /// The `Key::ContextExit` of each `with` item, outermost first. Any one of them suppressing
-    /// the exception is enough for control flow to resume.
-    pub(crate) exits: Box<[Idx<Key>]>,
-    /// Set when the body did not syntactically terminate but ended in an expression
-    /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
-    /// only terminates if this solves to `Never`.
-    pub(crate) body: Option<Idx<Key>>,
+    /// The managers that may suppress the exception. Any one of them suppressing it is enough for
+    /// control flow to resume.
+    pub(crate) exits: ManagerExits,
+    pub(crate) when_suppressed: bool,
+    /// The termination key of the end of the statement's body, which is live unless it solves to
+    /// `Never`, or `None` where the end is dead.
+    pub(crate) end: Option<Idx<Key>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -3004,25 +3121,9 @@ pub(crate) enum Binding {
         TextRange,
         Option<Box<MultiTargetReceiver>>,
     ),
-    /// TypeVar or IntVar
-    TypeVar(
-        Box<(
-            Option<Idx<KeyAnnotation>>,
-            Identifier,
-            Box<ExprCall>,
-            QuantifiedKind,
-            TParamDecl,
-        )>,
-    ),
-    ParamSpec(
-        Box<(
-            Option<Idx<KeyAnnotation>>,
-            Identifier,
-            Box<ExprCall>,
-            TParamDecl,
-        )>,
-    ),
-    TypeVarTuple(
+    /// A legacy `TypeVar`, `IntVar`, `ParamSpec` or `TypeVarTuple` declaration. The declaration's
+    /// kind says which one.
+    LegacyTParam(
         Box<(
             Option<Idx<KeyAnnotation>>,
             Identifier,
@@ -3036,11 +3137,7 @@ pub(crate) enum Binding {
     ReturnImplicit(ReturnImplicit),
     /// The return type of a function.
     ReturnType(Box<ReturnType>),
-    /// A value in an iterable expression from a comprehension.
-    /// The `TextRange` is the position of the comprehension target, used for go-to-def.
-    /// The boolean indicates whether the target unpacks the iteration value.
-    IterableValueComprehension(Box<Expr>, IsAsync, TextRange, bool),
-    /// A value in an iterable expression from a for-loop,
+    /// A value in an iterable expression from a for-loop or comprehension,
     /// e.g. `for x in items`. Keeps the optional annotation from the loop target.
     /// The fourth argument indicates whether the target unpacks the iteration value.
     /// The last argument is whether the loop is in a class body, where the target defines a
@@ -3085,7 +3182,7 @@ pub(crate) enum Binding {
     TypeParameter(Box<TypeParameter>),
     /// A type variable whose identity is fixed while binding, such as a name
     /// declared by `@shape_vars` and referenced inside a `Shaped` shape string.
-    Quantified(Box<Quantified>),
+    Quantified(Quantified),
     /// The type of a function.
     Function {
         /// A reference to the KeyDecoratedFunction that points to the def.
@@ -3102,6 +3199,11 @@ pub(crate) enum Binding {
     ClassDef(Idx<KeyClass>, Box<[Idx<KeyDecorator>]>),
     /// A forward reference to another binding.
     Forward(Idx<Key>),
+    /// A checkpoint of a long chain of narrows and merges of a name: a forward reference to the
+    /// chain's newest narrow. Solving it solves the checkpoints it names first, so that solving the
+    /// end of a long chain recurses through at most one stretch of narrows and merges at a time
+    /// (see `MAX_FLOW_NARROW_DEPTH`).
+    FlowCheckpoint(Box<FlowCheckpoint>),
     /// A definition boundary for a capture pattern. It forwards type information during solving,
     /// but origin and definition lookups must not follow it through to the matched subject.
     PatternCapture(Idx<Key>),
@@ -3197,6 +3299,14 @@ pub(crate) enum Binding {
     /// The result of assigning to an attribute. This operation cannot change the *type* of the
     /// name to which we are assigning, but it *can* change the live attribute narrows.
     AssignToAttribute(Box<AssignToAttribute>),
+    /// The store and its receiver before the loop. Only the single assigned field is returned.
+    AttributeEffect(Idx<Key>, Idx<Key>),
+    /// The receiver of a single attribute load. Solve the field's source, but follow
+    /// the actual receiver for navigation and other walks to the name's definition.
+    FieldRead {
+        source: Idx<Key>,
+        receiver: Idx<Key>,
+    },
     /// The result of assigning to a subscript, used for narrowing.
     AssignToSubscript(Box<(ExprSubscript, Box<ExprOrBinding>)>),
     /// A placeholder binding, used to force the solving of some other `K::Value` (for
@@ -3225,6 +3335,9 @@ pub(crate) enum Binding {
     /// is, without solving the second key, so that a join that takes the second key only where the
     /// gate is live does not depend on it where the gate is dead.
     Gated(Box<(Idx<Key>, Idx<Key>)>),
+    /// A class body's read of a name that the class binds, where the class may have left the
+    /// name unset (see `ClassFallback`).
+    ClassFallback(Box<ClassFallback>),
     /// Resolves to `Never` when control never evaluates the test, because an earlier test in
     /// the chain is always true. Otherwise resolves to `Literal[True]` or `Literal[False]` when
     /// declarations settle the test's value in every environment, and to `bool` when they don't.
@@ -3268,17 +3381,9 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 write!(f, ")")
             }
-            Self::TypeVar(x) => {
-                let (a, name, call, kind, _) = x.as_ref();
-                write!(f, "{kind}({}, {name}, {})", ann(a), m.display(call))
-            }
-            Self::ParamSpec(x) => {
-                let (a, name, call, _) = x.as_ref();
-                write!(f, "ParamSpec({}, {name}, {})", ann(a), m.display(call))
-            }
-            Self::TypeVarTuple(x) => {
-                let (a, name, call, _) = x.as_ref();
-                write!(f, "TypeVarTuple({}, {name}, {})", ann(a), m.display(call))
+            Self::LegacyTParam(x) => {
+                let (a, name, call, decl) = x.as_ref();
+                write!(f, "{}({}, {name}, {})", decl.kind, ann(a), m.display(call))
             }
             Self::Sentinel(x) => {
                 let (a, range, declaration) = x.as_ref();
@@ -3306,9 +3411,6 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ReturnImplicit(_) => write!(f, "ReturnImplicit(_)"),
             Self::ReturnType(_) => write!(f, "ReturnType(_)"),
-            Self::IterableValueComprehension(x, sync, _, _) => {
-                write!(f, "IterableValueComprehension({}, {sync:?})", m.display(x))
-            }
             Self::IterableValueLoop(a, x, sync, _, _) => {
                 write!(
                     f,
@@ -3380,6 +3482,14 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ClassDef(x, _) => write!(f, "ClassDef({})", ctx.display(*x)),
             Self::Forward(k) => write!(f, "Forward({})", ctx.display(*k)),
+            Self::FlowCheckpoint(checkpoint) => {
+                write!(f, "FlowCheckpoint({}", ctx.display(checkpoint.target))?;
+                for (i, previous) in checkpoint.previous.iter().enumerate() {
+                    let separator = if i == 0 { " after " } else { ", " };
+                    write!(f, "{separator}{}", ctx.display(*previous))?;
+                }
+                write!(f, ")")
+            }
             Self::PatternCapture(k) => write!(f, "PatternCapture({})", ctx.display(*k)),
             Self::PromoteForward(k) => write!(f, "PromoteForward({})", ctx.display(*k)),
             Self::ForwardToFirstUse(k) => {
@@ -3511,6 +3621,18 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 SuperStyle::Any => write!(f, "SuperInstance::Any"),
             },
+            Self::FieldRead { source, receiver } => write!(
+                f,
+                "FieldRead({}, {})",
+                ctx.display(*source),
+                ctx.display(*receiver)
+            ),
+            Self::AttributeEffect(store, receiver) => write!(
+                f,
+                "AttributeEffect({}, {})",
+                ctx.display(*store),
+                ctx.display(*receiver)
+            ),
             Self::AssignToAttribute(x) => {
                 write!(
                     f,
@@ -3576,19 +3698,25 @@ impl DisplayWith<Bindings> for Binding {
                 write!(f, "])")
             }
             Self::Gated(x) => write!(f, "Gated({}, {})", ctx.display(x.0), ctx.display(x.1)),
+            Self::ClassFallback(x) => write!(
+                f,
+                "ClassFallback({}, {})",
+                ctx.display(x.class),
+                ctx.display(x.module)
+            ),
             Self::SuppressedException(x) => {
                 write!(f, "SuppressedException([")?;
                 for (i, idx) in x.exits.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{}", ctx.display(*idx))?;
+                    write!(f, "{}", ctx.display(idx))?;
                 }
-                write!(f, "], ")?;
-                match x.body {
-                    Some(body) => write!(f, "{})", ctx.display(body)),
-                    None => write!(f, "terminated)"),
+                write!(f, "], {}", x.when_suppressed)?;
+                if let Some(end) = x.end {
+                    write!(f, ", {}", ctx.display(end))?;
                 }
+                write!(f, ")")
             }
             Self::BranchTest(x) => {
                 write!(f, "BranchTest({}, ", m.display(&x.test))?;
@@ -3620,27 +3748,38 @@ impl Binding {
         }))
     }
 
-    /// The key that this binding takes its value from, if it forwards one. A `Forward` has that
-    /// key's answer, a `PromoteForward` has it with implicit literals promoted, and a
-    /// `ForwardToFirstUse` has it once the first use has pinned it, and the provisional answer
-    /// before. Walkers that look for where a value comes from follow it, so that they all see
-    /// through every kind of forward. A `PatternCapture` is not one: origin and definition lookups
-    /// stop at it.
+    /// The next step of the walk from a read to the binding it starts from before narrowing: the
+    /// binding that a narrow, or a join of narrows of one base, narrows; the key a forward takes its
+    /// value from; and from a checkpoint, as far as the binder walked when it made it. The binder's
+    /// and the solver's walks share it, so they agree on where a read starts.
+    pub(crate) fn before_narrowing_step(&self) -> Option<Idx<Key>> {
+        match self {
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.before_narrowing),
+            Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => Some(*next),
+            binding => binding.forward_target(),
+        }
+    }
+
+    /// The key that this binding takes its value from, if it forwards one. A `Forward` and a
+    /// `FlowCheckpoint` have that key's answer, a `PromoteForward` has it with implicit literals
+    /// promoted, and a `ForwardToFirstUse` has it once the first use has pinned it, and the
+    /// provisional answer before. Walkers that look for where a value comes from follow it, so
+    /// that they all see through every kind of forward. A `PatternCapture` is not one: origin and
+    /// definition lookups stop at it.
     pub(crate) fn forward_target(&self) -> Option<Idx<Key>> {
         match self {
             Binding::Forward(target)
             | Binding::PromoteForward(target)
             | Binding::ForwardToFirstUse(target) => Some(*target),
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.target),
+            Binding::FieldRead { receiver, .. } => Some(*receiver),
             Binding::Expr(..)
             | Binding::StmtExpr(..)
             | Binding::MultiTargetAssign(..)
-            | Binding::TypeVar(..)
-            | Binding::ParamSpec(..)
-            | Binding::TypeVarTuple(..)
+            | Binding::LegacyTParam(..)
             | Binding::ReturnExplicit(..)
             | Binding::ReturnImplicit(..)
             | Binding::ReturnType(..)
-            | Binding::IterableValueComprehension(..)
             | Binding::IterableValueLoop(..)
             | Binding::ContextValue(..)
             | Binding::ContextExit(..)
@@ -3659,6 +3798,7 @@ impl Binding {
             | Binding::Phi(..)
             | Binding::LoopPhi(..)
             | Binding::Gated(..)
+            | Binding::ClassFallback(..)
             | Binding::Narrow(..)
             | Binding::Module(..)
             | Binding::NameAssign(..)
@@ -3675,6 +3815,7 @@ impl Binding {
             | Binding::TypeLevelLambdaParameter(..)
             | Binding::FunctionParameter(..)
             | Binding::SuperInstance(..)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::UsageLink(..)
@@ -3694,11 +3835,9 @@ impl Binding {
     /// a definition key of X.
     pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
         match self {
-            Binding::TypeVar(_)
-            | Binding::ParamSpec(_)
-            | Binding::TypeVarTuple(_)
-            | Binding::TypeParameter(_)
-            | Binding::Quantified(_) => Some(SymbolKind::TypeParameter),
+            Binding::LegacyTParam(_) | Binding::TypeParameter(_) | Binding::Quantified(_) => {
+                Some(SymbolKind::TypeParameter)
+            }
             Binding::Global(_) => Some(SymbolKind::Variable),
             Binding::Function { in_class, .. } => {
                 if *in_class {
@@ -3730,9 +3869,7 @@ impl Binding {
             Binding::PatternCapture(_) | Binding::PatternMatchMappingRest(_) => {
                 Some(SymbolKind::Variable)
             }
-            Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
-                Some(SymbolKind::Variable)
-            }
+            Binding::IterableValueLoop(..) => Some(SymbolKind::Variable),
             Binding::ContextValue(_, _, _, _, _) | Binding::ExceptionHandler(_, _, _) => {
                 Some(SymbolKind::Variable)
             }
@@ -3752,6 +3889,7 @@ impl Binding {
             | Binding::None
             | Binding::Any(_)
             | Binding::Forward(_)
+            | Binding::FlowCheckpoint(..)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
             | Binding::Phi(..)
@@ -3761,6 +3899,8 @@ impl Binding {
             | Binding::PatternMatchClassPositional(_)
             | Binding::PatternMatchClassKeyword(_)
             | Binding::SuperInstance(_)
+            | Binding::FieldRead { .. }
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(_)
             | Binding::UsageLink(_)
             | Binding::AssignToSubscript(_)
@@ -3771,6 +3911,7 @@ impl Binding {
             | Binding::ExceptionClass(_, _)
             | Binding::SuppressedException(_)
             | Binding::Gated(_)
+            | Binding::ClassFallback(_)
             | Binding::ContextExit(..)
             | Binding::BranchTest(_)
             | Binding::BranchEnd(_)
@@ -3895,6 +4036,8 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
 pub(crate) enum AnnotationTarget {
     /// A function parameter with a type annotation
     Param(Name),
+    /// The first positional parameter of an instance `__init__` method.
+    InitReceiver(Name),
     ArgsParam(Name),
     KwargsParam(Name),
     /// A return type annotation on a function. The name is that of the function
@@ -3911,7 +4054,7 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name) | Self::InitReceiver(name) => write!(f, "parameter `{name}`"),
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
@@ -3926,6 +4069,7 @@ impl AnnotationTarget {
     pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
             Self::Param(_) => TypeFormContext::ParameterAnnotation,
+            Self::InitReceiver(_) => TypeFormContext::InitReceiverAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
             Self::KwargsParam(_) => TypeFormContext::ParameterKwargsAnnotation,
             Self::Return(_) => TypeFormContext::ReturnAnnotation,
@@ -4370,12 +4514,25 @@ pub(crate) struct BindingClassMetadata {
     pub(crate) decorators: Box<[Idx<KeyDecorator>]>,
     /// Is this a new type? True only for synthesized classes created from a `NewType` call.
     pub(crate) is_new_type: bool,
+    /// `None` when the class body has no information for any third-party library.
+    pub(crate) third_party: Option<Box<ThirdPartyClassInfo>>,
+}
+
+/// Information from a class body that only third-party library support uses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThirdPartyClassInfo {
+    /// The `model_config` of a Pydantic model.
     pub(crate) pydantic_config_dict: PydanticConfigDict,
+    /// The `config` argument of each class decorator that has one, by decorator range. The solver
+    /// picks the one passed to `@pydantic.dataclasses.dataclass`.
+    pub(crate) pydantic_decorator_configs: Box<[(TextRange, PydanticConfigDict)]>,
+    /// The `__pydantic_config__` of a Pydantic dataclass.
+    pub(crate) dunder_pydantic_config: Option<PydanticConfigDict>,
     /// Field names targeted by `@field_validator(..., mode='before'|'plain')` decorators.
     /// These fields accept `Any` in `__init__` because the validator can transform arbitrary input.
     pub(crate) pydantic_before_validator_fields: Box<[Name]>,
     /// Django-specific field information.
-    pub(crate) django_field_info: Box<DjangoFieldInfo>,
+    pub(crate) django_field_info: DjangoFieldInfo,
 }
 
 impl DisplayWith<Bindings> for BindingClassMetadata {

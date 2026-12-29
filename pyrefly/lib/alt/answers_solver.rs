@@ -120,6 +120,7 @@ use crate::binding::binding::KeyTParamVariance;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::Keyed;
 use crate::binding::binding::LambdaParamId;
+use crate::binding::binding::ReadEntry;
 use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
@@ -299,6 +300,42 @@ impl AnswerScope {
         })
     }
 
+    /// Whether the scope retains nothing, as a new scope does.
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        generations.len() == 0
+            && generation_indices.borrow().is_empty()
+            && module_providers.len() == 0
+            && module_provider_indices.borrow().is_empty()
+            && temporary_answers.len() == 0
+    }
+
+    /// Drop everything the scope retains, so that it serves the next calculation as a new scope
+    /// would. A scope that retains nothing is left alone, without zeroing its inline storage.
+    pub(crate) fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        *generations = AppendOnlyVec::new();
+        generation_indices.get_mut().clear();
+        *module_providers = AppendOnlyVec::new();
+        module_provider_indices.get_mut().clear();
+        *temporary_answers = AppendOnlyVec::new();
+    }
+
     fn retain_answer<'answer>(&'answer self, answer: GenerationAnswer<'_>) -> &'answer AnyAnswer {
         let generation_id = Rc::as_ptr(answer.generation) as usize;
         let generation_index = match self.generation_indices.borrow_mut().entry(generation_id) {
@@ -312,21 +349,27 @@ impl AnswerScope {
         self.generations[generation_index].get_index(answer.answer_index)
     }
 
-    pub(crate) fn retain_module<'answer, T>(
-        &'answer self,
+    /// Retain the provider of `module`'s answers that `create` returns, unless the scope already
+    /// has one for it. Returns its index, for `module_provider`.
+    pub(crate) fn retain_module<T>(
+        &self,
         module: &ArcId<T>,
         create: impl FnOnce() -> AnswerProvider,
-    ) -> &'answer AnswerProvider {
+    ) -> usize {
         let module_id = module.id();
         let mut indices = self.module_provider_indices.borrow_mut();
-        let index = match indices.entry(module_id) {
+        match indices.entry(module_id) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let index = self.module_providers.push(create());
                 entry.insert(index);
                 index
             }
-        };
+        }
+    }
+
+    /// The provider that `retain_module` returned `index` for.
+    pub(crate) fn module_provider(&self, index: usize) -> &AnswerProvider {
         &self.module_providers[index]
     }
 
@@ -844,7 +887,7 @@ impl CalcStack {
         self.scc_stack.borrow().is_empty()
     }
 
-    /// Borrow the SCC stack for iteration (used in debug output).
+    /// Borrow the SCC stack to read it.
     fn borrow_scc_stack(&self) -> std::cell::Ref<'_, Vec<Scc>> {
         self.scc_stack.borrow()
     }
@@ -1087,6 +1130,16 @@ impl CalcStack {
             .is_some_and(|scc| scc.iterative.iteration <= 1)
     }
 
+    /// Whether `target` is a member of the top SCC whose calculation has started in the current
+    /// iteration.
+    fn is_started_iteration_member(&self, target: &CalcId) -> bool {
+        self.scc_stack
+            .borrow()
+            .last()
+            .and_then(|scc| scc.node_state.get(target))
+            .is_some_and(|state| !matches!(state, SccNodeState::Fresh))
+    }
+
     /// Get the lightweight summary of a target's iteration node state in
     /// the top SCC.
     ///
@@ -1259,9 +1312,13 @@ impl CalcStack {
             let needs_completion_check =
                 matches!(top_scc.owner, SccOwner::Phase0(_) | SccOwner::Caller(_));
             let answer = top_scc.iterative.answers.insert_current(target, answer);
-            top_scc
-                .node_state
-                .insert(target.dupe(), SccNodeState::Done { errors, traces });
+            top_scc.node_state.insert(
+                target.dupe(),
+                SccNodeState::Done {
+                    errors,
+                    traces: Box::new(traces),
+                },
+            );
             (needs_completion_check, answer_scope.retain_answer(answer))
         };
         // Without a driver, SCC members are completing through the normal
@@ -1475,7 +1532,7 @@ enum SccNodeState {
         /// Errors collected during solving. None during Phase 0 (cold start).
         errors: Option<ErrorCollector>,
         /// Trace side effects collected during solving. None during Phase 0.
-        traces: Option<TraceSideEffects>,
+        traces: Box<Option<TraceSideEffects>>,
     },
 }
 
@@ -1756,7 +1813,10 @@ impl Scc {
                 .expect("Done SCC node must have a current answer")
         } else {
             let answer = self.iterative.answers.insert_current(current, answer);
-            *state = SccNodeState::Done { errors, traces };
+            *state = SccNodeState::Done {
+                errors,
+                traces: Box::new(traces),
+            };
             answer
         }
     }
@@ -1927,7 +1987,7 @@ impl Scc {
                     .take()
                     .expect("answer generation index must identify one answer");
                 match node_state {
-                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, traces),
+                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, *traces),
                     SccNodeState::Fresh
                     | SccNodeState::InProgress
                     | SccNodeState::HasPlaceholder(_) => {
@@ -2100,11 +2160,16 @@ pub(crate) struct ThreadState {
     /// `(self_type, self_param)` pairs whose overload-self-type compatibility
     /// check is currently in progress, used as a coinductive guard against
     /// self-referential protocols. See `filter_overloads_by_self_type`.
-    overload_self_filter_stack: RefCell<FxHashSet<(Type, Type)>>,
+    ///
+    /// Keyed by CalcStack height, so that only the calculation that started a check assumes its
+    /// result. A nested calculation publishes its answer before that check is done, so it checks
+    /// again. If this leads back to a calculation in progress, the CalcStack finds the cycle.
+    overload_self_filter_stack: RefCell<FxHashSet<(usize, (Type, Type))>>,
     /// `(got_type, protocol_class_type, attr_name)` tuples whose protocol-member check is
     /// currently in progress, used as a coinductive guard against recursive protocol checks
-    /// (e.g. `__getattr__` annotated with a protocol).
-    protocol_member_guard_stack: RefCell<FxHashSet<(Type, ClassType, Name)>>,
+    /// (e.g. `__getattr__` annotated with a protocol). Keyed by CalcStack height, like
+    /// `overload_self_filter_stack`.
+    protocol_member_guard_stack: RefCell<FxHashSet<(usize, (Type, ClassType, Name))>>,
     /// Tracks whether any coinductive assumption was used during solving
     /// (e.g. recursive protocol member resolution via dynamic fallback).
     coinductive_assumptions_used: Cell<bool>,
@@ -2185,6 +2250,8 @@ impl ThreadState {
             sink.invoked_properties
                 .extend(traces.invoked_properties.clone());
             sink.expected_types.extend(traces.expected_types.clone());
+            sink.first_use_inferences
+                .extend(traces.first_use_inferences.iter().copied());
         }
     }
 
@@ -2202,15 +2269,8 @@ impl ThreadState {
         }
     }
 
-    /// Append a resolved callee trace to the active sink.
-    pub(crate) fn record_resolved_trace(&self, loc: TextRange, callee: OverloadedCallee) {
-        if let Some(sink) = self.trace_sink.borrow_mut().as_mut() {
-            sink.overloaded_callees.insert(loc, callee);
-        }
-    }
-
-    /// Append an overload trace to the active sink.
-    pub(crate) fn record_overload_trace(&self, loc: TextRange, callee: OverloadedCallee) {
+    /// Append the signatures that hover and signature help show for a call to the active sink.
+    pub(crate) fn record_callee(&self, loc: TextRange, callee: OverloadedCallee) {
         if let Some(sink) = self.trace_sink.borrow_mut().as_mut() {
             sink.overloaded_callees.insert(loc, callee);
         }
@@ -2220,6 +2280,13 @@ impl ThreadState {
     pub(crate) fn record_property_getter_trace(&self, loc: TextRange, ty: Arc<Type>) {
         if let Some(sink) = self.trace_sink.borrow_mut().as_mut() {
             sink.invoked_properties.insert(loc, ty);
+        }
+    }
+
+    /// Append the range of a definition whose type its first use inferred to the active sink.
+    pub(crate) fn record_first_use_inference(&self, range: TextRange) {
+        if let Some(sink) = self.trace_sink.borrow_mut().as_mut() {
+            sink.first_use_inferences.insert(range);
         }
     }
 }
@@ -2366,9 +2433,8 @@ impl<Ans: LookupAnswer> TypeEnv for AnswersSolver<'_, '_, Ans> {
 
     /// May solve the class's `KeyTParams` on demand, so no variable lock may be held across
     /// this call.
-    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a TParams {
-        self.get_class_tparams(cls)
-            .map_or(TParams::empty_ref(), |tparams| &**tparams)
+    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a Arc<TParams> {
+        self.get_class_tparams(cls).unwrap_or(TParams::empty_arc())
     }
 
     /// May solve the declaration's restriction on demand.
@@ -2470,6 +2536,8 @@ impl<Ans: LookupAnswer> Drop for SccReservationGuard<'_, '_, '_, Ans> {
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    /// Run an inference that repeats one that another binding records, or that stands for no
+    /// expression of the source, without recording its traces.
     pub(crate) fn without_tracing<T>(&self, f: impl FnOnce() -> T) -> T {
         self.thread_state.without_tracing(f)
     }
@@ -2808,12 +2876,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         !self.stack().sccs_is_empty()
     }
 
-    /// Read the configuration used to resolve Django's user model.
-    pub(crate) fn django_auth_config(&self) -> Option<(ModuleName, Vec<ModuleKey>)> {
-        Some((
-            self.answers.django_settings_module()?,
-            self.answers.django_model_modules(),
-        ))
+    pub(crate) fn django_settings_module(&self) -> Option<ModuleName> {
+        self.answers.django_settings_module()
+    }
+
+    pub(crate) fn django_model_modules(&self) -> impl Iterator<Item = ModuleName> {
+        self.answers
+            .django_model_modules()
+            .into_iter()
+            .map(ModuleKey::name)
     }
 
     pub(crate) fn django_reverse_relations(&self, cls: &Class) -> Option<ClassSynthesizedFields> {
@@ -2861,7 +2932,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn record_expected_type_trace(&self, loc: TextRange, ty: &Type) {
         // Guard on the trace sink before cloning: in a normal (non-tracing) check
         // there is no sink installed, so the clone would be pure waste.
-        if self.current().tracing_enabled() {
+        if self.traces_at(loc) {
             self.trace_state()
                 .record_expected_type_trace(loc, Arc::new(ty.clone()));
         }
@@ -2917,42 +2988,46 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Mark an overload-self-type compatibility check `(self_type, self_param)` as in
-    /// progress. Returns `true` if it was already active, signaling a coinductive cycle
-    /// (a self-referential protocol). See `filter_overloads_by_self_type`.
+    /// progress. Returns `true` if it was already active in this calculation, signaling a
+    /// coinductive cycle (a self-referential protocol). See `filter_overloads_by_self_type`.
     pub(crate) fn enter_overload_self_filter(&self, key: (Type, Type)) -> bool {
-        !self
+        let is_cycle = !self
             .thread_state
             .overload_self_filter_stack
             .borrow_mut()
-            .insert(key)
+            .insert((self.stack().len(), key));
+        if is_cycle {
+            self.set_coinductive_assumptions_used(true);
+        }
+        is_cycle
     }
 
-    pub(crate) fn exit_overload_self_filter(&self, key: &(Type, Type)) {
+    pub(crate) fn exit_overload_self_filter(&self, key: (Type, Type)) {
         self.thread_state
             .overload_self_filter_stack
             .borrow_mut()
-            .remove(key);
+            .remove(&(self.stack().len(), key));
     }
 
     /// Mark a protocol member check `(got, protocol_class_type, attr_name)` as in progress.
-    /// Returns `true` if it was already active, signaling a coinductive cycle.
+    /// Returns `true` if it was already active in this calculation, signaling a coinductive cycle.
     pub(crate) fn enter_protocol_member_check(&self, key: (Type, ClassType, Name)) -> bool {
         let is_cycle = !self
             .thread_state
             .protocol_member_guard_stack
             .borrow_mut()
-            .insert(key);
+            .insert((self.stack().len(), key));
         if is_cycle {
             self.thread_state.coinductive_assumptions_used.set(true);
         }
         is_cycle
     }
 
-    pub(crate) fn exit_protocol_member_check(&self, key: &(Type, ClassType, Name)) {
+    pub(crate) fn exit_protocol_member_check(&self, key: (Type, ClassType, Name)) {
         self.thread_state
             .protocol_member_guard_stack
             .borrow_mut()
-            .remove(key);
+            .remove(&(self.stack().len(), key));
     }
 
     pub(crate) fn coinductive_assumptions_used(&self) -> bool {
@@ -3014,6 +3089,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         self.force_idx(idx).0
+    }
+
+    /// Whether the answer for `idx` is published, or `idx` is a member of the SCC being solved whose
+    /// calculation has started in the current iteration.
+    pub(crate) fn is_solved_or_started(&self, idx: Idx<Key>) -> bool {
+        self.current().get_idx(idx).is_some()
+            || self.stack().is_started_iteration_member(&CalcId(
+                self.answers.handle().dupe(),
+                Key::to_anyidx(idx),
+            ))
     }
 
     /// Calculate `idx` and report whether the returned answer is the one
@@ -3407,8 +3492,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // for convergence comparisons: without forcing, structurally identical
         // answers can appear different due to unresolved Var IDs.
         let mut forced = answer;
-        forced.visit_mut(&mut |x| self.current.solver().force_mut(x, self));
-        K::seal(&mut forced);
+        K::force_and_seal(&mut forced, &mut |x| {
+            self.current.solver().force_mut(x, self)
+        });
 
         let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(forced));
 
@@ -3715,7 +3801,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn iterative_resolve_scc(&self, mut scc: Scc) {
         let driver = scc.start_driver();
         let mut demotions: u32 = 0;
-        let mut exceeded_max_iterations = false;
 
         // Initial cold start at iteration 1.
         scc.reset_for_cold_start();
@@ -3736,6 +3821,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 !solver.stack().sccs_is_empty(),
                 "iterative SCC disappeared while its driver was active"
             );
+            solver.report_non_convergence();
 
             // Take the SCC to inspect its iteration outcome. A merge may have
             // transferred it to an older driver or absorbed an active caller;
@@ -3762,66 +3848,82 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             }
 
-            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new)) {
-                break;
-            }
-
             // Max iterations check: must happen after pop (so nodes are still
             // Done) but before advance (which resets nodes to Fresh).
-            if scc.iteration() >= MAX_ITERATIONS {
-                exceeded_max_iterations = true;
+            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new))
+                || scc.iteration() >= MAX_ITERATIONS
+            {
                 break;
             }
 
             scc.advance_to_next_warm_iteration();
         }
 
-        // Report non-convergence errors only at the recursion break points —
-        // the bindings where `InProgressWithPreviousAnswer` was hit, i.e., where
-        // the cycle was broken by returning a previous-iteration answer. Other
-        // non-converging members are downstream consequences and would produce
-        // noisy duplicate errors.
-        if exceeded_max_iterations {
-            for (calc_id, node_state) in &mut scc.node_state {
-                if !scc.iterative.recursion_breaks.contains(calc_id) {
-                    continue;
-                }
-                // Only a member that finished the final iteration has an answer to report.
-                let SccNodeState::Done { errors, .. } = node_state else {
-                    continue;
-                };
-                let errors = errors
-                    .as_ref()
-                    .expect("a final non-convergent SCC member must have collected errors");
-                // A cross-module member's module is looked up as it is for publication. If its
-                // Answers are gone, another worker published its Solutions, and publication
-                // discards this member's errors as well.
-                let member_answers = if self.is_same_module(calc_id) {
-                    self.current.dupe()
-                } else {
-                    let Some(answers) = self.answers.answers_in_module(calc_id) else {
-                        continue;
-                    };
-                    answers
-                };
-                let current = scc
-                    .iterative
-                    .answers
-                    .get_current(calc_id)
-                    .expect("Done SCC node must have a current answer");
-                let previous = scc.iterative.answers.get_previous(calc_id);
-                dispatch_anyidx!(
-                    &calc_id.1,
-                    self,
-                    report_non_convergent_member,
-                    current,
-                    previous,
-                    &member_answers,
-                    errors
-                );
-            }
-        }
         self.commit_final_answers(scc);
+    }
+
+    /// Report non-convergence errors for the top SCC if this was its last iteration.
+    ///
+    /// Report them only at the recursion break points: the bindings where
+    /// `InProgressWithPreviousAnswer` was hit, i.e., where the cycle was broken by returning a
+    /// previous-iteration answer. Other non-converging members are downstream consequences and
+    /// would produce noisy duplicate errors.
+    ///
+    /// Printing a type can read a member of the SCC, such as the bound of a type parameter. The SCC
+    /// must still be on the stack then, so that the read gets the member's answer. Between the time
+    /// the SCC is popped and the time it is published, such a read would solve the whole SCC again,
+    /// without end. If the read is made by a calculation outside the SCC, that calculation joins the
+    /// SCC, which restarts, as in every other iteration.
+    fn report_non_convergence(&self) {
+        let reported: Vec<_> = {
+            let scc_stack = self.stack().borrow_scc_stack();
+            let scc = scc_stack
+                .last()
+                .expect("a driven SCC is on the stack until its driver takes it");
+            let answers = &scc.iterative.answers;
+            if scc.iteration() < MAX_ITERATIONS || answers.needs_demotion() {
+                return;
+            }
+            scc.iterative
+                .recursion_breaks
+                .iter()
+                // Only a member that finished the final iteration has an answer to report.
+                .filter(|id| matches!(scc.node_state.get(*id), Some(SccNodeState::Done { .. })))
+                .map(|id| {
+                    let current = answers
+                        .find_current(id)
+                        .expect("Done SCC node must have a current answer");
+                    let previous = answers.find_previous(id);
+                    (
+                        id.dupe(),
+                        self.answer_scope.retain_answer(current),
+                        previous.map(|answer| self.answer_scope.retain_answer(answer)),
+                    )
+                })
+                .collect()
+        };
+        for (calc_id, current, previous) in reported {
+            // A cross-module member's module is looked up as it is for publication. If its
+            // Answers are gone, another worker published its Solutions, and publication
+            // discards this member's errors as well.
+            let member_answers = if self.is_same_module(&calc_id) {
+                self.current.dupe()
+            } else {
+                let Some(answers) = self.answers.answers_in_module(&calc_id) else {
+                    continue;
+                };
+                answers
+            };
+            dispatch_anyidx!(
+                &calc_id.1,
+                self,
+                report_non_convergent_member,
+                &calc_id,
+                current,
+                previous,
+                &member_answers
+            );
+        }
     }
 
     /// The answer of the loop phi `current`, whose loop the value `entering` enters, in a cold
@@ -4012,7 +4114,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         panic!("Recursion depth limit exceeded - stack overflow prevented");
     }
 
-    fn get_from_module<K: Solve<Ans> + Exported>(
+    pub(crate) fn get_from_module<K: Solve<Ans> + Exported>(
         &self,
         module: LookupModule,
         k: &K,
@@ -4060,15 +4162,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn get_from_export(&self, module: LookupModule, k: &KeyExport) -> &'answer Type {
-        self.get_from_module(module, k).unwrap_or_else(|| {
-            panic!(
-                "We should have checked Exports before calling this, {} {k:?}",
-                module.name()
-            )
-        })
-    }
-
+    /// The type of `attr` in `module`, or `None` if `module` does not export it. In an incremental
+    /// check, the exports of `module` can list a name that its newer bindings no longer have. `module`
+    /// then reports the removed name, so the current module is rechecked.
     pub(crate) fn try_get_from_export(
         &self,
         module: ModuleName,
@@ -4076,7 +4172,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Option<&'answer Type> {
         self.exports
             .export_exists(module, &attr)
-            .then(|| self.get_from_export(LookupModule::Import(module), &KeyExport(attr)))
+            .then(|| self.get_from_module(LookupModule::Import(module), &KeyExport(attr)))
+            .flatten()
     }
 
     /// Might return None if the class is no longer present on the underlying module.
@@ -4152,14 +4249,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// The type of the read of a name at `read`: the answer of its target (`Bindings::read`).
     pub(crate) fn get_read(&self, read: ShortIdentifier) -> &'answer TypeInfo {
-        let target = self.bindings().read_target(read).unwrap_or_else(|| {
+        self.get_idx(self.read_entry(read).target)
+    }
+
+    pub(crate) fn read_entry(&self, read: ShortIdentifier) -> &ReadEntry {
+        self.bindings().read(read).unwrap_or_else(|| {
             panic!(
                 "Internal error: read not found, module `{}`, path `{}`, read {read:?}",
                 self.module().name(),
                 self.module().path(),
             )
-        });
-        self.get_idx(target)
+        })
     }
 
     pub(crate) fn get_hashed_opt<K: Solve<Ans>>(&self, k: Hashed<&K>) -> Option<&'answer K::Answer>
@@ -4686,10 +4786,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn report_non_convergent_member<K: Solve<Ans>>(
         &self,
         idx: Idx<K>,
+        calc_id: &CalcId,
         current: &AnyAnswer,
         previous: Option<&AnyAnswer>,
         member_answers: &Arc<Answers>,
-        errors: &ErrorCollector,
     ) where
         AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -4714,15 +4814,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             "result"
         };
+        // This can solve other bindings, so it comes before borrowing the SCC stack.
+        let message = format!(
+            "Fixpoint iteration did not converge. \
+             Inferred {} `{}`. Adding annotations may help.",
+            noun,
+            typed_answer.display_with(self),
+        );
+        let scc_stack = self.stack().borrow_scc_stack();
+        let Some(SccNodeState::Done {
+            errors: Some(errors),
+            ..
+        }) = scc_stack.last().and_then(|scc| scc.node_state.get(calc_id))
+        else {
+            unreachable!("a final non-convergent SCC member must have collected errors")
+        };
         let mut builder = errors.error_builder(
             K::range_with(idx, member_bindings),
             ErrorKind::NonConvergentRecursion,
-            format!(
-                "Fixpoint iteration did not converge. \
-                 Inferred {} `{}`. Adding annotations may help.",
-                noun,
-                typed_answer.display_with(self),
-            ),
+            message,
         );
         // If PYREFLY_FIXPOINT_DETAILS=1 is set, we output much more detailed information useful
         // for explaining or debugging nonconvergence in terms of Pyrefly internals.
@@ -4764,7 +4874,7 @@ mod scc_tests {
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
 
-    use pyrefly_build::handle::SitePackagePath;
+    use pyrefly_build::handle::ImporterEnvironment;
     use pyrefly_types::lit_int::LitInt;
     use pyrefly_types::literal::Lit;
     use vec1::vec1;
@@ -4775,7 +4885,7 @@ mod scc_tests {
     fn done_for_test() -> SccNodeState {
         SccNodeState::Done {
             errors: None,
-            traces: None,
+            traces: Box::new(None),
         }
     }
 
@@ -4867,6 +4977,29 @@ mod scc_tests {
 
         assert!(calc_stack.stack.borrow().is_empty());
         assert!(calc_stack.pending_completed_scc.borrow().is_none());
+    }
+
+    #[test]
+    fn test_checkpoint_is_started_only_in_the_current_iteration() {
+        let key = CalcId::for_test("m", 0);
+        let stack = make_calc_stack(&[]);
+        let mut scc = make_test_scc(fresh_nodes(&[key.dupe()]), key.dupe(), 0);
+        scc.reset_for_cold_start();
+        stack.push_scc(scc);
+        assert!(!stack.is_started_iteration_member(&key));
+        stack.set_iteration_node_in_progress(&key);
+        assert!(stack.is_started_iteration_member(&key));
+        let mut scc = stack.scc_stack.borrow_mut().pop().unwrap();
+        scc.node_state.insert(key.dupe(), done_for_test());
+        stack.push_scc(scc);
+        assert!(stack.is_started_iteration_member(&key));
+        stack
+            .scc_stack
+            .borrow_mut()
+            .last_mut()
+            .unwrap()
+            .advance_to_next_warm_iteration();
+        assert!(!stack.is_started_iteration_member(&key));
     }
 
     #[test]
@@ -5884,7 +6017,7 @@ mod scc_tests {
             CalcId(
                 own.0
                     .dupe()
-                    .with_importer_site_package_path(Some(SitePackagePath::new(vec![
+                    .with_importer_environment(Some(ImporterEnvironment::new(vec![
                         PathBuf::from(path),
                     ]))),
                 own.1.dupe(),
@@ -5899,5 +6032,39 @@ mod scc_tests {
             BTreeSet::from([own, imported[0].dupe(), imported[1].dupe()]).len(),
             3,
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_scope_tests {
+    use super::*;
+    use crate::test::util::mk_state;
+
+    #[test]
+    fn test_clear_drops_everything_the_scope_retains() {
+        let (handle, state) = mk_state("x = 1");
+        let solutions = Arc::new(state.reader().get_solutions(&handle).unwrap().clone());
+        let answer = || AnswerBox::new(TypeInfo::of_ty(Type::None));
+        let generation = Rc::new(AnswerGeneration::new());
+        let answer_index = generation.answers.push(AnyAnswer::new::<Key>(answer()));
+        let module = ArcId::new(());
+
+        let mut scope = AnswerScope::new();
+        scope.retain_answer(GenerationAnswer {
+            generation: &generation,
+            answer_index,
+        });
+        scope.retain_module(&module, || AnswerProvider::Solutions(solutions));
+        scope.hold_temporary::<Key>(answer());
+        assert!(scope.generations.len() == 1 && scope.generation_indices.borrow().len() == 1);
+        assert!(
+            scope.module_providers.len() == 1 && scope.module_provider_indices.borrow().len() == 1
+        );
+        assert_eq!(scope.temporary_answers.len(), 1);
+
+        scope.clear();
+        assert!(scope.is_empty());
+        // The scope gave up its references to what it retained.
+        assert_eq!(Rc::strong_count(&generation), 1);
     }
 }

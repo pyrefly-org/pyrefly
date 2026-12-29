@@ -1,3 +1,67 @@
+## Binding microbenchmarks
+
+The `binding` group in `micro` runs in CodSpeed simulation. To run it locally:
+
+```sh
+cargo bench -p pyrefly --bench micro -- 'binding/'
+```
+
+Each module starts a fresh transaction with parsing and export collection
+already complete. The measured step builds bindings and initial answer storage,
+including any imports it demands, without solving the module. Transaction
+teardown is outside the measurement. `key_table` measures insertion alone.
+
+Compare `literals_check` and `literals_index` with `literals_open` to see the
+cost of retaining an open file’s syntax tree. `open_scopes` exercises the IDE
+scope trace. The other cases isolate definitions, reads, imports, captures,
+local usage, joins, class lookups, decorators, narrowing and stores.
+
+### Guarded facts
+
+`binding/guarded_` measures consecutive equality tests of one parameter. The
+`overwrite` cases initialize one local per ten branches and cycle through them
+as in `flow_merges/many_branches_2k`. The `distinct` cases initialize a new
+local in each branch. The `guard_write`, `active_guard_write` and `delete`
+cases follow such tests with one statement that has as many clauses, each of
+which gives the parameter a new value or deletes the local. In the `active`
+case every test has passed, so its facts outlive the writes. The `deleted_name`
+cases delete each local before the next test, so no test should find a fact.
+The error cases read an undefined name in the first, middle and last
+assignments. A full check verifies zero or three errors once, outside the
+timed region.
+
+The default size is 400 branches. Run the larger sweep separately:
+
+```sh
+PYREFLY_GUARDED_FACT_SWEEP=1 cargo bench -p pyrefly --bench micro -- 'binding/guarded_' --quick --noplot
+```
+
+Compare 4,000, 8,000 and 16,000 branches within each series. Doubling the
+input should take about twice as long. Scanning all live facts at every merge
+pushes that ratio toward four. The `delete` cases do take about four times as
+long, since each clause removes every fact about the local.
+
+## Navigation microbenchmarks
+
+The `navigation` group in `micro` measures the requests that an editor sends
+about the name at its cursor: `prepareRename`, rename, find-references and
+highlights. To run it locally:
+
+```sh
+cargo bench -p pyrefly --bench micro -- 'navigation/'
+```
+
+The file is open and checked before the measurement. Each request searches only
+this file; `pytorch/rename.rs` measures renames across a project.
+
+- `reassigned_import`: an import binds the name, and many assignments bind it
+  again.
+- `overload_chain`: the name of a function with many `@overload` signatures.
+- `global_statements`: many functions assign the name through `global`.
+- `ordinary_file`: a function with a few calls, in a file of ordinary size.
+
+Requests that do the same work in a case are measured once.
+
 # PyTorch benchmarks
 
 Real-world benchmarks over a large, pinned PyTorch checkout (15k+ Python files)
@@ -178,7 +242,7 @@ aggregated by `tsp/main.rs`; select one with a Criterion name filter.
   from scratch). Drives a real TSP server (indexing disabled) over the plain
   in-process main connection against one never-opened, unreferenced module
   deliberately expensive to solve (a deep nested-generic-constructor chain, the
-  same shape `benches/micro.rs`'s `nested_generic_constructor_soft_error`
+  same shape `benches/micro/types.rs`'s `nested_generic_constructor_soft_error`
   uses). Server spawn, fixture generation, and the first (necessarily cold)
   request all happen outside Criterion's timing; each measured iteration is
   exactly one repeat of the identical request on the same stable snapshot. The

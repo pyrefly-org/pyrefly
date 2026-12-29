@@ -23,20 +23,17 @@ use crate::class::ClassType;
 use crate::dimension::Int;
 use crate::function::Deprecation;
 use crate::function::Function;
-use crate::identity::IdentityIgnored;
 use crate::keywords::CallMetadata;
 use crate::keywords::CallWithMetadata;
 use crate::keywords::KwCall;
 use crate::literal::LitStyle;
 use crate::module::ModuleType;
-use crate::param_spec::ParamSpec;
 use crate::quantified::Quantified;
 use crate::sentinel::Sentinel;
 use crate::shaped_array::IntTuple;
 use crate::special_form::SpecialForm;
 use crate::tuple::Tuple;
 use crate::type_var::TypeVar;
-use crate::type_var_tuple::TypeVarTuple;
 use crate::typed_dict::AnonymousTypedDictInner;
 use crate::types::AnyStyle;
 use crate::types::BoundMethod;
@@ -47,6 +44,7 @@ use crate::types::Overload;
 use crate::types::SuperObj;
 use crate::types::Type;
 use crate::types::Union;
+use crate::types::UnionDisplay;
 use crate::types::UnpackKind;
 use crate::types::Var;
 
@@ -74,10 +72,12 @@ impl TypeHeap {
 
     /// Create a `Type::Union` from members.
     pub fn mk_union(&self, members: Vec<Type>) -> Type {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(None),
-        }))
+        Type::Union(Box::new(Union::new(members)))
+    }
+
+    /// Create a `Type::Union` from members, with an optional alias display.
+    pub fn mk_union_with_display(&self, members: Vec<Type>, display: Option<UnionDisplay>) -> Type {
+        Type::Union(Box::new(Union::with_display(members, display)))
     }
 
     /// Create a `Type::Callable` from an existing Callable.
@@ -105,7 +105,7 @@ impl TypeHeap {
 
     /// Create a `Type::Quantified` from a Quantified.
     pub fn mk_quantified(&self, quantified: Quantified) -> Type {
-        Type::Quantified(Box::new(quantified))
+        Type::Quantified(quantified)
     }
 
     /// Create a `Type::Forall` from a Forall.
@@ -156,7 +156,7 @@ impl TypeHeap {
 
     /// Create a `Type::ElementOfTypeVarTuple` from a Quantified.
     pub fn mk_element_of_type_var_tuple(&self, quantified: Quantified) -> Type {
-        Type::ElementOfTypeVarTuple(Box::new(quantified))
+        Type::ElementOfTypeVarTuple(quantified)
     }
 
     /// Create a `Type::SuperInstance` from lookup class and object.
@@ -166,12 +166,12 @@ impl TypeHeap {
 
     /// Create a `Type::ArgsValue` from a Quantified.
     pub fn mk_args_value(&self, quantified: Quantified) -> Type {
-        Type::ArgsValue(Box::new(quantified))
+        Type::ArgsValue(quantified)
     }
 
     /// Create a `Type::KwargsValue` from a Quantified.
     pub fn mk_kwargs_value(&self, quantified: Quantified) -> Type {
-        Type::KwargsValue(Box::new(quantified))
+        Type::KwargsValue(quantified)
     }
 
     /// Create a `Type::ClassType` from a ClassType.
@@ -308,16 +308,6 @@ impl TypeHeap {
         Type::TypeVar(type_var)
     }
 
-    /// Create a `Type::ParamSpec` from a ParamSpec.
-    pub(crate) fn mk_param_spec(&self, param_spec: ParamSpec) -> Type {
-        Type::ParamSpec(param_spec)
-    }
-
-    /// Create a `Type::TypeVarTuple` from a TypeVarTuple.
-    pub(crate) fn mk_type_var_tuple(&self, type_var_tuple: TypeVarTuple) -> Type {
-        Type::TypeVarTuple(type_var_tuple)
-    }
-
     /// Create a `Type::SpecialForm` from a SpecialForm.
     pub fn mk_special_form(&self, special_form: SpecialForm) -> Type {
         Type::SpecialForm(special_form)
@@ -325,12 +315,12 @@ impl TypeHeap {
 
     /// Create a `Type::Args` from a Quantified.
     pub fn mk_args(&self, quantified: Quantified) -> Type {
-        Type::Args(Box::new(quantified))
+        Type::Args(quantified)
     }
 
     /// Create a `Type::Kwargs` from a Quantified.
     pub fn mk_kwargs(&self, quantified: Quantified) -> Type {
-        Type::Kwargs(Box::new(quantified))
+        Type::Kwargs(quantified)
     }
 
     /// Create a `Type::Any` with the given style.

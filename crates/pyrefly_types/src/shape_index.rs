@@ -9,13 +9,13 @@
 //!
 //! `lower_index_type` interprets the index types retained by annotation-driven stubs.
 
+use std::borrow::Cow;
+
 use crate::dimension::Int;
 use crate::dimension::ShapeError;
 use crate::dimension::ShapeMessage;
 use crate::env::TypeEnv;
 use crate::known_class::KnownClass;
-use crate::quantified::QuantifiedKind;
-use crate::quantified::TypeVarLike;
 use crate::shaped_array::IntTuple;
 use crate::shaped_array::IntTupleView;
 use crate::shaped_array::broadcast_shapes;
@@ -154,11 +154,11 @@ fn lower_integer_type(ty: &Type, env: &dyn TypeEnv) -> IntegerTypeLowering {
     }
     let restriction = match ty {
         Type::Quantified(q) => Some(q.restriction(env)),
-        Type::TypeVar(tv) => Some(tv.restriction(env)),
+        Type::TypeVar(tv) => Some(Cow::Borrowed(tv.restriction(env))),
         _ => None,
     };
     restriction.map_or(IntegerTypeLowering::Invalid, |x| {
-        lower_integer_restriction(x, env)
+        lower_integer_restriction(&x, env)
     })
 }
 
@@ -174,11 +174,11 @@ fn lower_slice_component(ty: &Type, env: &dyn TypeEnv) -> SliceComponent {
     }
     let restriction = match ty {
         Type::Quantified(q) => Some(q.restriction(env)),
-        Type::TypeVar(tv) => Some(tv.restriction(env)),
+        Type::TypeVar(tv) => Some(Cow::Borrowed(tv.restriction(env))),
         _ => None,
     };
     if let Some(restriction) = restriction {
-        return lower_slice_restriction(restriction, env);
+        return lower_slice_restriction(&restriction, env);
     }
     match lower_integer_type(ty, env) {
         IntegerTypeLowering::Precise(value) => SliceComponent::Precise(Some(value)),
@@ -275,20 +275,17 @@ fn lower_slice(ty: &Type, env: &dyn TypeEnv) -> IndexTypeLowering {
 
 fn is_unresolved_tuple_middle(ty: &Type) -> bool {
     match ty {
-        Type::Var(_) | Type::TypeVarTuple(_) => true,
+        Type::Var(_) => true,
         Type::Unpack(inner, _) => is_unresolved_tuple_middle(inner),
-        Type::Quantified(q) => q.kind() == QuantifiedKind::TypeVarTuple,
-        _ => false,
+        _ => ty.is_kind_type_var_tuple(),
     }
 }
 
 fn lower_integer_tuple(ty: &Type, env: &dyn TypeEnv) -> IntegerTypeLowering {
     match ty {
-        Type::Var(_) | Type::TypeVarTuple(_) => IntegerTypeLowering::Gradual,
+        Type::Var(_) => IntegerTypeLowering::Gradual,
+        _ if ty.is_kind_type_var_tuple() => IntegerTypeLowering::Gradual,
         Type::Unpack(inner, _) => lower_integer_tuple(inner, env),
-        Type::Quantified(q) if q.kind() == QuantifiedKind::TypeVarTuple => {
-            IntegerTypeLowering::Gradual
-        }
         Type::Tuple(Tuple::Concrete(members)) => {
             let mut gradual = false;
             for member in members {
@@ -424,12 +421,12 @@ fn lower_index_type_in_position(
         Type::TypeVar(tv)
             if tv.restriction_kind() == RestrictionKind::Index || tv.flag_domain(env).is_some() =>
         {
-            Some(tv.restriction(env))
+            Some(Cow::Borrowed(tv.restriction(env)))
         }
         _ => None,
     };
     if let Some(restriction) = shape_extension_restriction {
-        return lower_index_restriction(restriction, position, env);
+        return lower_index_restriction(&restriction, position, env);
     }
     match lower_integer_type(ty, env) {
         IntegerTypeLowering::Precise(_) => {
@@ -440,7 +437,7 @@ fn lower_index_type_in_position(
     }
     match ty {
         Type::Quantified(q) => {
-            return lower_index_restriction(q.restriction(env), position, env);
+            return lower_index_restriction(&q.restriction(env), position, env);
         }
         Type::TypeVar(tv) => return lower_index_restriction(tv.restriction(env), position, env),
         _ => {}
@@ -1086,7 +1083,6 @@ mod tests {
 
     use super::*;
     use crate::class::ClassType;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::quantified::AnchorIndex;
     use crate::quantified::Quantified;
@@ -1193,10 +1189,7 @@ mod tests {
     #[test]
     fn empty_integer_union_is_invalid() {
         let env = &TestTypeEnv::new();
-        let empty_union = Type::Union(Box::new(Union {
-            members: Vec::new(),
-            display_name: IdentityIgnored(None),
-        }));
+        let empty_union = Type::Union(Box::new(Union::new(Vec::new())));
         assert_eq!(
             lower_index_type(&empty_union, env),
             IndexTypeLowering::Invalid
@@ -1435,7 +1428,7 @@ mod tests {
     #[test]
     fn fancy_groups_keep_symbolic_shapes_and_error_precedence() {
         let env = &TestTypeEnv::new();
-        let middle = Type::Quantified(Box::new(fake_tparam("Ts", QuantifiedKind::TypeVarTuple)));
+        let middle = Type::Quantified(fake_tparam("Ts", QuantifiedKind::TypeVarTuple));
         let source = IntTuple::unpacked_from_parts(
             vec![dim(10), dim(20)],
             middle.clone(),
@@ -1560,7 +1553,7 @@ mod tests {
             result => panic!("expected exact TooManyIndices error, got {result:?}"),
         }
 
-        let middle = Type::Quantified(Box::new(fake_tparam("Ts", QuantifiedKind::TypeVarTuple)));
+        let middle = Type::Quantified(fake_tparam("Ts", QuantifiedKind::TypeVarTuple));
         let unpacked = IntTuple::unpacked_from_parts(
             vec![dim(10), dim(20)],
             middle.clone(),

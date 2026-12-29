@@ -27,8 +27,10 @@ use starlark_map::small_set::SmallSet;
 use crate::binding::binding::Key;
 use crate::binding::bindings::InitializationStatus;
 use crate::binding::narrow::ExcludedNonePairs;
+use crate::binding::scope::FactTable;
 use crate::binding::scope::FlowInfo;
-use crate::binding::scope::GuardedInitialization;
+use crate::binding::scope::GuardedFacts;
+use crate::binding::scope::MergePath;
 
 /// A name's index in its scope's flow state, assigned when the scope first writes the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,7 +43,7 @@ impl Mark {
 }
 
 impl NameId {
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -163,7 +165,7 @@ pub(super) struct PathFacts {
     /// An absent entry means the attribute is not initialized on this path.
     pub(super) instance_attribute_initialization: SmallMap<Name, InitializationStatus>,
     /// Initialization and value facts guarded by a test of another name.
-    pub(super) guarded_initializations: Vec<GuardedInitialization>,
+    pub(super) guarded_initializations: GuardedFacts,
     /// Whether control flow has terminated on this path.
     ///
     /// We continue to analyze the rest of the code after a path terminates, but we don't include
@@ -198,6 +200,9 @@ pub(super) struct Delta {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScopeFlow {
     names: SmallSet<Name>,
+    /// One bit per hash bucket. A clear bit rules out the name without probing
+    /// the set. Names keep their ids even when a write is rolled back.
+    name_bits: u64,
     slots: Vec<Slot>,
     log: Vec<Undo>,
     /// The number of writes so far. Stamps and marks are times.
@@ -214,16 +219,23 @@ pub(super) struct ScopeFlow {
     raise_points: Vec<RaisePoint>,
     /// The latest raise point on the current path.
     last_raise: Option<u32>,
+    /// The guarded facts that the paths through the scope refer to by id.
+    pub(super) fact_table: FactTable,
     pub(super) facts: PathFacts,
 }
 
 impl ScopeFlow {
-    pub(super) fn reserve(&mut self, additional: usize) {
+    pub(super) fn reserve_for_scope(&mut self, names: usize) {
+        let additional = names.saturating_sub(self.slots.len());
         self.names.reserve(additional);
         self.slots.reserve(additional);
     }
 
+    #[inline]
     pub(super) fn id(&self, name: Hashed<&Name>) -> Option<NameId> {
+        if self.name_bits & 1u64.wrapping_shl(name.hash().get()) == 0 {
+            return None;
+        }
         self.names
             .get_index_of_hashed(name)
             .map(|i| NameId(i as u32))
@@ -234,6 +246,7 @@ impl ScopeFlow {
         if let Some(id) = self.id(name) {
             return id;
         }
+        self.name_bits |= 1u64.wrapping_shl(name.hash().get());
         self.names.insert_hashed_unique_unchecked(name.cloned());
         self.slots.push(Slot::default());
         NameId((self.names.len() - 1) as u32)
@@ -475,24 +488,25 @@ impl ScopeFlow {
     /// The current entries of the names written since `mark`, which must be the innermost open
     /// mark, after which the writes are undone.
     pub(super) fn take_since(&mut self, mark: Mark) -> Vec<(NameId, Option<FlowInfo>)> {
-        let ids: Vec<NameId> = self.written_since(mark).collect();
-        let entries = ids
-            .into_iter()
-            .map(|id| {
-                let stamp = self.slots[id.index()].stamp;
-                (id, self.put(id, Slot { info: None, stamp }).info)
+        // Taking the entry leaves its stamp intact, so only the last write
+        // of each name matches, just as in `written_since_log`.
+        let entries = self.log[mark.log..]
+            .iter()
+            .filter_map(|undo| {
+                let slot = &mut self.slots[undo.id.index()];
+                (slot.stamp == undo.time).then(|| (undo.id, slot.info.take()))
             })
             .collect();
         self.roll_back(mark);
         entries
     }
 
-    /// The names a merge of `deltas` visits, in id order, and each delta's entry for each of them
+    /// The names a merge of `paths` visits, in id order, and each path's entry for each of them
     /// (`None` when the delta lacks the name), row by row: the names the deltas write, `extra`,
-    /// and every name with an entry when `all`.
+    /// and every name with an entry when `all`. Takes the entries from each path.
     pub(super) fn merge_table(
         &mut self,
-        deltas: Vec<Vec<(NameId, Option<FlowInfo>)>>,
+        paths: &mut [MergePath],
         extra: &[NameId],
         all: bool,
     ) -> (Vec<NameId>, Vec<Option<Option<FlowInfo>>>) {
@@ -504,8 +518,8 @@ impl ScopeFlow {
                 ids.push(id);
             }
         };
-        for delta in &deltas {
-            for (id, _) in delta {
+        for path in &*paths {
+            for (id, _) in &path.delta.entries {
                 visit(&mut self.scratch, *id);
             }
         }
@@ -523,10 +537,10 @@ impl ScopeFlow {
         for (row, id) in ids.iter().enumerate() {
             self.scratch[id.index()] = row as u32;
         }
-        let width = deltas.len();
+        let width = paths.len();
         let mut table = vec![None; ids.len() * width];
-        for (column, delta) in deltas.into_iter().enumerate() {
-            for (id, info) in delta {
+        for (column, path) in paths.iter_mut().enumerate() {
+            for (id, info) in mem::take(&mut path.delta.entries) {
                 table[self.scratch[id.index()] as usize * width + column] = Some(info);
             }
         }
@@ -552,6 +566,12 @@ impl ScopeFlow {
     /// A name's raw entry, for a reader that knows no loop is open.
     pub(super) fn final_entry(&self, name: Hashed<&Name>) -> Option<&FlowInfo> {
         self.slots[self.id(name)?.index()].info.as_ref()
+    }
+
+    /// Once the scope is complete, field construction can consume a value's style.
+    pub(super) fn final_entry_mut(&mut self, name: Hashed<&Name>) -> Option<&mut FlowInfo> {
+        let id = self.id(name)?;
+        self.slots[id.index()].info.as_mut()
     }
 
     /// Whether the current path has an entry for the name. Applying loop heads never adds or

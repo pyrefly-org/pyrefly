@@ -18,6 +18,7 @@ use pyrefly_types::types::AnyStyle;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::AtomicNodeIndex;
+use ruff_python_ast::CmpOp;
 use ruff_python_ast::Comprehension;
 use ruff_python_ast::Decorator;
 use ruff_python_ast::Expr;
@@ -25,7 +26,6 @@ use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
-use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprLambda;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprNoneLiteral;
@@ -49,6 +49,7 @@ use crate::binding::binding::BindingExpect;
 use crate::binding::binding::BindingYield;
 use crate::binding::binding::BindingYieldFrom;
 use crate::binding::binding::ClassBodyUnknownName;
+use crate::binding::binding::ClassFallback;
 use crate::binding::binding::IsAsync;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyDecorator;
@@ -59,6 +60,7 @@ use crate::binding::binding::LambdaKind;
 use crate::binding::binding::LinkedKey;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::PrivateAttributeAccessCheck;
+use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::SuperStyle;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
@@ -73,7 +75,6 @@ use crate::binding::raises::iteration_cannot_raise;
 use crate::binding::raises::raise_flags;
 use crate::binding::scope::FlowIdx;
 use crate::binding::scope::FlowStyle;
-use crate::binding::scope::NameReadInfo;
 use crate::binding::scope::Scope;
 use crate::binding::scope::TerminationKind;
 use crate::binding::scope::TestPath;
@@ -272,26 +273,12 @@ enum TestAssertion {
     AssertIsNotNone,
     AssertIsInstance,
     AssertNotIsInstance,
-    AssertIs,
-    AssertIsNot,
-    AssertEqual,
-    AssertNotEqual,
-    AssertIn,
-    AssertNotIn,
+    /// An assertion that two arguments satisfy a comparison, such as `assertEqual(a, b)` for
+    /// `a == b`. It narrows like the comparison.
+    Compare(CmpOp),
 }
 
 impl TestAssertion {
-    fn symmetric_narrow_ops(
-        args: &[Expr],
-        make_op: fn(Expr) -> AtomicNarrowOp,
-    ) -> Option<NarrowOps> {
-        let arg0 = args.first()?;
-        let arg1 = args.get(1)?;
-        let mut ops = NarrowOps::from_single_narrow_op(arg0, make_op(arg1.clone()), arg0.range());
-        ops.and_single_narrow_op(arg1, make_op(arg0.clone()), arg1.range());
-        Some(ops)
-    }
-
     fn to_narrow_ops(&self, builder: &BindingsBuilder, args: &[Expr]) -> Option<NarrowOps> {
         match self {
             Self::AssertTrue if let Some(arg0) = args.first() => {
@@ -340,29 +327,8 @@ impl TestAssertion {
                     arg0.range(),
                 ))
             }
-            Self::AssertEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Eq),
-            Self::AssertNotEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::NotEq),
-            Self::AssertIs => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Is),
-            Self::AssertIsNot => Self::symmetric_narrow_ops(args, AtomicNarrowOp::IsNot),
-            Self::AssertIn
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::In(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
-            Self::AssertNotIn
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::NotIn(arg1.clone()),
-                    arg0.range(),
-                ))
+            Self::Compare(cmp_op) if let [left, right, ..] = args => {
+                Some(NarrowOps::from_comparison(builder, left, *cmp_op, right))
             }
             _ => None,
         }
@@ -383,12 +349,7 @@ impl<'a> BindingsBuilder<'a> {
     /// Ensure the name in an `ExprName`. Note that unlike `ensure_expr`, it
     /// does not require a mutable ref.
     pub(crate) fn ensure_expr_name(&mut self, x: &ExprName, usage: &mut Usage) {
-        let name = Ast::expr_name_identifier(x.clone());
-        self.ensure_name(&name, usage)
-    }
-
-    fn ensure_name(&mut self, name: &Identifier, usage: &mut Usage) {
-        self.ensure_name_impl(name, usage, false)
+        self.ensure_name_impl(x, usage, false)
     }
 
     /// Given a name appearing in an expression, record a read of that name at the current
@@ -408,12 +369,12 @@ impl<'a> BindingsBuilder<'a> {
     ///   or `nonlocal` statement).
     fn ensure_name_impl(
         &mut self,
-        name: &Identifier,
+        name: &ExprName,
         usage: &mut Usage,
         is_runtime_evaluated_annotation: bool,
     ) {
-        let short_name = ShortIdentifier::new(name);
-        if name.is_empty() {
+        let short_name = ShortIdentifier::expr_name(name);
+        if name.id.is_empty() {
             // We only get empty identifiers if Ruff has done error correction,
             // so there must be a parse error.
             //
@@ -426,9 +387,10 @@ impl<'a> BindingsBuilder<'a> {
         }
         // Names declared by `@shape_vars` are in scope only inside `Shaped` strings.
         if let Some(shape_var) = self.shape_var(&name.id) {
-            return self.insert_read(short_name, Binding::Quantified(Box::new(shape_var)));
+            return self.insert_read(short_name, Binding::Quantified(shape_var));
         }
-        let lookup_result = self.lookup_name(Hashed::new(&name.id), usage);
+        let hashed = Hashed::new(&name.id);
+        let lookup_result = self.lookup_name_at(hashed, usage, Some(name.range));
         match lookup_result {
             NameLookupResult::Found {
                 idx: lookup_result_idx,
@@ -436,7 +398,23 @@ impl<'a> BindingsBuilder<'a> {
                 initialized: is_initialized,
                 is_module_scope,
                 class_scope_fallback,
+                class_local_fallback,
             } => {
+                let lookup_result_idx = match class_local_fallback {
+                    Some((module, unset_nodes)) => {
+                        let joined = self.insert_binding(
+                            Key::Phi(Box::new((name.id.clone(), name.range))),
+                            Binding::ClassFallback(Box::new(ClassFallback {
+                                class: lookup_result_idx,
+                                module,
+                                unset_nodes,
+                            })),
+                        );
+                        self.narrow_class_fallback(Hashed::new(&name.id), joined);
+                        joined
+                    }
+                    None => lookup_result_idx,
+                };
                 if let Some(fallback) = class_scope_fallback {
                     self.class_scope_fallbacks.insert(name.range, fallback);
                 }
@@ -445,7 +423,21 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 // Uninitialized local errors are only reported in usage contexts that check
                 // initialization, and never in stubs.
-                if usage.checks_initialization() && !self.module_info.path().is_interface() {
+                let checks_initialization =
+                    usage.checks_initialization() && !self.scopes.is_interface();
+                let initialization = if checks_initialization {
+                    match &is_initialized {
+                        InitializationStatus::Initialized => ReadInitialization::Set,
+                        InitializationStatus::PossiblyUninitialized => {
+                            ReadInitialization::PossiblyUnset
+                        }
+                        InitializationStatus::Uninitialized => ReadInitialization::Unset,
+                        InitializationStatus::Deferred(_) => ReadInitialization::Deferred,
+                    }
+                } else {
+                    ReadInitialization::NotChecked
+                };
+                if checks_initialization {
                     if let InitializationStatus::Deferred(unset_nodes) = &is_initialized {
                         // Defer the uninitialized check to solve time.
                         // At solve time, we'll check whether any path on which it is unset reaches here.
@@ -472,13 +464,17 @@ impl<'a> BindingsBuilder<'a> {
                 // TODO: `global x` reads bypass this (they use Flow, not Anywhere).
 
                 let promote = self.scopes.in_function_scope()
-                    && (is_module_scope || self.scopes.is_defined_at_module_scope(&name.id))
+                    && (is_module_scope || self.scopes.is_defined_at_module_scope(hashed))
                     && !is_constant_name(&name.id)
-                    && !self.scopes.is_final_at_module_scope(&name.id);
-                if promote {
-                    self.promote_ranges.insert(name.range);
-                }
-                self.defer_bound_name(short_name, lookup_result_idx, value_idx, usage, promote);
+                    && !self.scopes.is_final_at_module_scope(hashed);
+                self.defer_bound_name(
+                    short_name,
+                    lookup_result_idx,
+                    value_idx,
+                    usage,
+                    promote,
+                    initialization,
+                );
             }
             NameLookupResult::NotFound => {
                 if self.scopes.is_definitely_unreachable() {
@@ -490,7 +486,7 @@ impl<'a> BindingsBuilder<'a> {
                         ErrorKind::UnimportedDirective,
                         format!(
                             "`{}` must be imported from `typing` for runtime usage",
-                            name
+                            name.id
                         ),
                     );
                     self.insert_read(short_name, Binding::Any(AnyStyle::Error))
@@ -502,7 +498,7 @@ impl<'a> BindingsBuilder<'a> {
                         short_name,
                         Binding::ClassBodyUnknownName(Box::new(ClassBodyUnknownName {
                             class_key: cls,
-                            name: name.clone(),
+                            name: Ast::expr_name_identifier(name.clone()),
                             suggestion,
                         })),
                     )
@@ -514,7 +510,7 @@ impl<'a> BindingsBuilder<'a> {
                     self.error_with_detail_from(
                         name.range,
                         ErrorKind::UnknownName,
-                        format!("Could not find name `{name}`"),
+                        format!("Could not find name `{}`", name.id),
                         || {
                             self.suggest_similar_name(&name.id)
                                 .map(|suggestion| format!("Did you mean `{suggestion}`?"))
@@ -546,28 +542,23 @@ impl<'a> BindingsBuilder<'a> {
             if i == 0 {
                 self.scopes.push(Scope::comprehension(range));
             }
-            // Incomplete nested comprehensions can have identical iterators
-            // for inner and outer loops. It is safe to overwrite it because it literally the same.
-            let iterable_value_idx = self.insert_binding_overwrite(
-                Key::Anon(comp.iter.range()),
-                Binding::IterableValueComprehension(
+            self.scopes.add_lvalue_to_current_static(&comp.target);
+            let is_unpacking = matches!(&comp.target, Expr::Tuple(_) | Expr::List(_));
+            // A comprehension target cannot be annotated, so the annotation is always `None`.
+            self.bind_target_no_expr(&mut comp.target, &|_ann_is_none| {
+                Binding::IterableValueLoop(
+                    None,
                     Box::new(comp.iter.clone()),
                     IsAsync::new(comp.is_async),
-                    comp.target.range(),
-                    matches!(&comp.target, Expr::Tuple(_) | Expr::List(_)),
-                ),
-            );
-            self.scopes.add_lvalue_to_current_static(&comp.target);
-            // A comprehension target cannot be annotated, so it is safe to ignore the
-            // annotation (which is None) and just use a `Forward` here.
-            self.bind_target_no_expr(&mut comp.target, &|_ann_is_none| {
-                Binding::Forward(iterable_value_idx)
+                    is_unpacking,
+                    false,
+                )
             });
             // The rest of the comprehension is evaluated on the path on which each condition is
             // true.
             for x in comp.ifs.iter_mut() {
                 let bound = self.bind_test(x, &mut usage.as_condition());
-                self.write_test_path(bound.true_path, NarrowUseLocation::Span(comp.range));
+                self.write_test_path(bound.true_path, NarrowUseLocation::Span(x.range()));
             }
         }
     }
@@ -581,7 +572,7 @@ impl<'a> BindingsBuilder<'a> {
         for comp in comprehensions {
             if !iteration_cannot_raise(comp.is_async, &comp.iter)
                 || raise_flags(&comp.target).operation != Raise::Never
-                || comp.ifs.iter().any(|test| condition_raises(test).0)
+                || comp.ifs.iter().any(condition_raises)
             {
                 self.scopes.raise_point(Op::Fetch);
             }
@@ -694,12 +685,12 @@ impl<'a> BindingsBuilder<'a> {
             "assertIsNotNone" => TestAssertion::AssertIsNotNone,
             "assertIsInstance" => TestAssertion::AssertIsInstance,
             "assertNotIsInstance" => TestAssertion::AssertNotIsInstance,
-            "assertIs" => TestAssertion::AssertIs,
-            "assertIsNot" => TestAssertion::AssertIsNot,
-            "assertEqual" => TestAssertion::AssertEqual,
-            "assertNotEqual" => TestAssertion::AssertNotEqual,
-            "assertIn" => TestAssertion::AssertIn,
-            "assertNotIn" => TestAssertion::AssertNotIn,
+            "assertIs" => TestAssertion::Compare(CmpOp::Is),
+            "assertIsNot" => TestAssertion::Compare(CmpOp::IsNot),
+            "assertEqual" => TestAssertion::Compare(CmpOp::Eq),
+            "assertNotEqual" => TestAssertion::Compare(CmpOp::NotEq),
+            "assertIn" => TestAssertion::Compare(CmpOp::In),
+            "assertNotIn" => TestAssertion::Compare(CmpOp::NotIn),
             _ => return None,
         };
         let class_name = self.scopes.enclosing_class_name()?.as_str();
@@ -803,23 +794,15 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Execute through the expr, ensuring every name has a binding.
     /// Bind the expression `x`, and record the raise point of its own operation (see
-    /// `operation_raise`). An annotation whose evaluation is postponed raises nothing here.
+    /// `raise_flags`). An annotation whose evaluation is postponed raises nothing here.
     pub(crate) fn ensure_expr(&mut self, x: &mut Expr, usage: &mut Usage) {
-        let raise = if usage.is_postponed() {
-            Raise::Never
+        let raise = if !usage.is_postponed() && self.scopes.in_raise_region() {
+            raise_flags(x).operation
         } else {
-            self.operation_raise(x)
+            Raise::Never
         };
-        // A name's read raises in the state where the name is unset, before its lookup marks it
-        // set. Every other operation raises once its operands are evaluated.
-        let is_name = matches!(x, Expr::Name(_));
-        if is_name {
-            self.scopes.raise_point(Op::Expression(raise));
-        }
         let after = self.ensure_expr_and_operands(x, usage);
-        if !is_name {
-            self.scopes.raise_point(Op::Expression(raise));
-        }
+        self.scopes.raise_point(Op::Expression(raise));
         match after {
             AfterOperation::Continue => {}
             AfterOperation::Narrow(ops, range) => {
@@ -1162,7 +1145,7 @@ impl<'a> BindingsBuilder<'a> {
                 // the enclosing (non-comprehension) scope.
                 if self.scopes.in_comprehension()
                     && let Expr::Name(name) = &*x.target
-                    && let Some(idx) = self.scopes.get_current_flow_idx(&name.id)
+                    && let Some(idx) = self.scopes.current_flow_idx(&name.id)
                 {
                     let idx = self.flow_idx_key(&name.id, idx);
                     self.bind_name_in_enclosing_non_comprehension_scope(&name.id, idx);
@@ -1199,8 +1182,7 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.pop();
             }
             Expr::Name(x) => {
-                let name = Ast::expr_name_identifier(x.clone());
-                self.ensure_name(&name, usage);
+                self.ensure_expr_name(x, usage);
             }
             Expr::Yield(x) => {
                 self.record_yield(x.clone());
@@ -1213,43 +1195,6 @@ impl<'a> BindingsBuilder<'a> {
             }
         }
         AfterOperation::Continue
-    }
-
-    /// How the operation `x` performs once its operands are evaluated may raise here, with a
-    /// read or deletion of a name resolved by whether the name may be unset (see
-    /// `Scopes::unset_name_raise`), which must be decided before the name's lookup marks it set.
-    /// `Raise::Never` outside a `try` statement whose blocks see the states where it may raise.
-    #[inline]
-    pub(crate) fn operation_raise(&self, x: &Expr) -> Raise {
-        if !self.scopes.in_raise_region() {
-            return Raise::Never;
-        }
-        match raise_flags(x).operation {
-            Raise::IfUnset => match x {
-                Expr::Name(x) => match self.scopes.unset_name_raise(&x.id, x.ctx) {
-                    // A read that finds a builtin raises only where something deleted the name
-                    // from `builtins`, so it raises no more than a read of a bound global does. An
-                    // earlier read of the builtin adds it to the module's names, where later reads
-                    // find it.
-                    Raise::Assumed
-                        if x.ctx == ExprContext::Load
-                            && matches!(
-                                self.look_up_name_for_read(Hashed::new(&x.id), &Usage::Inspection),
-                                NameReadInfo::ImplicitImport { .. }
-                                    | NameReadInfo::Anywhere {
-                                        implicit_import_module: Some(_),
-                                        ..
-                                    }
-                            ) =>
-                    {
-                        Raise::Never
-                    }
-                    raise => raise,
-                },
-                _ => unreachable!("only reading or deleting a name raises if the name is unset"),
-            },
-            raise => raise,
-        }
     }
 
     fn check_private_attribute_usage(&mut self, attr: &ExprAttribute) {
@@ -1341,14 +1286,10 @@ impl<'a> BindingsBuilder<'a> {
                 "`ProxyMethod` is only valid as a direct class member annotation".to_owned(),
             );
         }
-        // An evaluated type expression raises where a value would (see `ensure_expr`): a name's
-        // read before its lookup marks the name set, and any other operation once its operands
-        // are evaluated. Reading an attribute, subscripting a type or joining two types raises
-        // only for a broken type, so it is assumed not to.
-        let evaluated = self.evaluated_types && !usage.is_postponed();
+        // Reading an attribute, subscripting a type or joining two types raises only for a
+        // broken type, so it is assumed not to.
         let raise = match x {
-            _ if !evaluated => Raise::Never,
-            Expr::Name(_) => self.operation_raise(x),
+            _ if !self.evaluated_types || usage.is_postponed() => Raise::Never,
             Expr::Attribute(_) | Expr::Subscript(_) | Expr::BinOp(_)
                 if self.scopes.in_raise_region() =>
             {
@@ -1356,14 +1297,9 @@ impl<'a> BindingsBuilder<'a> {
             }
             _ => Raise::Never,
         };
-        let is_name = matches!(x, Expr::Name(_));
-        if is_name {
-            self.scopes.raise_point(Op::Expression(raise));
-        }
         match x {
             Expr::Name(x) => {
-                let name = Ast::expr_name_identifier(x.clone());
-                self.ensure_name_impl(&name, usage, true);
+                self.ensure_name_impl(x, usage, true);
             }
             Expr::Subscript(ExprSubscript { value, .. })
                 if self.as_special_export(value) == Some(SpecialExport::Literal) =>
@@ -1429,10 +1365,14 @@ impl<'a> BindingsBuilder<'a> {
                         "Raw string literals are not allowed in type expressions".to_owned(),
                     );
                 }
+                let exact = Ast::is_exact_type_literal(expr_literal, self.module_info.contents());
                 match Ast::parse_type_literal(expr_literal, self.module_info.contents()) {
                     Ok(expr) => {
                         self.check_decoded_annotation(&expr);
                         self.forward_ref_ranges.insert(expr_range);
+                        if !exact {
+                            self.inexact_string_ranges.push(expr_range);
+                        }
                         *x = expr;
                         self.ensure_type_impl(
                             x,
@@ -1479,11 +1419,7 @@ impl<'a> BindingsBuilder<'a> {
                     Usage::Static(..) => usage.as_static_value(),
                     ref u => u.clone(),
                 };
-                if evaluated {
-                    let read = self.operation_raise(&Expr::Name(base.clone()));
-                    self.scopes.raise_point(Op::Expression(read));
-                }
-                self.ensure_name(&Ast::expr_name_identifier(base), &mut attr_value_usage);
+                self.ensure_expr_name(&base, &mut attr_value_usage);
             }
             Expr::BinOp(ExprBinOp {
                 left,
@@ -1539,9 +1475,7 @@ impl<'a> BindingsBuilder<'a> {
                 self.ensure_type_impl(x, in_shape_string, usage, allow_proxy_method)
             }),
         }
-        if !is_name {
-            self.scopes.raise_point(Op::Expression(raise));
-        }
+        self.scopes.raise_point(Op::Expression(raise));
     }
 
     fn type_expr_is_proxy_method_node(&self, x: &Expr) -> bool {

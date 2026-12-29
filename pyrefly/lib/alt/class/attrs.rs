@@ -20,13 +20,14 @@ use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::callable::Param;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
-use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::keywords::DataclassFieldDefault;
 use pyrefly_types::keywords::DataclassFieldKeywords;
 use pyrefly_types::keywords::DataclassKeywords;
 use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::typed_dict::AnonymousTypedDictInner;
@@ -66,38 +67,29 @@ pub(crate) fn is_attrs_nothing(ty: &Type) -> bool {
     class.is(KnownClass::AttrNothing) || class.is(KnownClass::AttrsNothing)
 }
 
+/// Whether the function is defined in the `attr` or `attrs` module.
+pub(crate) fn is_attrs_function(id: &FuncDefId) -> bool {
+    id.module_name() == ModuleName::attr() || id.module_name() == ModuleName::attrs()
+}
+
 /// Recognizes `attr.setters.frozen` / `attrs.setters.frozen` (an `on_setattr` hook that makes an
 /// attribute read-only) by the function's definition identity, which is stable across re-exports.
-pub(crate) fn is_attrs_setters_frozen(ty: &Type, env: &dyn TypeEnv) -> bool {
-    if let Type::Function(f) = ty
-        && let FunctionKind::Def(id) = &f.metadata.kind
-    {
-        matches!(id.module_name().as_str(), "attr.setters" | "attrs.setters")
-            && id.name(env).as_str() == "frozen"
-    } else {
-        false
-    }
+pub(crate) fn is_attrs_setters_frozen(ty: &Type) -> bool {
+    matches!(ty, Type::Function(f) if f.metadata.kind.is(KnownFunction::AttrsSettersFrozen))
 }
 
 /// Recognizes `attr.setters.pipe` / `attrs.setters.pipe`, the combinator that runs several
 /// `on_setattr` hooks in sequence. A `pipe(...)` containing `setters.frozen` still freezes the
 /// attribute, so we look through it at its arguments.
-fn is_attrs_setters_pipe(ty: &Type, env: &dyn TypeEnv) -> bool {
-    if let Type::Function(f) = ty
-        && let FunctionKind::Def(id) = &f.metadata.kind
-    {
-        matches!(id.module_name().as_str(), "attr.setters" | "attrs.setters")
-            && id.name(env).as_str() == "pipe"
-    } else {
-        false
-    }
+fn is_attrs_setters_pipe(ty: &Type) -> bool {
+    matches!(ty, Type::Function(f) if f.metadata.kind.is(KnownFunction::AttrsSettersPipe))
 }
 
 /// Whether a resolved `on_setattr` type freezes the attribute: the `frozen` hook, or any element of
 /// a tuple/list/union of hooks.
-fn attrs_type_is_frozen_setter(ty: &Type, env: &dyn TypeEnv) -> bool {
-    let frozen = |ty: &Type| attrs_type_is_frozen_setter(ty, env);
-    if is_attrs_setters_frozen(ty, env) {
+fn attrs_type_is_frozen_setter(ty: &Type) -> bool {
+    let frozen = |ty: &Type| attrs_type_is_frozen_setter(ty);
+    if is_attrs_setters_frozen(ty) {
         return true;
     }
     match ty {
@@ -113,6 +105,19 @@ fn attrs_type_is_frozen_setter(ty: &Type, env: &dyn TypeEnv) -> bool {
         Type::Union(u) => u.members.iter().any(frozen),
         _ => false,
     }
+}
+
+/// Whether attrs `on_setattr` hooks make a field read-only, or `None` if no hook applies to it. A
+/// per-field `on_setattr` overrides the class-level one, so a field declared with e.g.
+/// `setters.NO_OP` stays writable.
+pub(crate) fn attrs_setattr_frozen(
+    dm: &DataclassMetadata,
+    name: &Name,
+    field_kws: Option<&DataclassFieldKeywords>,
+) -> Option<bool> {
+    field_kws
+        .and_then(|kws| kws.attrs_setattr_frozen)
+        .or_else(|| (dm.kws.attrs_setattr_frozen && dm.fields.contains_key(name)).then_some(true))
 }
 
 /// The `__init__`/`__replace__` parameter name attrs derives for a field. attrs strips leading
@@ -168,17 +173,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .is_some_and(|t| Self::field_specifiers_reference_attrs(&t.field_specifiers));
         let has_attrs_base = bases_with_metadata
             .iter()
-            .any(|(_, metadata)| metadata.is_attrs_class());
+            .filter_map(|(_, metadata)| metadata.dataclass_metadata())
+            .any(|dm| matches!(dm.kind, DataclassKind::Attrs { .. }));
         has_attrs_field_specifiers || has_attrs_base
     }
 
     pub(crate) fn field_specifiers_reference_attrs(field_specifiers: &[CalleeKind]) -> bool {
         field_specifiers.iter().any(|callee| {
-            matches!(callee,
-                CalleeKind::Function(FunctionKind::Def(id))
-                    if id.module_name() == ModuleName::attr()
-                        || id.module_name() == ModuleName::attrs()
-            )
+            matches!(callee, CalleeKind::Function(FunctionKind::Def(id)) if is_attrs_function(id))
         })
     }
 
@@ -491,7 +493,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // `pipe(...)`'s return type doesn't record which hooks it composed, so it must be inspected
         // by expression; every other form is decided from the inferred type.
         if let Expr::Call(call) = expr
-            && is_attrs_setters_pipe(&self.expr_infer(&call.func, &self.error_swallower()), self)
+            && is_attrs_setters_pipe(&self.expr_infer(&call.func, &self.error_swallower()))
         {
             return call
                 .arguments
@@ -499,7 +501,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .iter()
                 .any(|e| self.on_setattr_is_frozen(e));
         }
-        attrs_type_is_frozen_setter(&self.expr_infer(expr, &self.error_swallower()), self)
+        attrs_type_is_frozen_setter(&self.expr_infer(expr, &self.error_swallower()))
     }
 
     /// The `__init__` input for an `attr.converters`/`attrs.converters` combinator `converter=`:

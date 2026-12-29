@@ -20,7 +20,6 @@ use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
-use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::simplify::intersect;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_var::Restriction;
@@ -658,7 +657,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         narrowed_type: Option<&Type>,
         f: &dyn Fn(&Type) -> Type,
     ) -> Type {
-        if let Restriction::Constraints(constraints) = q.restriction(self) {
+        if let Restriction::Constraints(constraints) = &*q.restriction(self) {
             let cur_constraints = if let Some(narrowed_type) = narrowed_type {
                 vec![narrowed_type]
             } else {
@@ -694,7 +693,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match (left.as_quantified(), right.as_quantified()) {
             (Some((left_q, left_narrow)), Some((right_q, right_narrow)))
                 if left_q == right_q
-                    && let Restriction::Constraints(constraints) = left_q.restriction(self) =>
+                    && let Restriction::Constraints(constraints) = &*left_q.restriction(self) =>
             {
                 if left_narrow.is_none() && right_narrow.is_none() {
                     return Some(
@@ -747,7 +746,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // We skip non-union bounds to avoid accidentally erasing `Self` typevars.
             (Some((left_q, left_narrow)), _)
                 if matches!(
-                    left_q.restriction(self),
+                    &*left_q.restriction(self),
                     Restriction::Constraints(_) | Restriction::Bound(Type::Union(_))
                 ) =>
             {
@@ -759,7 +758,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             (_, Some((right_q, right_narrow)))
                 if matches!(
-                    right_q.restriction(self),
+                    &*right_q.restriction(self),
                     Restriction::Constraints(_) | Restriction::Bound(Type::Union(_))
                 ) =>
             {
@@ -1587,13 +1586,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
     }
 
-    fn equality_class<'b>(&'b self, ty: &'b Type) -> Option<&'b Class> {
-        Some(match ty {
-            Type::ClassType(cls) => cls.class_object(),
-            Type::Literal(lit) => lit.value.general_class_type(self.stdlib).class_object(),
-            Type::LiteralString(_) => self.stdlib.str().class_object(),
-            _ => return None,
-        })
+    fn equality_class(&self, ty: &Type) -> Option<Class> {
+        ty.general_class_type(self).map(|cls| *cls.class_object())
     }
 
     fn equality_compatibility_group(&self, ty: &Type) -> Option<EqualityCompatibilityGroup> {
@@ -1625,7 +1619,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn equality_can_match_disjoint(&self, left: &Type, right: &Type) -> bool {
         let has_user_defined_eq = |ty: &Type| {
             self.equality_class(ty).is_some_and(|class| {
-                self.get_class_member_with_defining_class(class, &dunder::EQ)
+                self.get_class_member_with_defining_class(&class, &dunder::EQ)
                     .is_some_and(|eq| {
                         !typeshed().is_ok_and(|ts| ts.has_module(eq.defining_class.module_name()))
                     })
@@ -1637,7 +1631,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let compatibility_group = |ty: &Type| {
             self.equality_compatibility_group(ty).or_else(|| {
                 let class = self.equality_class(ty)?;
-                self.get_mro_for_class(class)
+                self.get_mro_for_class(&class)
                     .ancestors_no_object()
                     .iter()
                     .find_map(|ancestor| {

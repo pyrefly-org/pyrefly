@@ -43,6 +43,7 @@ use dupe::OptionDupedExt;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use ruff_python_ast::ModModule;
+use ruff_text_size::TextRange;
 
 use crate::alt::answers::Answers;
 use crate::alt::answers::LookupAnswer;
@@ -190,12 +191,19 @@ impl ModuleStateMut {
     // --- Compute Guards ---
 
     /// Blocks until `needed` is computed or this thread should make progress
-    /// toward computing it.
+    /// toward computing it. Before it first blocks, it calls `waiting`, and it drops what
+    /// `waiting` returned when it stops blocking.
     ///
     /// Returns `None` when `needed` is already computed.
     /// Returns `Some(guard)` when this thread should compute the next step.
-    pub(crate) fn try_start_compute(&self, needed: Step) -> Option<ComputeGuard<'_>> {
+    pub(crate) fn try_start_compute<W>(
+        &self,
+        needed: Step,
+        waiting: impl FnOnce() -> W,
+    ) -> Option<ComputeGuard<'_>> {
         let mut computing = self.computing.lock();
+        let mut waiting = Some(waiting);
+        let mut _waited = None;
         loop {
             if let Some(todo) = self.steps.next_step()
                 && todo <= needed
@@ -211,16 +219,26 @@ impl ModuleStateMut {
             } else {
                 return None;
             }
+            if let Some(waiting) = waiting.take() {
+                _waited = Some(waiting());
+            }
             self.computing_condvar.wait(&mut computing);
         }
     }
 
-    /// Blocks until this module is checked for `now` or this thread should clean it.
+    /// Blocks until this module is checked for `now` or this thread should clean it. Like
+    /// `try_start_compute`, it calls `waiting` before it first blocks.
     ///
     /// Returns `None` when the module is already checked for this epoch.
     /// Returns `Some(guard)` when this thread should clean the module.
-    pub(crate) fn try_start_clean(&self, now: Epoch) -> Option<CleanGuard<'_>> {
+    pub(crate) fn try_start_clean<W>(
+        &self,
+        now: Epoch,
+        waiting: impl FnOnce() -> W,
+    ) -> Option<CleanGuard<'_>> {
         let mut computing = self.computing.lock();
+        let mut waiting = Some(waiting);
+        let mut _waited = None;
         loop {
             if self.is_checked(now) {
                 return None;
@@ -231,6 +249,9 @@ impl ModuleStateMut {
                     state: self,
                     _computing: ComputingFlag { state: self },
                 });
+            }
+            if let Some(waiting) = waiting.take() {
+                _waited = Some(waiting());
             }
             self.computing_condvar.wait(&mut computing);
         }
@@ -411,9 +432,11 @@ impl CleanGuard<'_> {
     /// `current_step`.
     ///
     /// `clear_ast`: if true, also clear the AST (e.g., load contents changed).
-    pub(crate) fn rebuild(&self, clear_ast: bool, token: ReadToken<'_>, old: &mut OldData) {
+    ///
+    /// Returns the data of the version being replaced, for later diffing.
+    pub(crate) fn rebuild(&self, clear_ast: bool, token: ReadToken<'_>) -> OldData {
         let now = token.now();
-        self.writer().reset_for_rebuild(token, clear_ast, old);
+        let old = self.writer().reset_for_rebuild(token, clear_ast);
 
         // Atomically set computed = now and clear all dirty flags.
         //
@@ -439,6 +462,7 @@ impl CleanGuard<'_> {
         // Any reader that subsequently observes `checked == now` via
         // acquire-load is guaranteed to see all the writes above.
         self.writer().set_checked(token);
+        old
     }
 
     /// Finish clean without rebuild: module was not actually dirty.
@@ -481,6 +505,15 @@ pub(crate) trait ModuleStateReader {
             .or_else(|| {
                 self.get_solutions(token)
                     .map(|solutions| solutions.binding_errors().dupe())
+            })
+    }
+    /// The unchecked code that the binder found, as merged ranges.
+    fn unchecked(&self, token: ReadToken<'_>) -> Option<Arc<[TextRange]>> {
+        self.get_solutions(token)
+            .map(|solutions| solutions.unchecked().dupe())
+            .or_else(|| {
+                self.get_answers(token)
+                    .map(|answers| answers.bindings().unchecked().dupe())
             })
     }
     fn solve_errors(&self, token: ReadToken<'_>) -> Option<ModuleDiagnostics> {
@@ -553,5 +586,36 @@ impl ModuleStateReader for ModuleStateMut {
                 solutions.and_then(|solutions| solutions.module_ranges().duped())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn test_try_start_compute_calls_waiting_only_when_blocking() {
+        let state = ModuleStateMut::new(Require::Exports, Epoch::zero());
+        let guard = state
+            .try_start_compute(Step::Load, || panic!("no other thread computes the module"))
+            .unwrap();
+        let waited = AtomicBool::new(false);
+        thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                state
+                    .try_start_compute(Step::Load, || waited.store(true, Ordering::Relaxed))
+                    .is_some()
+            });
+            // The other thread cannot compute until the guard is dropped, so it waits.
+            while !waited.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            drop(guard);
+            assert!(waiter.join().unwrap());
+        });
     }
 }

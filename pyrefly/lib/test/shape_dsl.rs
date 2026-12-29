@@ -13,7 +13,6 @@ use pyrefly_types::dimension::is_gradual_size;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::quantified::QuantifiedKind;
-use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_level_dsl::MAX_HELPER_GRAPH_EDGES;
 use pyrefly_types::type_level_dsl::MAX_HELPER_GRAPH_NODES;
@@ -988,7 +987,7 @@ class Box[N: IntVar](Generic[N]): ...
     assert_eq!(param.kind(), QuantifiedKind::TypeVar);
     let other_int_var = get_class("IntVar", &handle("other"), &reader);
     assert!(matches!(
-        param.restriction(&type_env),
+        &*param.restriction(&type_env),
         Restriction::Bound(Type::ClassType(cls)) if *cls.class_object() == other_int_var
     ));
 }
@@ -1020,7 +1019,7 @@ class Box[Shape: IntTuple](Generic[Shape]): ...
     assert_eq!(param.kind(), QuantifiedKind::TypeVar);
     assert!(
         matches!(
-            param.restriction(&type_env),
+            &*param.restriction(&type_env),
             Restriction::Bound(Type::IntTuple(shape)) if shape.is_shapeless()
         ),
         "the shape_extensions.IntTuple bound should retain shape provenance"
@@ -1056,7 +1055,7 @@ class Box[Shape: IntTuple](Generic[Shape]): ...
     let lookalike_int_tuple = get_class("IntTuple", &handle("lookalike"), &reader);
     assert!(
         matches!(
-            ordinary_param.restriction(&type_env),
+            &*ordinary_param.restriction(&type_env),
             Restriction::Bound(Type::ClassType(bound_cls))
                 if *bound_cls.class_object() == lookalike_int_tuple
         ),
@@ -12548,6 +12547,24 @@ def test(concrete: Tensor[[2, 3]], gradual: Tensor, partial: Tensor[[2, int]], b
     assert_type(guarded(partial), Tensor[[2, 3]])
     assert_type(unguarded(gradual), Tensor[IntTuple])
     guarded(bad)  # E: element counts must match
+"#,
+);
+
+testcase!(
+    test_is_shapeless_tensor_keeps_shape,
+    shape_extensions_env_with_torch(),
+    r#"
+from shape_extensions import IntTuple
+from torch import Tensor
+from typing import assert_type
+
+def f(
+    x: Tensor[[2]], y: Tensor[IntTuple], xs: list[Tensor[[2]]], ys: list[Tensor[IntTuple]]
+) -> None:
+    if x is y:
+        assert_type(x, Tensor[[2]])
+    if xs is ys:
+        assert_type(xs, list[Tensor[[2]]])
 "#,
 );
 

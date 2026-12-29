@@ -6,6 +6,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use dupe::Clone_;
 use dupe::Copy_;
@@ -77,7 +78,7 @@ impl<Ans: LookupAnswer> TypeEnv for TypeOrder<'_, Ans> {
         self.0.class_def(cls)
     }
 
-    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a TParams {
+    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a Arc<TParams> {
         self.0.class_tparams(cls)
     }
 
@@ -183,6 +184,10 @@ impl<'solver, Ans: LookupAnswer> TypeOrder<'solver, Ans> {
 
     pub(crate) fn get_expandable_enum_member_count(self, cls: &Class) -> Option<usize> {
         self.0.get_expandable_enum_member_count(cls)
+    }
+
+    pub(crate) fn has_attr(self, ty: &Type, name: &Name) -> bool {
+        self.0.has_attr(ty, name)
     }
 
     pub(crate) fn instance_as_dunder_call(self, class_type: &ClassType) -> Option<Type> {

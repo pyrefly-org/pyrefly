@@ -41,12 +41,12 @@ use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::literal::Literal;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
-use pyrefly_types::quantified::TypeVarLike;
 use pyrefly_types::sentinel::SentinelName;
 use pyrefly_types::series::SeriesSchema;
 use pyrefly_types::shaped_array::IntTuple;
@@ -143,6 +143,8 @@ use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::CallContext;
+#[cfg(test)]
+use crate::test::inference_counts::record_inference;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TypeOrExpr<'a> {
@@ -752,16 +754,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Only known builtin implementations use the standard format mini-language.
     fn uses_custom_or_unknown_format(&self, ty: &Type) -> bool {
-        let cls = match ty {
-            Type::ClassType(cls) | Type::SelfType(cls) => cls,
-            Type::Literal(lit) => lit.value.general_class_type(self.stdlib),
-            _ => return false,
+        let Some(cls) = ty.general_class_type(self) else {
+            return false;
         };
         let mro = self.get_mro_for_class(cls.class_object());
         if !mro.linearization_complete() || self.extends_any(cls.class_object()) {
             return true;
         }
-        once(cls)
+        once(&*cls)
             .chain(mro.ancestors_no_object())
             .find(|ancestor| {
                 self.get_field_from_current_class_only(ancestor.class_object(), &dunder::FORMAT)
@@ -1027,6 +1027,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.expr_infer_without_shape_comment_impl(x, hint, errors, type_form_context, None)
     }
 
+    /// Every inference of an expression goes through here, with two exceptions: the callee
+    /// attribute of a call, which is inferred once per inference of its call, and a type form with
+    /// a shape comment. Tests count inferences here, excluding those inside a type form such as an
+    /// annotation.
     fn expr_infer_without_shape_comment_impl(
         &self,
         x: &Expr,
@@ -1035,6 +1039,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         type_form_context: Option<TypeFormContext<'_>>,
         iteration_element: Option<&Cell<Option<Type>>>,
     ) -> TypeInfo {
+        #[cfg(test)]
+        record_inference(self.module().name(), x.range(), type_form_context.is_some());
         // Assignment values and branches of conditional and boolean expressions are checked separately.
         let mut check_deprecation = !matches!(x, Expr::Named(..) | Expr::If(..) | Expr::BoolOp(..));
         let res = match x {
@@ -1059,9 +1065,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // already been checked.
                         check_deprecation = false;
                     }
+                    if let Some(context) = type_form_context
+                        && let Type::ClassDef(class) = base.ty()
+                        && let Some(lookup) =
+                            self.try_type_lookup_subscript(*class, x, context, errors)
+                    {
+                        TypeInfo::of_ty(lookup)
                     // A qualifier like `NotRequired[int]` is a legal runtime value, which
                     // typeshed types as `object`.
-                    if type_form_context.is_none()
+                    } else if type_form_context.is_none()
                         && let Type::Type(inner) = base.ty()
                         && matches!(
                             **inner,
@@ -1132,7 +1144,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if Ast::is_synthesized_empty_name(x) {
             TypeInfo::of_ty(self.heap.mk_any_error())
         } else {
-            let mut result = self.get_read(ShortIdentifier::expr_name(x)).clone();
+            let read = self.read_entry(ShortIdentifier::expr_name(x));
+            let mut result = self.get_idx(read.target).clone();
             if type_form_context.is_some()
                 && let Some(fallback) = self.class_scope_fallback(result.ty(), x.range)
             {
@@ -1186,8 +1199,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             // Complements PromoteForward for seeded captures.
-            if self.bindings().should_promote_at_range(x.range) {
-                result.map_ty(|ty| ty.promote_shallow(self.stdlib))
+            if read.promote {
+                result.map_ty(|ty| ty.promote_captured_read(self.stdlib))
             } else {
                 result
             }
@@ -1456,7 +1469,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                     "The return type of this lambda is unknown; it is inferred as an implicit `Any`".to_owned(),
                                 );
                             }
-                            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => self.error_unknown_from_error(
+                            Type::Any(style) if style.is_error() => self.error_unknown_from_error(
                                 callable_errors,
                                 lambda.body.range(),
                                 lambda.body.range(),
@@ -1804,7 +1817,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.specialize(&self.stdlib.slice_class_object(), elts, x.range(), errors)
             }
             Expr::IpyEscapeCommand(x) => {
-                if self.module().is_notebook() {
+                if self.module().source_type().is_ipynb() {
                     self.heap.mk_any_implicit()
                 } else {
                     self.error(
@@ -2348,11 +2361,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Expr::Starred(ExprStarred { value, .. }) => {
                     let ty = self.expr_infer(value, errors);
                     // Unpacking a tuple subclass, such as a `NamedTuple`, uses its underlying tuple's
-                    // elements unless it overrides `__iter__`; the iterable fallback below would only
-                    // recover their joined type.
-                    let ty = if let Type::ClassType(cls) | Type::SelfType(cls) = &ty
-                        && !self.has_iter_override(cls)
-                        && let Some(tuple) = self.as_tuple(cls)
+                    // elements unless it overrides `__iter__`; the fallback below would only recover
+                    // their joined type.
+                    let ty = if let Some(cls) = ty.general_class_type(self)
+                        && let Some(tuple) = self.as_tuple(&cls)
+                        && !self.has_tuple_iter_override(&cls)
                     {
                         self.heap.mk_tuple(tuple)
                     } else {
@@ -2377,7 +2390,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             hint_ts_iter.nth(usize::MAX);
                         }
                         _ => {
-                            if let Some(iterable_ty) = self.unwrap_iterable(&ty) {
+                            if let Some(iterable_ty) = self.unwrap_iteration(&ty) {
                                 if !unbounded.is_empty() {
                                     unbounded
                                         .push(self.heap.mk_unbounded_tuple(self.unions(suffix)));
@@ -3330,7 +3343,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ),
                 );
             }
-            Type::Any(AnyStyle::Error | AnyStyle::MissingImport) if from_error_here => self
+            Type::Any(style) if style.is_error() && from_error_here => self
                 .error_unknown_from_error(
                     errors,
                     x.attr.range,
@@ -3366,7 +3379,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) -> TypeInfo {
-        TypeInfo::at_facet(base, &FacetKind::Attribute(attr_name.clone()), || {
+        let facet = FacetKind::Attribute(attr_name.clone());
+        if self.current().tracing_enabled() && base.type_at_facet(&facet).is_some() {
+            self.record_narrowed_property_getter(base.ty(), attr_name, range);
+        }
+        TypeInfo::at_facet(base, &facet, || {
             self.attr_infer_for_type(base.ty(), attr_name, range, errors, context)
         })
     }
@@ -3717,18 +3734,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     (self.expr_infer_with_hint(value, hint, errors), None)
                 };
-                let unpacked_ty = self.promote_with_hint(
-                    unpacked_ty,
-                    value.range(),
-                    hint,
-                    HintCoercion::BestEffort,
-                );
-                if let Some(iterable_ty) = self.unwrap_iterable(&unpacked_ty) {
+                if let Some(iterable_ty) = self.unwrap_iteration(&unpacked_ty) {
                     self.observe_iteration_element(
                         observed.as_ref().unwrap_or(&iterable_ty),
                         iteration_types.as_mut(),
                     );
-                    iterable_ty
+                    self.promote_with_hint(
+                        iterable_ty,
+                        value.range(),
+                        elt_hint,
+                        HintCoercion::BestEffort,
+                    )
                 } else {
                     let ty = self.error(
                         errors,
@@ -3759,20 +3775,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     fn is_enum_class_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::ClassType(cls) | Type::SelfType(cls) => {
-                self.has_superclass(cls.class_object(), self.stdlib.enum_class().class_object())
-            }
             Type::Union(f) => f
                 .members
                 .iter()
                 .all(|variant| self.is_enum_class_type(variant)),
             Type::Intersect(f) => f.0.iter().any(|conjunct| self.is_enum_class_type(conjunct)),
-            _ => false,
+            _ => ty.general_class_type(self).is_some_and(|cls| {
+                self.has_superclass(cls.class_object(), self.stdlib.enum_class().class_object())
+            }),
         }
     }
 
     fn is_restricted_to_enum_class_def_type(&self, quantified: &Quantified) -> bool {
-        match quantified.restriction(self) {
+        match &*quantified.restriction(self) {
             Restriction::Unrestricted => false,
             Restriction::Bound(bound) => self.is_enum_class_type(bound),
             Restriction::Constraints(constraints) => {
@@ -3944,7 +3959,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let mut failures = Vec::new();
                     for member in specialized {
                         let snapshot = self.solver().snapshot_reachable_vars(&roots);
-                        let member_errors = if matches!(index_ty, Type::Any(AnyStyle::Error | AnyStyle::MissingImport)) {
+                        let member_errors = if index_ty.is_error() {
                             self.error_swallower()
                         } else {
                             self.error_collector()
@@ -4199,39 +4214,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_form_context,
                     errors,
                 ),
-                Type::Type(f) if matches!(&*f, Type::Quantified(q) if q.is_type_var()) => {
+                Type::Type(f)
+                    if matches!(&*f, Type::Quantified(q) if q.is_type_var() && self.is_restricted_to_enum_class_def_type(q)) =>
+                {
                     // Repeated match because pattern guards cannot move out of bindings.
                     let Type::Quantified(quantified) = *f else {
                         unreachable!("guarded by matches! above")
                     };
-                    let quantified = *quantified;
-                    let base_display_ty =
-                        self.heap.mk_type_of(self.heap.mk_quantified(quantified.clone()));
-                    if self.is_restricted_to_enum_class_def_type(&quantified) {
-                        if self.is_subset_eq(
-                            &self.expr_check(slice, None, errors),
-                            &self.heap.mk_class_type(self.stdlib.str().clone()),
-                        ) {
-                            quantified.to_type(self.heap)
-                        } else {
-                            self.error(
-                                errors,
-                                slice.range(),
-                                ErrorKind::BadIndex,
-                                format!(
-                                    "Enum type `{}` can only be indexed by strings",
-                                    self.display(base_display_ty)
-                                ),
-                            )
-                        }
+                    if self.is_subset_eq(
+                        &self.expr_check(slice, None, errors),
+                        &self.heap.mk_class_type(self.stdlib.str().clone()),
+                    ) {
+                        quantified.to_type(self.heap)
                     } else {
                         self.error(
                             errors,
-                            range,
-                            ErrorKind::UnsupportedOperation,
+                            slice.range(),
+                            ErrorKind::BadIndex,
                             format!(
-                                "`{}` is not subscriptable",
-                                self.display(base_display_ty)
+                                "Enum type `{}` can only be indexed by strings",
+                                self.display(
+                                    self.heap.mk_type_of(self.heap.mk_quantified(quantified))
+                                )
                             ),
                         )
                     }
@@ -4264,6 +4268,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         type_form_context,
                         errors,
                     )
+                }
+                // As in `class_subscript_infer`, a generic class takes type arguments.
+                Type::Type(ref inner)
+                    if !matches!(&**inner, Type::ClassType(cls) if !cls.targs().is_empty())
+                        && let Some(result) =
+                            self.call_class_getitem(&base, slice, range, errors) =>
+                {
+                    result
                 }
                 Type::Tuple(ref tuple) => self.infer_tuple_subscript(
                     tuple.clone(),
@@ -4540,7 +4552,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     aliases,
                 ),
                 Type::Quantified(ref q) if q.is_type_var() && q.restriction(self).is_restricted() => {
-                    match q.restriction(self) {
+                    match &*q.restriction(self) {
                         Restriction::Bound(bound) => self
                             .subscript_infer_for_type_with_key_present_inner(
                                 SubscriptTarget {
@@ -4693,11 +4705,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn is_builtin_abs_call(&self, call: &ExprCall) -> bool {
-        matches!(
-            self.expr_infer(&call.func, &self.error_swallower())
-                .to_func_kind(),
-            Some(FunctionKind::Def(id)) if id.has_toplevel_qname(self, "builtins", "abs")
-        )
+        self.expr_infer(&call.func, &self.error_swallower())
+            .to_func_kind()
+            .is_some_and(|kind| kind.is(KnownFunction::Abs))
     }
 
     /// Parse a single dimension expression (recursive helper).
@@ -5203,6 +5213,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .mk_type_of(self.specialize(cls, vec![target_ty], range, errors))
     }
 
+    /// Subscript the class object `class_ty` with its `__class_getitem__`, or the `__getitem__` of
+    /// its metaclass, if it has either.
+    fn call_class_getitem(
+        &self,
+        class_ty: &Type,
+        slice: &Expr,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let args = [CallArg::expr(slice)];
+        let context = || ErrorContext::Index(self.for_display(class_ty.clone()));
+        // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
+        // LookupResult or an Optional type, that we could use here to avoid the double lookup.
+        if self.has_attr(class_ty, &dunder::CLASS_GETITEM) {
+            Some(self.call_method_or_error(
+                class_ty,
+                &dunder::CLASS_GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+            ))
+        } else {
+            self.call_magic_dunder_method(
+                class_ty,
+                &dunder::GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+                true,
+            )
+        }
+    }
+
     fn class_subscript_infer(
         &self,
         cls: &Class,
@@ -5221,41 +5268,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let metadata = self.get_metadata_for_class(cls);
                 !metadata.has_base_any() && !metadata.is_new_type()
             };
-        let class_getitem_result = if allow_dunder_lookup {
-            let class_ty = self.heap.mk_class_def(cls.dupe());
-            // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
-            // LookupResult or an Optional type, that we could use here to avoid the double lookup.
-            if self.has_attr(&class_ty, &dunder::CLASS_GETITEM) {
-                Some(self.call_method_or_error(
-                    &class_ty,
-                    &dunder::CLASS_GETITEM,
-                    range,
-                    &[CallArg::expr(slice)],
-                    &[],
-                    errors,
-                    Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let metaclass_getitem_result = if class_getitem_result.is_none() && allow_dunder_lookup {
-            self.call_magic_dunder_method(
-                &class_ty,
-                &dunder::GETITEM,
-                range,
-                &[CallArg::expr(slice)],
-                &[],
-                errors,
-                Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                true,
-            )
-        } else {
-            None
-        };
-        if let Some(result) = class_getitem_result.or(metaclass_getitem_result) {
+        if allow_dunder_lookup
+            && let Some(result) = self.call_class_getitem(&class_ty, slice, range, errors)
+        {
             result
         } else {
             let targs = self.parse_class_type_args(cls, xs.iter(), type_form_context, errors);

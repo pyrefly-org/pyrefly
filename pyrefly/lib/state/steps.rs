@@ -19,8 +19,10 @@ use pyrefly_build::handle::Handle;
 use pyrefly_config::base::ClassDecoratorBehavior;
 use pyrefly_config::base::InferReturnTypes;
 use pyrefly_config::base::RecursionLimitConfig;
+use pyrefly_config::config::ConfigFile;
 use pyrefly_python::ignore::PhysicalLines;
 use pyrefly_python::module_key::ModuleKey;
+use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_step_slot::Reclaim;
 use pyrefly_step_slot::StepSlot;
@@ -59,6 +61,48 @@ pub(crate) struct PysaContext<'a> {
     pub(crate) stdlib: Arc<Stdlib>,
 }
 
+/// The settings of a module that its steps are computed with. A change of any of them changes what
+/// the steps compute, even where the module and everything it imports stay the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StepSettings {
+    check_unannotated_defs: bool,
+    infer_return_types: InferReturnTypes,
+    class_decorator_behavior: ClassDecoratorBehavior,
+    infer_with_first_use: bool,
+    use_shape_comments_and_stubs: bool,
+    strict_partial_subtyping: bool,
+    legacy_overload_expansion: bool,
+    legacy_generator_send_type: bool,
+    treat_all_caps_as_final: bool,
+    infer_param_types_from_docstring: bool,
+    reveal_type_qualified_names: bool,
+    recursion_limit_config: Option<RecursionLimitConfig>,
+    /// Whether to look for overlapping overloads. Only a module whose errors are computed needs it.
+    overload_check_required: bool,
+}
+
+impl StepSettings {
+    /// The settings that `config` gives the module at `path` when it is computed at `require`.
+    pub(crate) fn new(config: &ConfigFile, path: &ModulePath, require: Require) -> Self {
+        Self {
+            check_unannotated_defs: config.check_unannotated_defs(path),
+            infer_return_types: config.infer_return_types(path),
+            class_decorator_behavior: config.class_decorator_behavior(path),
+            infer_with_first_use: config.infer_with_first_use(path),
+            use_shape_comments_and_stubs: config.use_shape_comments_and_stubs(),
+            strict_partial_subtyping: config.strict_partial_subtyping(path),
+            legacy_overload_expansion: config.legacy_overload_expansion(path),
+            legacy_generator_send_type: config.legacy_generator_send_type(path),
+            treat_all_caps_as_final: config.treat_all_caps_as_final(path),
+            infer_param_types_from_docstring: config.infer_param_types_from_docstring(path),
+            reveal_type_qualified_names: config.reveal_type_qualified_names,
+            recursion_limit_config: config.recursion_limit_config(),
+            overload_check_required: require.compute_errors()
+                && config.errors(path).overload_check_required(),
+        }
+    }
+}
+
 pub(crate) struct Context<'a, Lookup> {
     pub(crate) require: Require,
     pub(crate) key: ModuleKey,
@@ -67,20 +111,8 @@ pub(crate) struct Context<'a, Lookup> {
     pub(crate) uniques: &'a UniqueFactory,
     pub(crate) stdlib: &'a Stdlib,
     pub(crate) lookup: &'a Lookup,
-    pub(crate) check_unannotated_defs: bool,
-    pub(crate) infer_return_types: InferReturnTypes,
-    pub(crate) class_decorator_behavior: ClassDecoratorBehavior,
-    pub(crate) infer_with_first_use: bool,
+    pub(crate) settings: StepSettings,
     pub(crate) tensor_shapes: bool,
-    pub(crate) use_shape_comments_and_stubs: bool,
-    pub(crate) strict_callable_subtyping: bool,
-    pub(crate) strict_partial_subtyping: bool,
-    pub(crate) legacy_overload_expansion: bool,
-    pub(crate) legacy_generator_send_type: bool,
-    pub(crate) treat_all_caps_as_final: bool,
-    pub(crate) infer_param_types_from_docstring: bool,
-    pub(crate) reveal_type_qualified_names: bool,
-    pub(crate) recursion_limit_config: Option<RecursionLimitConfig>,
     /// Pysa context for building PysaSolutions during the Solutions step.
     pub(crate) pysa_context: Option<PysaContext<'a>>,
     /// Build compact CinderX solutions during the Solutions step.
@@ -174,7 +206,7 @@ const STEP_SOLUTIONS: u8 = 4;
 /// Sentinel value representing no step computed.
 const STEP_NONE: u8 = 0xFF;
 
-#[derive(Debug, Clone, Copy, Dupe, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Dupe, Eq, PartialEq, Hash, PartialOrd, Ord)]
 #[derive(Display, Sequence)]
 pub enum Step {
     Load = STEP_LOAD as isize,
@@ -336,30 +368,11 @@ impl StepsMut {
         Self::from_frozen(&Steps::default(), checked)
     }
 
-    /// Create a `StepsMut` with pre-computed load data, marking the Load
-    /// step as completed. Used by `report_timings` to re-run subsequent
-    /// steps without re-doing I/O.
-    pub(crate) fn new_loaded(load: Arc<Load>) -> Self {
-        Self::from_frozen(
-            &Steps {
-                last_step: Some(Step::Load),
-                load: Some(load),
-                ..Steps::default()
-            },
-            Epoch::zero(),
-        )
-    }
-
     /// A writer for the module's steps.
     ///
     /// # Safety
     /// The caller holds the module's computing flag for the writer's lifetime.
     pub(crate) unsafe fn writer(&self) -> StepsWriter<'_> {
-        StepsWriter(self)
-    }
-
-    /// A writer for steps that no other thread can see.
-    pub(crate) fn writer_mut(&mut self) -> StepsWriter<'_> {
         StepsWriter(self)
     }
 
@@ -506,8 +519,7 @@ impl StepsMut {
     }
 }
 
-/// The right to compute and clean a module's steps: held by the holder of its computing flag, or by the owner
-/// of steps that no other thread can see.
+/// The right to compute and clean a module's steps, held by the holder of its computing flag.
 pub(crate) struct StepsWriter<'a>(&'a StepsMut);
 
 impl StepsWriter<'_> {
@@ -606,26 +618,23 @@ impl StepsWriter<'_> {
 
     /// Reset steps for recomputation. Optionally clears AST, always clears
     /// exports/answers/solutions (returning them as `OldData` for later diffing).
-    pub(crate) fn reset_for_rebuild(
-        &self,
-        token: ReadToken<'_>,
-        clear_ast: bool,
-        old: &mut OldData,
-    ) {
+    pub(crate) fn reset_for_rebuild(&self, token: ReadToken<'_>, clear_ast: bool) -> OldData {
         let steps = self.0;
         assert!(
             !steps.is_checked(token.now),
             "a module is reset only before it is checked in the current epoch"
         );
         // SAFETY: as in `StepsWriter::store_load`.
-        unsafe {
+        let old = unsafe {
             if clear_ast {
                 drop(steps.ast.remove(&steps.reclaim));
             }
-            old.exports = steps.exports.remove(&steps.reclaim);
-            old.answers = steps.answers.remove(&steps.reclaim);
-            old.solutions = steps.solutions.remove(&steps.reclaim);
-        }
+            OldData {
+                exports: steps.exports.remove(&steps.reclaim),
+                answers: steps.answers.remove(&steps.reclaim),
+                solutions: steps.solutions.remove(&steps.reclaim),
+            }
+        };
         // SAFETY: the module is not checked in the current epoch, so nothing evicts the Ast.
         let has_ast = unsafe { self.get(&steps.ast) }.is_some();
         let new_last_step = if has_ast {
@@ -638,6 +647,7 @@ impl StepsWriter<'_> {
         // Relaxed is fine here because the caller will release-store on `checked`,
         // which synchronizes this write with readers.
         steps.current_step.store(new_last_step, Ordering::Relaxed);
+        old
     }
 }
 
@@ -732,14 +742,13 @@ impl Step {
         exports: Arc<Exports>,
     ) -> Arc<Answers> {
         let solver = Solver::new(SolverConfig {
-            class_decorator_behavior: ctx.class_decorator_behavior,
-            infer_with_first_use: ctx.infer_with_first_use,
+            class_decorator_behavior: ctx.settings.class_decorator_behavior,
+            infer_with_first_use: ctx.settings.infer_with_first_use,
             tensor_shapes: ctx.tensor_shapes,
-            strict_callable_subtyping: ctx.strict_callable_subtyping,
-            strict_partial_subtyping: ctx.strict_partial_subtyping,
-            legacy_overload_expansion: ctx.legacy_overload_expansion,
-            legacy_generator_send_type: ctx.legacy_generator_send_type,
-            reveal_type_qualified_names: ctx.reveal_type_qualified_names,
+            strict_partial_subtyping: ctx.settings.strict_partial_subtyping,
+            legacy_overload_expansion: ctx.settings.legacy_overload_expansion,
+            legacy_generator_send_type: ctx.settings.legacy_generator_send_type,
+            reveal_type_qualified_names: ctx.settings.reveal_type_qualified_names,
         });
         let enable_index = ctx.require.keep_index();
         let enable_trace =
@@ -755,12 +764,12 @@ impl Step {
             *ctx.sys_info,
             load.error_style,
             enable_trace,
-            ctx.check_unannotated_defs,
-            ctx.require.keep_index(),
-            ctx.infer_return_types,
-            ctx.treat_all_caps_as_final,
-            ctx.infer_param_types_from_docstring,
-            ctx.use_shape_comments_and_stubs,
+            ctx.settings.check_unannotated_defs,
+            enable_index,
+            ctx.settings.infer_return_types,
+            ctx.settings.treat_all_caps_as_final,
+            ctx.settings.infer_param_types_from_docstring,
+            ctx.settings.use_shape_comments_and_stubs,
         );
         Arc::new(Answers::new(
             bindings,
@@ -768,8 +777,7 @@ impl Step {
             enable_index,
             enable_trace,
             load.error_style,
-            load.error_style != ErrorStyle::Never
-                && ctx.lookup.error_display_config().overload_check_required(),
+            ctx.settings.overload_check_required,
         ))
     }
 
@@ -803,7 +811,7 @@ impl Step {
                 || ctx.require.keep_answers()
                 || ctx.pysa_context.is_some()
                 || ctx.cinderx_enabled,
-            ctx.recursion_limit_config,
+            ctx.settings.recursion_limit_config,
             pysa_context.as_ref(),
             ctx.cinderx_enabled,
         );

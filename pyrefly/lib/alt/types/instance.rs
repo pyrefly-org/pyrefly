@@ -12,6 +12,7 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::simplify::intersect;
 use pyrefly_types::simplify::unions;
 use pyrefly_types::stdlib::Stdlib;
@@ -111,7 +112,12 @@ impl<'a> Instance<'a> {
             }
             InstanceKind::TypeVar(q) => {
                 let quantified_ty = q.clone().to_type(heap);
-                let ub = match q.restriction(env) {
+                // `__new__` is a static method, so the instance that it is read from does not
+                // narrow the `cls` that it takes.
+                if q.identity().origin == QuantifiedOrigin::SelfOf {
+                    return quantified_ty;
+                }
+                let ub = match &*q.restriction(env) {
                     Restriction::Unrestricted => return quantified_ty,
                     Restriction::Bound(b) => b.clone(),
                     Restriction::Constraints(cs) => unions(cs.clone(), env, heap),
@@ -143,39 +149,37 @@ impl<'a> Instance<'a> {
 
     /// Looking up a classmethod/staticmethod from an instance base has class-like
     /// lookup behavior. When this happens, we convert from an instance base to a class base.
-    pub(crate) fn to_class_base(&self) -> ClassBase {
+    pub(crate) fn to_class_base(&self, heap: &TypeHeap, env: &dyn TypeEnv) -> ClassBase {
+        let cls = ClassType::new(self.class.dupe(), self.targs.clone());
         match &self.kind {
-            InstanceKind::ClassType(cls) => ClassBase::ClassType((*cls).clone()),
-            InstanceKind::SelfType => {
-                ClassBase::SelfType(ClassType::new(self.class.dupe(), self.targs.clone()))
+            InstanceKind::SelfType => ClassBase::SelfType(cls),
+            InstanceKind::Protocol(_) | InstanceKind::TypeVar(_) => {
+                ClassBase::WithSelf(cls, self.to_type(heap, env))
             }
-            InstanceKind::Protocol(self_type) => ClassBase::Protocol(
-                ClassType::new(self.class.dupe(), self.targs.clone()),
-                self_type.clone(),
-            ),
-            InstanceKind::TypeVar(q) => ClassBase::Quantified(
-                q.clone(),
-                ClassType::new(self.class.dupe(), self.targs.clone()),
-            ),
-            _ => ClassBase::ClassType(ClassType::new(self.class.dupe(), self.targs.clone())),
+            _ => ClassBase::ClassType(cls),
         }
     }
 
-    pub(crate) fn to_descriptor_base(&self) -> DescriptorBase {
+    pub(crate) fn to_descriptor_base(&self, heap: &TypeHeap, env: &dyn TypeEnv) -> DescriptorBase {
         match &self.kind {
-            InstanceKind::SelfType => {
-                DescriptorBase::SelfInstance(ClassType::new(self.class.dupe(), self.targs.clone()))
+            InstanceKind::ClassType(_) | InstanceKind::TypeVar(_) | InstanceKind::SelfType => {
+                DescriptorBase::Instance {
+                    obj: self.to_type(heap, env),
+                    class: *self.class,
+                }
             }
-            InstanceKind::ClassType(cls) => DescriptorBase::Instance((*cls).clone()),
+            InstanceKind::Metaclass(cls) => DescriptorBase::MetaclassInstance {
+                cls: cls.clone(),
+                metaclass: ClassType::new(self.class.dupe(), self.targs.clone()),
+            },
             // A descriptor is never constructed for a TypedDict field, which is a dict key
             // rather than an attribute, so `TypedDict` needs no special case here.
             // TODO(rechen): a descriptor in a TypedDict should be an error at class creation time.
-            InstanceKind::TypedDict
-            | InstanceKind::Protocol(..)
-            | InstanceKind::Metaclass(..)
-            | InstanceKind::TypeVar(..)
-            | InstanceKind::LiteralString => {
-                DescriptorBase::Instance(ClassType::new(self.class.dupe(), self.targs.clone()))
+            InstanceKind::TypedDict | InstanceKind::Protocol(..) | InstanceKind::LiteralString => {
+                DescriptorBase::Instance {
+                    obj: heap.mk_class_type(ClassType::new(self.class.dupe(), self.targs.clone())),
+                    class: *self.class,
+                }
             }
         }
     }

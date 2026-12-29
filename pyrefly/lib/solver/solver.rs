@@ -21,6 +21,7 @@ use itertools::Either;
 use itertools::Itertools;
 use pyrefly_config::base::ClassDecoratorBehavior;
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_python::module_key::ModuleKey;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::ParamList;
@@ -38,7 +39,10 @@ use pyrefly_types::function::Function;
 use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::module::ModuleType;
+use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedIdentity;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::shaped_array::IntTuple;
@@ -47,8 +51,10 @@ use pyrefly_types::simplify::simplify_tuples_and_distribute_unpacking;
 use pyrefly_types::simplify::unions;
 use pyrefly_types::simplify::unions_with_literals;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tparam_scope::TParamScope;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
+use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::type_var::ShapeExtensionRestriction;
 use pyrefly_types::types::AnyStyle;
@@ -375,7 +381,7 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Variable {
                 } else {
                     "Quantified"
                 };
-                let k = q.kind;
+                let k = q.kind();
                 if let Some(t) = q.default(env) {
                     write!(f, "{label}({k}, default={})", t.display_with(env))
                 } else {
@@ -571,7 +577,6 @@ pub(crate) struct SolverConfig {
     pub(crate) class_decorator_behavior: ClassDecoratorBehavior,
     pub(crate) infer_with_first_use: bool,
     pub(crate) tensor_shapes: bool,
-    pub(crate) strict_callable_subtyping: bool,
     pub(crate) strict_partial_subtyping: bool,
     pub(crate) legacy_overload_expansion: bool,
     pub(crate) legacy_generator_send_type: bool,
@@ -604,10 +609,10 @@ fn effective_restriction<'a>(
     quantified: &'a Quantified,
     bound_override: &'a Option<Box<Restriction>>,
     env: &'a dyn TypeEnv,
-) -> &'a Restriction {
+) -> Cow<'a, Restriction> {
     bound_override
         .as_deref()
-        .unwrap_or_else(|| quantified.restriction(env))
+        .map_or_else(|| quantified.restriction(env), Cow::Borrowed)
 }
 
 /// The type that an unsolved quantified variable becomes: the gradual form of its parameter,
@@ -628,12 +633,15 @@ pub(crate) struct Solver {
     variables: CachePadded<Mutex<Variables>>,
     instantiation_errors: CachePadded<RwLock<SmallMap<Var, TypeVarSpecializationError>>>,
     /// Cross-call cache for protocol conformance results.
-    /// Only caches results for types that contain no Vars, to ensure
-    /// soundness across different subset contexts.
-    protocol_cache: CachePadded<Mutex<HashMap<(Type, Type), Result<(), SubsetError>>>>,
+    /// Only caches results for types that contain no Vars, keyed by the call context they were
+    /// computed in, to ensure soundness across different subset contexts.
+    protocol_cache:
+        CachePadded<Mutex<HashMap<(Type, Type, PersistentCacheContext), Result<(), SubsetError>>>>,
     /// Cross-call cache for TypedDict subset results.
-    /// Like protocol_cache, only caches Var-free types.
-    typed_dict_cache: CachePadded<Mutex<HashMap<(ClassType, ClassType), Result<(), SubsetError>>>>,
+    /// Like protocol_cache, only caches Var-free types, keyed by call context.
+    typed_dict_cache: CachePadded<
+        Mutex<HashMap<(ClassType, ClassType, PersistentCacheContext), Result<(), SubsetError>>>,
+    >,
     pub(crate) heap: TypeHeap,
     pub(crate) config: SolverConfig,
 }
@@ -650,6 +658,13 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for Solver {
 /// A number chosen such that all practical types are less than this depth,
 /// but we don't want to stack overflow.
 const TYPE_LIMIT: usize = 20;
+
+/// What stays the same while `resolve_vars` traverses a type.
+struct VarResolution<'a> {
+    policy: VarExpansionPolicy,
+    recurser: &'a VarRecurser,
+    env: &'a dyn TypeEnv,
+}
 
 /// Policy for how `resolve_vars` handles unsolved variables.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -670,20 +685,6 @@ enum NewBound {
     UpdateExistingBound(Type),
     /// The new bound should be appended to the existing bounds.
     AddBound(Type),
-}
-
-/// Result of `with_snapshot`, which performs an `is_subset_eq` call with var snapshotting.
-pub(crate) enum SubsetWithSnapshotResult {
-    /// `is_subset_eq` call was successful.
-    Ok,
-    /// `is_subset_eq` call failed.
-    Err(SubsetError),
-}
-
-impl SubsetWithSnapshotResult {
-    pub(crate) fn is_ok(&self) -> bool {
-        matches!(self, SubsetWithSnapshotResult::Ok)
-    }
 }
 
 impl Solver {
@@ -712,10 +713,11 @@ impl Solver {
         &self,
         got: &Type,
         want: &Type,
+        context: PersistentCacheContext,
     ) -> Option<Result<(), SubsetError>> {
         self.protocol_cache
             .lock()
-            .get(&(got.clone(), want.clone()))
+            .get(&(got.clone(), want.clone(), context))
             .cloned()
     }
 
@@ -730,21 +732,23 @@ impl Solver {
         &self,
         got: &Type,
         want: &Type,
+        context: PersistentCacheContext,
         result: &Result<(), SubsetError>,
     ) {
         self.protocol_cache
             .lock()
-            .insert((got.clone(), want.clone()), result.clone());
+            .insert((got.clone(), want.clone(), context), result.clone());
     }
 
     pub(crate) fn check_typed_dict_cache(
         &self,
         got: &ClassType,
         want: &ClassType,
+        context: PersistentCacheContext,
     ) -> Option<Result<(), SubsetError>> {
         self.typed_dict_cache
             .lock()
-            .get(&(got.clone(), want.clone()))
+            .get(&(got.clone(), want.clone(), context))
             .cloned()
     }
 
@@ -752,6 +756,7 @@ impl Solver {
         &self,
         got: &ClassType,
         want: &ClassType,
+        context: PersistentCacheContext,
         result: &Result<(), SubsetError>,
         type_order: TypeOrder<'_, Ans>,
     ) {
@@ -762,7 +767,7 @@ impl Solver {
         }
         self.typed_dict_cache
             .lock()
-            .insert((got.clone(), want.clone()), result.clone());
+            .insert((got.clone(), want.clone(), context), result.clone());
     }
 
     /// Force all non-recursive Vars in `vars`.
@@ -903,7 +908,7 @@ impl Solver {
                 bound_override,
                 ..
             } if bounds.is_empty() => {
-                match effective_restriction(quantified, bound_override, env) {
+                match &*effective_restriction(quantified, bound_override, env) {
                     Restriction::Bound(bound) => Some(bound.clone()),
                     _ => None,
                 }
@@ -1032,14 +1037,11 @@ impl Solver {
                 }
                 VariableNode::Root(variable, _) => match variable.as_ref() {
                     Variable::Quantified {
-                        quantified,
+                        quantified: _,
                         bounds,
                         bound_override,
                         ignore_default: _,
                     } => {
-                        pending.extend(
-                            Type::Quantified(Box::new(quantified.clone())).collect_all_vars(),
-                        );
                         pending.extend(
                             bounds
                                 .lower
@@ -1059,19 +1061,10 @@ impl Solver {
                             .chain(&bounds.upper)
                             .flat_map(Type::collect_all_vars),
                     ),
-                    // A receiver stores its bound, which can contain variables.
-                    Variable::Answer { ty, restricted, .. } => {
-                        pending.extend(ty.collect_all_vars());
-                        if let Some(restricted) = restricted {
-                            pending.extend(
-                                Type::Quantified(Box::new(restricted.param.clone()))
-                                    .collect_all_vars(),
-                            );
-                        }
-                    }
-                    Variable::PartialQuantified(quantified) => pending
-                        .extend(Type::Quantified(Box::new(quantified.clone())).collect_all_vars()),
-                    Variable::PartialContained(_) | Variable::Recursive => {}
+                    Variable::Answer { ty, .. } => pending.extend(ty.collect_all_vars()),
+                    Variable::PartialQuantified(_)
+                    | Variable::PartialContained(_)
+                    | Variable::Recursive => {}
                 },
             }
         }
@@ -1128,18 +1121,15 @@ impl Solver {
         &self,
         vars: &[Var],
         f: impl FnOnce() -> Result<(), SubsetError>,
-    ) -> SubsetWithSnapshotResult {
+    ) -> Result<(), SubsetError> {
         if vars.is_empty() {
             // Fast path - no var snapshotting needed.
-            return f().map_or_else(SubsetWithSnapshotResult::Err, |_| {
-                SubsetWithSnapshotResult::Ok
-            });
+            return f();
         }
         let snapshot = self.snapshot_exact_vars(vars);
         let res = match (f(), self.has_new_instantiation_errors(&snapshot)) {
-            (Ok(()), false) => SubsetWithSnapshotResult::Ok,
-            (Ok(()), true) => SubsetWithSnapshotResult::Err(SubsetError::Other),
-            (Err(e), _) => SubsetWithSnapshotResult::Err(e),
+            (Ok(()), true) => Err(SubsetError::Other),
+            (res, _) => res,
         };
         if !res.is_ok() {
             self.restore_vars(snapshot);
@@ -1248,6 +1238,47 @@ impl Solver {
         .expect("a nonempty overload table produces at least one result")
     }
 
+    /// Run `f` with each unsolved var in `vars` standing for a type parameter of its own. A subset
+    /// check in `f` succeeds only if it would succeed whatever the vars are later solved to, and it
+    /// cannot solve them.
+    pub(crate) fn with_opaque_vars<T>(
+        &self,
+        vars: &[Var],
+        module: ModuleKey,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        if vars.is_empty() {
+            return f(); // avoid acquiring locks
+        }
+        let snapshot = self.snapshot_exact_vars(vars);
+        {
+            let variables = self.variables.lock();
+            // Count down, because other quantifieds without a definition count up from zero.
+            for (var, index) in vars.iter().zip((0..=u32::MAX).rev()) {
+                let anchor = AnchorIndex::new(QuantifiedAnchor::None, index);
+                let mut variable = variables.get_mut(*var);
+                let opaque = match &*variable {
+                    Variable::Answer { .. } => continue,
+                    Variable::Quantified { quantified, .. }
+                    | Variable::PartialQuantified(quantified) => {
+                        quantified.clone().with_anchor(anchor)
+                    }
+                    Variable::PartialContained(_) | Variable::Unwrap(_) | Variable::Recursive => {
+                        Quantified::type_var(
+                            Name::new_static("T"),
+                            QuantifiedIdentity::new(module, anchor, QuantifiedOrigin::synthetic()),
+                            PreInferenceVariance::Invariant,
+                        )
+                    }
+                };
+                *variable = Variable::answer(self.heap.mk_quantified(opaque));
+            }
+        }
+        let result = f();
+        self.restore_vars(snapshot);
+        result
+    }
+
     /// Finish the type returned from a function call.
     pub(crate) fn for_return_boundary(
         &self,
@@ -1291,18 +1322,27 @@ impl Solver {
         recurser: &VarRecurser,
         env: &dyn TypeEnv,
     ) {
-        self.resolve_vars_with_limit(t, TYPE_LIMIT, policy, recurser, None, env);
+        let resolution = VarResolution {
+            policy,
+            recurser,
+            env,
+        };
+        self.resolve_vars_with_limit(t, TYPE_LIMIT, None, &TParamScope::empty(), &resolution);
     }
 
     fn resolve_vars_with_limit(
         &self,
         t: &mut Type,
         limit: usize,
-        policy: VarExpansionPolicy,
-        recurser: &VarRecurser,
         query_var: Option<Var>,
-        env: &dyn TypeEnv,
+        scope: &TParamScope,
+        resolution: &VarResolution,
     ) {
+        let VarResolution {
+            policy,
+            recurser,
+            env,
+        } = *resolution;
         if limit == 0 {
             *t = self.heap.mk_any_implicit();
         } else if let Type::Var(x) = t {
@@ -1315,14 +1355,8 @@ impl Solver {
                         *t = ty.clone();
                         drop(variable);
                         drop(lock);
-                        self.resolve_vars_with_limit(
-                            t,
-                            limit - 1,
-                            policy,
-                            recurser,
-                            query_var,
-                            env,
-                        );
+                        scope.place(t);
+                        self.resolve_vars_with_limit(t, limit - 1, query_var, scope, resolution);
                     }
                     Variable::Quantified { bounds, .. } | Variable::Unwrap(bounds)
                         if policy == VarExpansionPolicy::ExpandWithBounds
@@ -1331,14 +1365,8 @@ impl Solver {
                         *t = bound;
                         drop(variable);
                         drop(lock);
-                        self.resolve_vars_with_limit(
-                            t,
-                            limit - 1,
-                            policy,
-                            recurser,
-                            query_var,
-                            env,
-                        );
+                        scope.place(t);
+                        self.resolve_vars_with_limit(t, limit - 1, query_var, scope, resolution);
                     }
                     _ if policy == VarExpansionPolicy::Force => {
                         drop(variable);
@@ -1364,14 +1392,8 @@ impl Solver {
                         *t = ty;
                         drop(e);
                         drop(lock);
-                        self.resolve_vars_with_limit(
-                            t,
-                            limit - 1,
-                            policy,
-                            recurser,
-                            query_var,
-                            env,
-                        );
+                        scope.place(t);
+                        self.resolve_vars_with_limit(t, limit - 1, query_var, scope, resolution);
                     }
                     _ => {}
                 }
@@ -1379,8 +1401,8 @@ impl Solver {
                 *t = self.heap.mk_any_implicit();
             }
         } else {
-            t.recurse_mut(&mut |t| {
-                self.resolve_vars_with_limit(t, limit - 1, policy, recurser, query_var, env)
+            t.recurse_in_scope_mut(scope, &mut |t, scope| {
+                self.resolve_vars_with_limit(t, limit - 1, query_var, scope, resolution)
             });
         }
     }
@@ -1453,12 +1475,7 @@ impl Solver {
     fn simplify_mut(&self, t: &mut Type, env: &dyn TypeEnv) {
         t.transform_mut(&mut |x| {
             if let Type::Union(u) = x {
-                let mut merged = unions(mem::take(&mut u.members), env, &self.heap);
-                // Preserve union display names during simplification
-                if let Type::Union(merged_u) = &mut merged {
-                    merged_u.display_name.0 = u.display_name.0.take();
-                }
-                *x = merged;
+                *x = u.map_members(|members| unions(members, env, &self.heap));
             }
             if let Type::Intersect(y) = x {
                 *x = intersect(mem::take(&mut y.0), y.1.clone(), env, &self.heap);
@@ -1697,7 +1714,7 @@ impl Solver {
         let qs = params.iter().collect::<Vec<_>>();
         let vs = self.fresh_quantified_vars_with(&qs, uniques, ignore_default, env);
         let ts = vs.0.map(|v| v.to_type(&self.heap));
-        let t = t.subst(&qs.into_iter().zip(&ts).collect());
+        let t = t.subst(&qs.into_iter().map(Quantified::id).zip(&ts).collect());
         (vs, t)
     }
 
@@ -1709,7 +1726,9 @@ impl Solver {
     /// instantiate the tparams that appear in the first parameter.
     ///
     /// Returns a callable with the first parameter removed, substituted with
-    /// instantiations provided by applying the first argument.
+    /// instantiations provided by applying the first argument, or `None` if the first argument
+    /// is not assignable to the first parameter or violates the bound or constraints of a type
+    /// parameter that it solves.
     pub(crate) fn instantiate_callable_self(
         &self,
         tparams: &TParams,
@@ -1719,7 +1738,7 @@ impl Solver {
         uniques: &UniqueFactory,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
         env: &dyn TypeEnv,
-    ) -> Callable {
+    ) -> Option<Callable> {
         // Collect tparams that appear in the first parameter.
         let mut qs = Vec::new();
         self_param.for_each_quantified(&mut |q| {
@@ -1729,23 +1748,21 @@ impl Solver {
         });
 
         if qs.is_empty() {
-            return callable;
+            return Some(callable);
         }
         // Substitute fresh vars for the quantifieds in the self param.
         let vs = self.fresh_quantified_vars(&qs, uniques, env);
         let ts = vs.0.map(|v| v.to_type(&self.heap));
-        let mp = qs.into_iter().zip(&ts).collect();
+        let mp = qs.into_iter().map(Quantified::id).zip(&ts).collect();
         let self_param = self_param.clone().subst(&mp);
         callable.visit_mut(&mut |t| t.subst_mut(&mp));
         drop(mp);
 
         // Solve for the vars created above.
-        is_subset(self_obj, &self_param);
+        let accepts_self = is_subset(self_obj, &self_param);
 
         // Either we have solutions, or we fall back to Any. We don't want Variable::Partial.
-        // If this errors, then the definition is invalid, and we should have raised an error at
-        // the definition site.
-        let _specialization_errors = self.finish_quantified_with_captures(
+        let (_, specialization, _) = self.finish_quantified_with_captures(
             vs,
             false,
             &mut |_constraints| Some(VarSnapshot::default()),
@@ -1753,7 +1770,7 @@ impl Solver {
             env,
         );
 
-        callable
+        (accepts_self && specialization.is_ok()).then_some(callable)
     }
 
     pub(crate) fn has_instantiation_errors(&self, vs: &QuantifiedHandle) -> bool {
@@ -1810,6 +1827,11 @@ impl Solver {
             if !can_absorb(&first) || !can_absorb(&bound) {
                 let _ = is_subset(&bound, &first); // Ignore the result, just pin vars
                 None
+            } else if bound == first {
+                // An identical bound is absorbed as is. Checking it against its materialization
+                // instead would compare every nested invariant type argument in both
+                // directions, which doubles the work at each level of nesting.
+                Some(first)
             } else if is_subset(&bound.materialize(env), &first).is_ok() {
                 // `bound <: first`: lower bounds keep `first` (the supertype), upper
                 // bounds keep `bound` (the subtype).
@@ -1896,10 +1918,14 @@ impl Solver {
         if !bounds.lower.is_empty() || bounds.upper.is_empty() {
             return Ok(());
         }
-        let restriction = match effective_restriction(quantified, bound_override, &type_order) {
-            Restriction::Unrestricted | Restriction::ShapeExtension(_) => return Ok(()),
-            restriction => restriction.clone(),
-        };
+        let restriction =
+            effective_restriction(quantified, bound_override, &type_order).into_owned();
+        if matches!(
+            restriction,
+            Restriction::Unrestricted | Restriction::ShapeExtension(_)
+        ) {
+            return Ok(());
+        }
         let name = quantified.name().clone();
         let upper_bounds = bounds.upper.clone();
         drop(variable);
@@ -2286,7 +2312,7 @@ impl Solver {
             return constraints;
         };
         // The branch's own restriction has to accept the solved type.
-        match effective_restriction(quantified, bound_override, env) {
+        match &*effective_restriction(quantified, bound_override, env) {
             Restriction::Constraints(options) => {
                 constraints.push((solved_ty.clone(), unions(options.clone(), env, &self.heap)))
             }
@@ -2604,7 +2630,7 @@ impl Solver {
                         // replacing concrete evidence or an explicitly gradual answer.
                         if matches!(bound, Type::Any(AnyStyle::Implicit))
                             && q.identity().origin == QuantifiedOrigin::UnboundMethodSelf
-                            && let Restriction::Bound(fallback) = q.restriction(env)
+                            && let Restriction::Bound(fallback) = &*q.restriction(env)
                         {
                             bound = fallback.clone();
                         }
@@ -2808,7 +2834,7 @@ impl Solver {
         force_declarations(
             targs
                 .iter_paired()
-                .filter(|(param, t)| matches!(t, Type::Quantified(q) if **q == **param))
+                .filter(|(param, t)| matches!(t, Type::Quantified(q) if q == *param))
                 .map(|(param, _)| param),
             false,
             env,
@@ -2817,7 +2843,7 @@ impl Solver {
         let mut lock = self.variables.lock();
         targs.iter_paired_mut().for_each(|(param, t)| {
             if let Type::Quantified(q) = t
-                && **q == *param
+                && *q == *param
             {
                 let v = Var::new(uniques);
                 vs.push(v);
@@ -2950,7 +2976,7 @@ impl Solver {
             let Type::Quantified(q) = &args[i] else {
                 continue;
             };
-            if **q != *param {
+            if *q != *param {
                 continue;
             }
             let new_targ =
@@ -3259,8 +3285,8 @@ impl Solver {
             active_call_context: CallContext::outside(),
             subset_cache: SmallMap::new(),
             deferred_int_comparisons: None,
-            class_protocol_assumptions: SmallSet::new(),
-            coinductive_assumptions_used: false,
+            class_protocol_assumptions: SmallMap::new(),
+            assumption: Assumption::None,
         }
     }
 }
@@ -3810,10 +3836,23 @@ pub(crate) enum SubsetCacheEntry {
     /// Treated as `Ok(())`: if we encounter a pair already being checked,
     /// we optimistically assume the check succeeds (coinductive reasoning).
     InProgress,
-    /// Computed and succeeded.
-    Ok,
-    /// Computed and failed.
-    Err(SubsetError),
+    /// Computed, taking the assumption for granted.
+    Done(Result<(), SubsetError>, Assumption),
+}
+
+/// The place of a comparison in `Subset::subset_cache`. A nested comparison has a larger one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SubsetCacheIndex(pub(crate) usize);
+
+/// What the result of a comparison takes for granted. If there are several assumptions, this is
+/// the one that is resolved last, so the smallest one: comparisons in progress are nested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Assumption {
+    /// A check in progress outside of this query, elsewhere on the call stack, succeeds.
+    Outside,
+    /// The comparison in progress at this index of `subset_cache` succeeds.
+    Comparison(SubsetCacheIndex),
+    None,
 }
 
 /// Which side of a call argument check we are currently analyzing.
@@ -3844,6 +3883,16 @@ impl ArgumentSide {
             Self::NotAnalyzingACall => Self::NotAnalyzingACall,
         }
     }
+}
+
+/// The parts of a call context that a comparison's result can depend on, besides the types
+/// compared. While a call is analyzed, overloads are matched against the argument in hand, so a
+/// result computed for one argument, or outside any call, can be wrong for another.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PersistentCacheContext {
+    subset_cache_context: SubsetCacheContext,
+    argument_side: ArgumentSide,
+    argument: Option<ArgumentKey>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -4136,6 +4185,14 @@ impl<'subset> CallContext<'subset> {
         self.argument_side
     }
 
+    pub(crate) fn persistent_cache_context(&self) -> PersistentCacheContext {
+        PersistentCacheContext {
+            subset_cache_context: self.subset_cache_context(),
+            argument_side: self.argument_side,
+            argument: self.argument,
+        }
+    }
+
     pub(crate) fn subset_cache_context(&self) -> SubsetCacheContext {
         if let Some(argument) = &self.matched_argument {
             // Recording an argument's branches is a side effect of checking it, so a result
@@ -4283,17 +4340,14 @@ pub(crate) struct Subset<'solver, 'subset, Ans: LookupAnswer> {
     /// (indicating we're in a recursive pattern), we track (got_class, protocol_class)
     /// pairs to detect cycles. This enables coinductive reasoning for recursive protocols
     /// like Functor/Maybe without falsely assuming success for unrelated protocol checks.
-    pub(crate) class_protocol_assumptions: SmallSet<(Class, Class)>,
-    /// Tracks whether a coinductive assumption (InProgress → Ok) was used during
-    /// the current computation. Used to avoid caching protocol results in the
-    /// persistent cross-call cache when they depend on coinductive assumptions.
-    pub(crate) coinductive_assumptions_used: bool,
-}
-
-struct SubsetStateSnapshot {
-    subset_cache_size: usize,
-    class_protocol_assumptions: SmallSet<(Class, Class)>,
-    coinductive_assumptions_used: bool,
+    /// Each pair maps to what a nested check assumes if it relies on the pair. A check pops the
+    /// pair that it added when it is done, whatever the result, so rolling back a failed branch
+    /// has nothing to restore here.
+    pub(crate) class_protocol_assumptions: SmallMap<(Class, Class), Assumption>,
+    /// What the innermost comparison in progress has assumed so far. A result can go in a cache
+    /// that outlives the query only if it assumes nothing that is still unresolved. Rolling back
+    /// a failed branch keeps its assumptions, because the failure may depend on them too.
+    pub(crate) assumption: Assumption,
 }
 
 impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
@@ -4319,30 +4373,16 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         }
     }
 
-    fn snapshot_subset_state(&self) -> SubsetStateSnapshot {
-        SubsetStateSnapshot {
-            subset_cache_size: self.subset_cache.len(),
-            class_protocol_assumptions: self.class_protocol_assumptions.clone(),
-            coinductive_assumptions_used: self.coinductive_assumptions_used,
-        }
-    }
-
-    fn restore_subset_state(&mut self, snapshot: SubsetStateSnapshot) {
-        self.truncate_subset_cache(snapshot.subset_cache_size);
-        self.class_protocol_assumptions = snapshot.class_protocol_assumptions;
-        self.coinductive_assumptions_used = snapshot.coinductive_assumptions_used;
-    }
-
     /// Run `f` as a speculative subset check, rolling back to the current state if it fails.
     pub(crate) fn with_snapshot(
         &mut self,
         vars: &[Var],
         f: impl FnOnce(&mut Self) -> Result<(), SubsetError>,
-    ) -> SubsetWithSnapshotResult {
-        let subset_snapshot = self.snapshot_subset_state();
+    ) -> Result<(), SubsetError> {
+        let subset_cache_size = self.subset_cache.len();
         let res = self.with_immediate_int_checks(|me| me.solver.with_snapshot(vars, || f(me)));
         if !res.is_ok() {
-            self.restore_subset_state(subset_snapshot);
+            self.truncate_subset_cache(subset_cache_size);
         }
         res
     }
@@ -4369,10 +4409,10 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         vars_snapshot: VarSnapshot,
         f: impl FnOnce(&mut Self, &VarSnapshot) -> T,
     ) -> T {
-        let subset_snapshot = self.snapshot_subset_state();
+        let subset_cache_size = self.subset_cache.len();
         let result = self.with_immediate_int_checks(|me| f(me, &vars_snapshot));
         self.solver.restore_vars(vars_snapshot);
-        self.restore_subset_state(subset_snapshot);
+        self.truncate_subset_cache(subset_cache_size);
         result
     }
 
@@ -4408,6 +4448,9 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
     }
 
     pub(crate) fn is_equivalent(&mut self, got: &Type, want: &Type) -> Result<(), SubsetError> {
+        if got == want {
+            return Ok(());
+        }
         self.is_consistent(&got.materialize(&self.type_order), want)?;
         self.is_consistent(got, &want.materialize(&self.type_order))
     }
@@ -4498,7 +4541,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         constraints: &[Type],
     ) -> Option<bool> {
         let type_order = self.type_order;
-        match q.restriction(&type_order) {
+        match &*q.restriction(&type_order) {
             // A bounded or unrestricted quantified must not be kept as the answer for a
             // constrained TypeVar. It can be specialized to a strict subtype of a constraint (for
             // example, `Literal[True]` for a quantified bounded by `bool`), but a function generic
@@ -4568,8 +4611,8 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
     /// needs the transitive set. `param`'s restriction is the `want` side, so it is seeded too.
     fn check_restricted_answer(&mut self, got: &Type, v: Var, param: &Quantified) {
         let is_shape_extension_binding_source = self.is_shape_extension_binding_source(param, v);
-        let param_ty = Type::Quantified(Box::new(param.clone()));
-        let subset_snapshot = self.snapshot_subset_state();
+        let param_ty = Type::Quantified(param.clone());
+        let subset_cache_size = self.subset_cache.len();
         let var_snapshot = self.solver.snapshot_reachable_vars(&[got, &param_ty]);
         let (_, error) = self.is_subset_eq_quantified(
             got,
@@ -4580,7 +4623,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             None,
         );
         self.solver.restore_vars(var_snapshot);
-        self.restore_subset_state(subset_snapshot);
+        self.truncate_subset_cache(subset_cache_size);
         let Some(error) = error else { return };
         // Re-read under a fresh lock: the answer is only still the place to record against if it is
         // still awaiting a restriction check.
@@ -4604,7 +4647,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         bound_override: Option<&Restriction>,
     ) -> (Type, Option<TypeVarSpecializationError>) {
         let type_order = self.type_order;
-        let restriction = bound_override.unwrap_or_else(|| q.restriction(&type_order));
+        let restriction = bound_override.map_or_else(|| q.restriction(&type_order), Cow::Borrowed);
         let bound = restriction.as_type(&type_order, &self.solver.heap, q.kind());
         let t1_p = if let Some(normalized) =
             normalize_shape_tuple_bound_candidate(q, t1, &self.type_order, &self.solver.heap)
@@ -4637,7 +4680,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 t1_p
             }
         };
-        let (answer, error) = match restriction {
+        let (answer, error) = match &*restriction {
             Restriction::Constraints(constraints) => {
                 // For constrained TypeVars, promote to the matching constraint type.
                 if let Type::Quantified(q_t1) = t1
@@ -4646,7 +4689,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 {
                     let err = (!satisfies).then(|| {
                         TypeVarSpecializationErrorKind::BadConstraintSpecialization {
-                            name: q.name.clone(),
+                            name: q.name().clone(),
                             got: t1.clone(),
                             want: constraints.clone(),
                         }
@@ -4672,14 +4715,15 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             Restriction::ShapeExtension(extension) if is_shape_extension_binding_source => {
                 let accepted = extension.accepts_specialization(
                     t1,
-                    |member| match member {
-                        Type::ClassType(cls) | Type::SelfType(cls) => {
-                            self.type_order.has_superclass(
-                                cls.class_object(),
-                                self.type_order.stdlib().str().class_object(),
-                            )
-                        }
-                        _ => false,
+                    |member| {
+                        member
+                            .general_class_type(&self.type_order)
+                            .is_some_and(|cls| {
+                                self.type_order.has_superclass(
+                                    cls.class_object(),
+                                    self.type_order.stdlib().str().class_object(),
+                                )
+                            })
                     },
                     &self.type_order,
                 );
@@ -4972,9 +5016,9 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                             .reject_provably_disjoint_typevar_upper_bounds(*v1, type_order)
                     }
                     Variable::PartialQuantified(q) => {
-                        let name = q.name.clone();
+                        let name = q.name().clone();
                         let kind = q.kind();
-                        let restriction = q.restriction(&self.type_order).clone();
+                        let restriction = q.restriction(&self.type_order).into_owned();
                         let bound = q.upper_bound(&self.type_order, &self.solver.heap);
                         drop(v1_ref);
 
@@ -5195,7 +5239,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                         if q.kind() == QuantifiedKind::ParamSpec
                             // For constraints, `Any` usually does not provide any information, so
                             // we drop it and pin to the first non-`Any` answer.
-                            || (matches!(q.restriction(&self.type_order), Restriction::Constraints(_)) && !answer.is_any())
+                            || (matches!(*q.restriction(&self.type_order), Restriction::Constraints(_)) && !answer.is_any())
                             || is_shape_extension_binding_source
                         {
                             // If the TypeVar has constraints, we write the answer immediately to
@@ -5337,7 +5381,6 @@ mod tests {
     use pyrefly_types::dimension::Int;
     use pyrefly_types::dimension::canonicalize;
     use pyrefly_types::dimension::gradual_size;
-    use pyrefly_types::identity::IdentityIgnored;
     use pyrefly_types::lit_int::LitInt;
     use pyrefly_types::quantified::AnchorIndex;
     use pyrefly_types::quantified::QuantifiedAnchor;
@@ -5435,53 +5478,11 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_type_vars_freezes_through_a_quantified_needing_finalization() {
-        let env = &TestTypeEnv::new();
-        let solver = Solver::new(SolverConfig {
-            tensor_shapes: true,
-            ..Default::default()
-        });
-        let uniques = UniqueFactory::new();
-        let range = TextRange::new(TextSize::new(1), TextSize::new(3));
-        let partial = solver.fresh_partial_contained(&uniques, range);
-        let answer = Var::new(&uniques);
-        // The partial var sits in the receiver's bound, which only a traversal of the stored
-        // answer reaches.
-        let ty = solver
-            .heap
-            .mk_quantified(receiver(Type::Var(partial)).with_needs_finalization());
-        solver
-            .variables
-            .lock()
-            .insert_fresh(answer, Variable::answer(ty));
-
-        let errors = solver.sanitize_type_vars(&Type::Var(answer), true, env);
-
-        assert!(
-            matches!(
-                errors.as_slice(),
-                [PinError::ImplicitPartialContained(error_range)] if *error_range == range
-            ),
-            "sanitizing must traverse into the stored answer and pin the partial var it holds"
-        );
-        let variables = solver.variables.lock();
-        assert!(matches!(
-            &*variables.get(answer),
-            Variable::Answer { frozen: true, .. }
-        ));
-        assert!(matches!(
-            &*variables.get(partial),
-            Variable::Answer { frozen: true, .. }
-        ));
-    }
-
-    #[test]
     fn finishing_takes_the_restriction_record_off_the_answer() {
         let solver = Solver::new(SolverConfig {
             class_decorator_behavior: ClassDecoratorBehavior::default(),
             infer_with_first_use: true,
             tensor_shapes: false,
-            strict_callable_subtyping: false,
             strict_partial_subtyping: false,
             legacy_overload_expansion: false,
             legacy_generator_send_type: false,
@@ -5669,57 +5670,36 @@ mod tests {
     fn speculative_inference_snapshot_restores_restricted_answers() {
         let solver = Solver::new(SolverConfig::default());
         let uniques = UniqueFactory::new();
-        let inner = Var::new(&uniques);
-        let outer = Var::new(&uniques);
-        let param = receiver(Type::Var(inner));
-        {
-            let mut variables = solver.variables.lock();
-            variables.insert_fresh(inner, Variable::answer(Type::None));
-            variables.insert_fresh(
-                outer,
-                Variable::Answer {
-                    ty: Type::None,
-                    frozen: false,
-                    restricted: Some(Box::new(RestrictedAnswer {
-                        error: Some(TypeVarSpecializationError::new(
-                            TypeVarSpecializationErrorKind::BadBoundSpecialization {
-                                name: param.name().clone(),
-                                got: Type::None,
-                                want: Type::Var(inner),
-                            },
-                            None,
-                        )),
-                        param,
-                    })),
-                },
-            );
-        }
-        let snapshot = solver.snapshot_reachable_vars(&[&Type::Var(outer)]);
-        {
-            let variables = solver.variables.lock();
-            variables.update(inner, Variable::answer(Type::any_implicit()));
-            variables.update(outer, Variable::answer(Type::None));
-        }
+        let var = Var::new(&uniques);
+        let param = quantified(QuantifiedKind::TypeVar, 0);
+        solver.variables.lock().insert_fresh(
+            var,
+            Variable::Answer {
+                ty: Type::None,
+                frozen: false,
+                restricted: Some(Box::new(RestrictedAnswer {
+                    error: Some(TypeVarSpecializationError::new(
+                        TypeVarSpecializationErrorKind::BadBoundSpecialization {
+                            name: param.name().clone(),
+                            got: Type::None,
+                            want: Type::never(),
+                        },
+                        None,
+                    )),
+                    param,
+                })),
+            },
+        );
+        let snapshot = solver.snapshot_reachable_vars(&[&Type::Var(var)]);
+        solver
+            .variables
+            .lock()
+            .update(var, Variable::answer(Type::None));
         solver.restore_vars(snapshot);
-        let variables = solver.variables.lock();
-        assert!(matches!(&*variables.get(inner), Variable::Answer { ty, .. } if ty.is_none()));
         assert!(matches!(
-            &*variables.get(outer),
+            &*solver.variables.lock().get(var),
             Variable::Answer { restricted: Some(restricted), .. } if restricted.error.is_some()
         ));
-    }
-
-    /// A receiver bounded by `bound`.
-    fn receiver(bound: Type) -> Quantified {
-        Quantified::receiver(
-            QuantifiedIdentity::new(
-                test_module_key("test"),
-                AnchorIndex::first(QuantifiedAnchor::None),
-                QuantifiedOrigin::MethodReceiver,
-            ),
-            Name::new_static("Receiver"),
-            bound,
-        )
     }
 
     fn quantified_with_restriction(
@@ -5819,7 +5799,7 @@ mod tests {
         let cases = [QuantifiedKind::IntVar, QuantifiedKind::TypeVar];
         for (index, kind) in cases.into_iter().enumerate() {
             let quantified = quantified(kind, index as u32);
-            let quantified_ty = Type::Quantified(Box::new(quantified));
+            let quantified_ty = Type::Quantified(quantified);
             let (solver, var) = solver_with_answer(quantified_ty.clone());
             let mut ty = Type::Int(Int::add(Type::Var(var), Type::Int(Int::Literal(1)), env));
 
@@ -5835,7 +5815,7 @@ mod tests {
     #[test]
     fn expand_with_bounds_canonicalizes_int_inside_tuple_splice() {
         let env = &TestTypeEnv::new();
-        let quantified_ty = Type::Quantified(Box::new(quantified(QuantifiedKind::IntVar, 0)));
+        let quantified_ty = Type::Quantified(quantified(QuantifiedKind::IntVar, 0));
         let raw_compound = Type::Int(Int::add(quantified_ty.clone(), quantified_ty, env));
         let expected_compound = canonicalize(raw_compound.clone(), env);
         assert_ne!(raw_compound, expected_compound);
@@ -5862,10 +5842,7 @@ mod tests {
     #[test]
     fn expand_with_bounds_does_not_simplify_non_int_types() {
         let env = &TestTypeEnv::new();
-        let union = Type::Union(Box::new(Union {
-            members: vec![Type::None, Type::None],
-            display_name: IdentityIgnored(None),
-        }));
+        let union = Type::Union(Box::new(Union::new(vec![Type::None, Type::None])));
         let (solver, var) = solver_with_answer(union.clone());
         let mut ty = Type::Var(var);
 

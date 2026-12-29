@@ -48,6 +48,7 @@ use crate::function::FunctionKind;
 use crate::heap::TypeHeap;
 use crate::quantified::Quantified;
 use crate::simplify::unions;
+use crate::tparam_scope::TParamScope;
 use crate::types::Forall;
 use crate::types::Forallable;
 use crate::types::Overload;
@@ -64,13 +65,13 @@ impl Type {
     }
 
     fn finalize_free_quantifieds_mut(&mut self, env: &dyn TypeEnv) {
-        fn go(ty: &mut Type, in_scope: &mut Vec<Quantified>, env: &dyn TypeEnv) {
+        fn go(ty: &mut Type, scope: &TParamScope, env: &dyn TypeEnv) {
             if let Type::Quantified(q) = ty {
-                if q.needs_finalization {
-                    if in_scope.contains(q) {
+                if q.needs_finalization() {
+                    if scope.declares(q) {
                         // The enclosing callable chose this quantified before descending into its
                         // body. Clear the marker here to avoid another walk over that body.
-                        q.needs_finalization = false
+                        q.take_finalization_marker();
                     } else {
                         // We failed to find a callable to scope this free quantified to.
                         *ty = q.as_gradual_type(env);
@@ -80,7 +81,7 @@ impl Type {
             }
 
             ty.transform_toplevel_callable_signatures(|callable, tparams| {
-                let new_quantifieds = callable.quantifieds_to_declare(in_scope, tparams.as_deref());
+                let new_quantifieds = callable.quantifieds_to_declare(scope, tparams.as_deref());
                 if !new_quantifieds.is_empty() {
                     let new_tparams = TParams::new(new_quantifieds);
                     if let Some(tparams) = tparams {
@@ -90,11 +91,9 @@ impl Type {
                     }
                 }
             });
-            ty.recurse_with_type_parameter_scopes_mut(in_scope, &mut |ty, in_scope| {
-                go(ty, in_scope, env)
-            });
+            ty.recurse_with_type_parameter_scopes_mut(scope, &mut |ty, scope| go(ty, scope, env));
         }
-        go(self, &mut Vec::new(), env)
+        go(self, &TParamScope::empty(), env)
     }
 
     /// Finalize free quantifieds (see `Type::finalize_free_quantifieds`) exposed outside a class instance.
@@ -105,7 +104,7 @@ impl Type {
 
     fn finalize_exposed_free_quantifieds_mut(&mut self, env: &dyn TypeEnv) {
         match self {
-            Type::Quantified(q) if q.needs_finalization => *self = q.as_gradual_type(env),
+            Type::Quantified(q) if q.needs_finalization() => *self = q.as_gradual_type(env),
             Type::ClassType(_) => {} // Skip finalizing free quantifieds in class instances.
             _ => {
                 if self.is_toplevel_callable() {
@@ -287,7 +286,7 @@ impl Type {
 
     /// Whether this type is a placeholder for deferred callable structure.
     pub fn is_placeholder(&self) -> bool {
-        matches!(self, Type::Quantified(q) if q.needs_finalization)
+        matches!(self, Type::Quantified(q) if q.needs_finalization())
     }
 }
 
@@ -295,7 +294,7 @@ impl Callable {
     /// Quantifieds to declare in the scope of this callable.
     fn quantifieds_to_declare(
         &self,
-        in_scope: &[Quantified],
+        scope: &TParamScope,
         declared_here: Option<&TParams>,
     ) -> Vec<Quantified> {
         let mut found = SmallSet::new();
@@ -307,13 +306,13 @@ impl Callable {
         let mut to_declare = found
             .into_iter()
             .filter(|q| {
-                q.needs_finalization
-                    && !in_scope.contains(q)
+                q.needs_finalization()
+                    && !scope.declares(q)
                     && !declared_here.is_some_and(|tparams| tparams.iter().any(|x| x == *q))
             })
             .map(|q| {
                 let mut q = q.clone();
-                q.needs_finalization = false;
+                q.take_finalization_marker();
                 q
             })
             .collect::<Vec<_>>();

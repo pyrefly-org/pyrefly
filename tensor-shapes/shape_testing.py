@@ -69,7 +69,6 @@ class Suite:
     # are otherwise suppressed, which is why the torch corpus enables it only
     # for the dedicated negative-test directories.
     expectations: bool = False
-    strict_callable_subtyping: bool = False
     # Disable configured site-packages for suites that exercise unresolved
     # optional imports.
     include_site_packages: bool = True
@@ -167,7 +166,14 @@ def pyrefly_command(
     if explicit is not None:
         return [str(resolve_executable(explicit))]
     if buck:
-        return ["buck2", "run", "fbcode//pyrefly:pyrefly", "--"]
+        return [
+            "buck2",
+            "--client-metadata",
+            "id=pyrefly_dev",
+            "run",
+            "fbcode//pyrefly:pyrefly",
+            "--",
+        ]
     if "PYREFLY" in os.environ:
         return [str(resolve_executable(Path(os.environ["PYREFLY"])))]
 
@@ -256,8 +262,6 @@ def check_suites(
         ]
         if suite.expectations:
             command.append("--expectations")
-        if suite.strict_callable_subtyping:
-            command.append("--strict-callable-subtyping=true")
         for search_path in (
             *suite.extra_search_paths,
             package_root,

@@ -157,10 +157,9 @@ fn lookup_attr_type(
     handle: &Handle,
 ) -> Option<Type> {
     let base_ty = answers.get_type_trace(attr.value.range())?;
-    let class = match &base_ty {
-        Type::ClassType(ct) | Type::SelfType(ct) => ct.class_object(),
-        _ => return None,
-    };
+    let env = transaction.type_env(handle);
+    let class = base_ty.general_class_type(&env)?;
+    let class = class.class_object();
     let class_handle = transaction.imported_handle(handle, class.module_key());
     let class_answers = transaction.get_answers(&class_handle)?;
     let class_bindings = class_answers.bindings();
@@ -187,14 +186,9 @@ impl<'a> StatementVisitor<'a> for ContextualTypeCollector<'a> {
             && let Some(ref value) = ann.value
         {
             let target_type = match ann.target.as_ref() {
-                Expr::Name(name) => {
-                    let key = Key::Definition(ShortIdentifier::expr_name(name));
-                    if bindings.is_valid_key(&key) {
-                        self.answers.get_type_at(bindings.key_to_idx(&key))
-                    } else {
-                        None
-                    }
-                }
+                Expr::Name(name) => bindings
+                    .name_idx(ShortIdentifier::expr_name(name))
+                    .and_then(|idx| self.answers.get_type_at(idx)),
                 Expr::Attribute(attr) => {
                     lookup_attr_type(attr, self.answers, self.transaction, self.handle)
                 }

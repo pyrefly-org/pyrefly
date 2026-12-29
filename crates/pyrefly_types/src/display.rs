@@ -36,6 +36,7 @@ use crate::class::ClassType;
 use crate::data_frame::SchemaCompleteness;
 use crate::declaration::DeclarationPosition;
 use crate::env::TypeEnv;
+use crate::function::FuncMetadata;
 use crate::function::Function;
 use crate::function::FunctionKind;
 use crate::heap::TypeHeap;
@@ -45,7 +46,6 @@ use crate::quantified::Quantified;
 use crate::quantified::QuantifiedIdentity;
 use crate::quantified::QuantifiedKind;
 use crate::quantified::QuantifiedOrigin;
-use crate::quantified::TypeVarLike;
 use crate::shaped_array::IntTuple;
 use crate::shaped_array::IntTupleView;
 use crate::shaped_array::is_tuple_carrier_shape_middle;
@@ -156,8 +156,6 @@ impl QNameInfo {
 fn declared<'a>(t: &Type, env: &'a dyn TypeEnv) -> Option<&'a QName> {
     match t {
         Type::TypeVar(t) => Some(t.qname(env)),
-        Type::TypeVarTuple(t) => Some(t.qname(env)),
-        Type::ParamSpec(t) => Some(t.qname(env)),
         _ => None,
     }
 }
@@ -265,9 +263,13 @@ impl<'a> TypeDisplayContext<'a> {
     /// Record the names in `t`. `type_variables` is false in the declared default of a legacy type
     /// parameter, whose type variables are displayed as the type parameters they stand for, which
     /// need no name.
-    fn add_names(&mut self, t: &'a Type, type_variables: bool) {
+    fn add_names<'b>(&mut self, t: &'b Type, type_variables: bool)
+    where
+        'a: 'b,
+    {
         let env = self.env;
-        let mut bounds_and_defaults = Vec::new();
+        let mut restrictions = Vec::new();
+        let mut defaults = Vec::new();
         t.universe(&mut |t| {
             if let Type::DataFrame(schema) = t {
                 self.add_qname(schema.underlying.qname(env));
@@ -300,15 +302,14 @@ impl<'a> TypeDisplayContext<'a> {
             }
             // Type parameters are displayed with their bounds and defaults, which the type does
             // not contain.
-            let mut add_bounds_and_default = |q: &'a Quantified| {
+            let mut add_bounds_and_default = |q: &'b Quantified| {
                 if self.added_tparams.insert(q.identity().clone()) {
-                    bounds_and_defaults
-                        .extend(q.restriction(env).as_types().iter().map(|t| (t, true)));
+                    restrictions.push(q.restriction(env));
                     let legacy = matches!(
                         q.identity().origin,
                         QuantifiedOrigin::ScopedLegacy(_) | QuantifiedOrigin::InferredLegacy(_)
                     );
-                    bounds_and_defaults.extend(q.default(env).map(|t| (t, !legacy)));
+                    defaults.extend(q.default(env).map(|t| (t, !legacy)));
                 }
             };
             if let Type::Quantified(q) | Type::QuantifiedValue(q) = t {
@@ -329,7 +330,10 @@ impl<'a> TypeDisplayContext<'a> {
             }
         });
         // Each type parameter's bounds and default are added once, so this terminates.
-        for (t, type_variables) in bounds_and_defaults {
+        for t in restrictions.iter().flat_map(|x| x.as_types()) {
+            self.add_names(t, true);
+        }
+        for (t, type_variables) in defaults {
             self.add_names(t, type_variables);
         }
     }
@@ -432,14 +436,14 @@ impl<'a> TypeDisplayContext<'a> {
     }
 
     fn fmt_quantified(&self, quantified: &Quantified, output: &mut impl TypeOutput) -> fmt::Result {
-        write!(output, "{}", quantified.name)?;
+        write!(output, "{}", quantified.name())?;
         if self.always_display_module_name
             && !self.render_source_annotation
             && !self
                 .forall_tparam_uniques
                 .borrow()
                 .contains(quantified.identity())
-            && let Some(owner) = &quantified.owner
+            && let Some(owner) = quantified.owner()
         {
             write!(output, "@{owner}")?;
         }
@@ -455,7 +459,7 @@ impl<'a> TypeDisplayContext<'a> {
         if let Type::IntTuple(shape) = arg
             && !shape.is_shapeless()
             && matches!(
-                param.restriction(self.env),
+                &*param.restriction(self.env),
                 Restriction::Bound(Type::IntTuple(bound)) if bound.is_shapeless()
             )
         {
@@ -509,8 +513,8 @@ impl<'a> TypeDisplayContext<'a> {
         } else if param.is_type_var_tuple() {
             write!(f, "*")?;
         }
-        write!(f, "{}", param.name)?;
-        match param.restriction(self.env) {
+        write!(f, "{}", param.name())?;
+        match &*param.restriction(self.env) {
             Restriction::Bound(ty) => write!(f, ": {}", self.display_internal(ty))?,
             Restriction::Constraints(tys) if !tys.is_empty() => {
                 write!(
@@ -697,6 +701,57 @@ impl<'a> TypeDisplayContext<'a> {
         Ok(())
     }
 
+    /// Format the members of a union, merging literals into a single `Literal[...]` and skipping
+    /// members that display identically.
+    fn fmt_union_members<'b>(
+        &self,
+        members: impl IntoIterator<Item = &'b Type>,
+        output: &mut impl TypeOutput,
+    ) -> fmt::Result {
+        // All literals are combined into a single `Literal[...]` at the position of the first one,
+        // which `None` marks. Example: int | Literal[1] | str | Literal[2] → int | Literal[1, 2] | str
+        let mut literals = Vec::new();
+        let mut union_members = Vec::new();
+        // Track seen types to deduplicate (mainly to prettify types for functions with different names but the same signature)
+        let mut seen_types = SmallSet::new();
+        for t in members {
+            if let Type::Literal(lit) = t {
+                if literals.is_empty() {
+                    union_members.push(None);
+                }
+                literals.push(&lit.value);
+            } else if seen_types.insert(self.display_internal(t).to_string()) {
+                union_members.push(Some(t));
+            }
+        }
+        for (i, t) in union_members.into_iter().enumerate() {
+            if i > 0 {
+                output.write_str(" | ")?;
+            }
+            match t {
+                Some(t) if self.needs_parens_in_sequence(t) => {
+                    output.write_str("(")?;
+                    self.fmt_helper_generic(t, false, output)?;
+                    output.write_str(")")?;
+                }
+                Some(t) => self.fmt_helper_generic(t, false, output)?,
+                None => {
+                    let literal_qname = self.get_special_form_qname("Literal");
+                    output.write_special_form("Literal", literal_qname)?;
+                    output.write_str("[")?;
+                    for (j, lit) in literals.iter().enumerate() {
+                        if j > 0 {
+                            output.write_str(", ")?;
+                        }
+                        output.write_lit(lit)?;
+                    }
+                    output.write_str("]")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Write a fully-qualified function name (e.g. `module.Class.func`) to the output.
     /// When `always_display_module_name` is false, writes just the bare function name.
     fn write_func_fqn(
@@ -719,6 +774,47 @@ impl<'a> TypeDisplayContext<'a> {
             }
         } else {
             output.write_str(func_name.as_ref())
+        }
+    }
+
+    /// Formats a top-level function as `def name[tparams](signature): ...`. Hover shows the
+    /// signature over several lines, and `ProvideType` leaves out the `: ...`.
+    fn fmt_def(
+        &self,
+        metadata: &FuncMetadata,
+        tparams: Option<&TParams>,
+        signature: &Callable,
+        output: &mut impl TypeOutput,
+    ) -> fmt::Result {
+        output.write_str("def ")?;
+        self.write_func_fqn(
+            output,
+            &metadata.kind.function_name(self.env),
+            &metadata.kind,
+        )?;
+        let _scope = match tparams {
+            Some(tparams) => {
+                output.write_str("[")?;
+                write!(
+                    output,
+                    "{}",
+                    commas_iter(|| tparams.iter().enumerate().map(|(index, param)| {
+                        Fmt(move |f| self.fmt_tparam(tparams, index, param, f))
+                    }))
+                )?;
+                output.write_str("]")?;
+                Some(self.push_forall_scope(tparams.iter()))
+            }
+            None => None,
+        };
+        match self.lsp_display_mode {
+            LspDisplayMode::Hover => self.fmt_callable_hover(signature, output, 0)?,
+            _ => signature.fmt_with_type(output, &|t, o| self.fmt_helper_generic(t, false, o))?,
+        }
+        if self.lsp_display_mode == LspDisplayMode::ProvideType {
+            Ok(())
+        } else {
+            output.write_str(": ...")
         }
     }
 
@@ -1180,27 +1276,18 @@ impl<'a> TypeDisplayContext<'a> {
                 output.write_str("]")
             }
             Type::TypeVar(t) => {
-                let type_var_qname = self.stdlib.map(|s| s.type_var().qname(self.env));
-                output.write_builtin("TypeVar", type_var_qname)?;
+                let name = match t.kind() {
+                    QuantifiedKind::TypeVar | QuantifiedKind::IntVar => "TypeVar",
+                    QuantifiedKind::ParamSpec => "ParamSpec",
+                    QuantifiedKind::TypeVarTuple => "TypeVarTuple",
+                };
+                let class_qname = self.stdlib.map(|s| t.kind().class_type(s).qname(self.env));
+                output.write_builtin(name, class_qname)?;
                 output.write_str("[")?;
                 output.write_qname(t.qname(self.env))?;
                 output.write_str("]")
             }
             Type::Sentinel(t) => output.write_qname(&t.qname(self.env)),
-            Type::TypeVarTuple(t) => {
-                let type_var_tuple_qname = self.stdlib.map(|s| s.type_var_tuple().qname(self.env));
-                output.write_builtin("TypeVarTuple", type_var_tuple_qname)?;
-                output.write_str("[")?;
-                output.write_qname(t.qname(self.env))?;
-                output.write_str("]")
-            }
-            Type::ParamSpec(t) => {
-                let param_spec_qname = self.stdlib.map(|s| s.param_spec().qname(self.env));
-                output.write_builtin("ParamSpec", param_spec_qname)?;
-                output.write_str("[")?;
-                output.write_qname(t.qname(self.env))?;
-                output.write_str("]")
-            }
             Type::SelfType(cls) => {
                 if self.render_self_type_as_self {
                     self.maybe_fmt_with_module("typing", "Self", output)
@@ -1231,12 +1318,23 @@ impl<'a> TypeDisplayContext<'a> {
                     c.fmt_with_type(output, &|t, o| self.fmt_helper_generic(t, false, o))
                 }
             }
+            Type::TypeLookupApplication(lookup) => {
+                output.write_qname(lookup.class.qname(self.env))?;
+                output.write_str("[")?;
+                for (index, arg) in lookup.args.iter().enumerate() {
+                    if index != 0 {
+                        output.write_str(", ")?;
+                    }
+                    self.fmt_helper_generic(arg, false, output)?;
+                }
+                output.write_str("]")
+            }
             Type::TypeLevelDslCall(call)
                 if let TypeLevelDslFunction::MapIntTuples(map) = &call.function =>
             {
                 let (mapper, _, source) = map.parts();
                 write!(output, "{}[lambda ", call.function_name())?;
-                output.write_str(mapper.parameter().name.as_str())?;
+                output.write_str(mapper.parameter().name().as_str())?;
                 output.write_str(": ")?;
                 self.fmt_helper_generic(mapper.body(), false, output)?;
                 output.write_str(", ")?;
@@ -1282,24 +1380,7 @@ impl<'a> TypeDisplayContext<'a> {
                     | LspDisplayMode::ProvideType
                         if is_toplevel && !matches!(metadata.kind, FunctionKind::Lambda(_)) =>
                     {
-                        let func_name = metadata.kind.function_name(self.env);
-                        output.write_str("def ")?;
-                        self.write_func_fqn(output, &func_name, &metadata.kind)?;
-                        match self.lsp_display_mode {
-                            LspDisplayMode::Hover => {
-                                self.fmt_callable_hover(signature, output, 0)?;
-                            }
-                            _ => {
-                                signature.fmt_with_type(output, &|t, o| {
-                                    self.fmt_helper_generic(t, false, o)
-                                })?;
-                            }
-                        }
-                        if self.lsp_display_mode == LspDisplayMode::ProvideType {
-                            Ok(())
-                        } else {
-                            output.write_str(": ...")
-                        }
+                        self.fmt_def(metadata, None, signature, output)
                     }
                     _ => {
                         if self.lsp_display_mode == LspDisplayMode::Hover {
@@ -1385,86 +1466,27 @@ impl<'a> TypeDisplayContext<'a> {
                     | LspDisplayMode::ProvideType
                         if is_toplevel =>
                     {
+                        // Strip the `self` parameter only in ProvideType mode;
+                        // hover/signature help should show the full signature.
+                        let signature = |signature: &Callable| {
+                            (self.lsp_display_mode == LspDisplayMode::ProvideType)
+                                .then(|| signature.strip_first_param())
+                                .flatten()
+                                .unwrap_or_else(|| signature.clone())
+                        };
                         match func {
                             BoundMethodType::Function(Function {
-                                signature,
+                                signature: sig,
                                 metadata,
-                            }) => {
-                                let func_name = metadata.kind.function_name(self.env);
-                                output.write_str("def ")?;
-                                self.write_func_fqn(output, &func_name, &metadata.kind)?;
-                                // Strip the `self` parameter only in ProvideType mode;
-                                // hover/signature help should show the full signature.
-                                let effective_sig = if self.lsp_display_mode
-                                    == LspDisplayMode::ProvideType
-                                    && let Some(stripped_signature) = signature.strip_first_param()
-                                {
-                                    stripped_signature
-                                } else {
-                                    signature.clone()
-                                };
-                                match self.lsp_display_mode {
-                                    LspDisplayMode::Hover => {
-                                        self.fmt_callable_hover(&effective_sig, output, 0)?;
-                                    }
-                                    _ => {
-                                        effective_sig.fmt_with_type(output, &|t, o| {
-                                            self.fmt_helper_generic(t, false, o)
-                                        })?;
-                                    }
-                                }
-                                if self.always_display_module_name {
-                                    Ok(())
-                                } else {
-                                    output.write_str(": ...")
-                                }
-                            }
+                            }) => self.fmt_def(metadata, None, &signature(sig), output),
                             BoundMethodType::Forall(Forall {
                                 tparams,
                                 body:
                                     Function {
-                                        signature,
+                                        signature: sig,
                                         metadata,
                                     },
-                            }) => {
-                                let func_name = metadata.kind.function_name(self.env);
-                                output.write_str("def ")?;
-                                self.write_func_fqn(output, &func_name, &metadata.kind)?;
-                                output.write_str("[")?;
-                                write!(
-                                    output,
-                                    "{}",
-                                    commas_iter(|| tparams.iter().enumerate().map(
-                                        |(index, param)| Fmt(
-                                            move |f| self.fmt_tparam(tparams, index, param, f)
-                                        )
-                                    ))
-                                )?;
-                                output.write_str("]")?;
-                                let effective_sig = if self.lsp_display_mode
-                                    == LspDisplayMode::ProvideType
-                                    && let Some(stripped_signature) = signature.strip_first_param()
-                                {
-                                    stripped_signature
-                                } else {
-                                    signature.clone()
-                                };
-                                let _scope = self.push_forall_scope(tparams.iter());
-                                let result = match self.lsp_display_mode {
-                                    LspDisplayMode::Hover => {
-                                        self.fmt_callable_hover(&effective_sig, output, 0)
-                                    }
-                                    _ => effective_sig.fmt_with_type(output, &|t, o| {
-                                        self.fmt_helper_generic(t, false, o)
-                                    }),
-                                };
-                                result?;
-                                if self.always_display_module_name {
-                                    Ok(())
-                                } else {
-                                    output.write_str(": ...")
-                                }
-                            }
+                            }) => self.fmt_def(metadata, Some(tparams), &signature(sig), output),
                             BoundMethodType::Overload(_) => {
                                 // Use display instead of display_internal to show overloads w/ top-level formatting
                                 self.fmt_helper_generic(&func.clone().as_type(), true, output)
@@ -1497,111 +1519,22 @@ impl<'a> TypeDisplayContext<'a> {
             }
             Type::Union(u)
                 if !(self.always_display_expanded_unions || is_toplevel)
-                    && let Some((module, name)) = &u.display_name.0 =>
+                    && let Some(display) = u.display()
+                    && let Some(extras) = display.extras(&u.members) =>
             {
+                let (module, name) = &display.name;
                 if self.always_display_module_name && *module != ModuleName::unknown() {
-                    output.write_reference(*module, name.as_ref())
+                    output.write_reference(*module, name.as_ref())?;
                 } else {
-                    output.write_str(name.as_str())
+                    output.write_str(name.as_str())?;
                 }
+                if !extras.is_empty() {
+                    output.write_str(" | ")?;
+                    self.fmt_union_members(extras, output)?;
+                }
+                Ok(())
             }
-            Type::Union(u) => {
-                let mut literal_idx = None;
-                let mut literals = Vec::new();
-                let mut union_members: Vec<&Type> = Vec::new();
-                // Track seen types to deduplicate (mainly to prettify types for functions with different names but the same signature)
-                let mut seen_types = SmallSet::new();
-
-                for t in u.members.iter() {
-                    match t {
-                        Type::Literal(lit) => {
-                            if literal_idx.is_none() {
-                                // First literal encountered: save this position in union_members.
-                                // All Literal types in the union will be combined into a single
-                                // "Literal[a, b, c]" output at this position for readability.
-                                // Example: int | Literal[1] | str | Literal[2] → int | Literal[1, 2] | str
-                                literal_idx = Some(union_members.len());
-                                // Insert a placeholder since we don't know all literals yet.
-                                // When outputting (line 505), we check `if i == idx` to detect this
-                                // placeholder position and output the combined literal instead.
-                                union_members.push(&Type::None);
-                            }
-                            literals.push(&lit.value)
-                        }
-                        t if self.needs_parens_in_sequence(t) => {
-                            // These types need parentheses in union context
-                            let mut temp = String::new();
-                            {
-                                use std::fmt::Write;
-                                let temp_formatter = Fmt(|f| {
-                                    let mut temp_output = DisplayOutput::new(self, f);
-                                    self.fmt_helper_generic(t, false, &mut temp_output)
-                                });
-                                write!(&mut temp, "({})", temp_formatter).ok();
-                            }
-                            // Only add if we haven't seen this type string before
-                            if seen_types.insert(temp) {
-                                union_members.push(t);
-                            }
-                        }
-                        _ => {
-                            // Format the type to a string for deduplication
-                            let mut temp = String::new();
-                            {
-                                use std::fmt::Write;
-                                let temp_formatter = Fmt(|f| {
-                                    let mut temp_output = DisplayOutput::new(self, f);
-                                    self.fmt_helper_generic(t, false, &mut temp_output)
-                                });
-                                write!(&mut temp, "{}", temp_formatter).ok();
-                            }
-                            // Only add if we haven't seen this type string before
-                            if seen_types.insert(temp) {
-                                union_members.push(t);
-                            }
-                        }
-                    }
-                }
-
-                // If we found literals, create a combined Literal type and replace the placeholder
-                if let Some(idx) = literal_idx {
-                    // We need to format the combined Literal manually since it's not a real Type
-                    // but a special formatting construct
-                    for (i, t) in union_members.iter().enumerate() {
-                        if i > 0 {
-                            output.write_str(" | ")?;
-                        }
-
-                        if i == idx {
-                            // This is where the combined Literal goes
-                            let literal_qname = self.get_special_form_qname("Literal");
-                            output.write_special_form("Literal", literal_qname)?;
-                            output.write_str("[")?;
-                            for (j, lit) in literals.iter().enumerate() {
-                                if j > 0 {
-                                    output.write_str(", ")?;
-                                }
-                                output.write_lit(lit)?;
-                            }
-                            output.write_str("]")?;
-                        } else {
-                            // Regular union member - use helper for just this one
-                            let needs_parens = self.needs_parens_in_sequence(t);
-                            if needs_parens {
-                                output.write_str("(")?;
-                            }
-                            self.fmt_helper_generic(t, false, output)?;
-                            if needs_parens {
-                                output.write_str(")")?;
-                            }
-                        }
-                    }
-                    Ok(())
-                } else {
-                    // No literals, just use the helper directly
-                    self.fmt_type_sequence(union_members, " | ", true, output)
-                }
-            }
+            Type::Union(u) => self.fmt_union_members(&u.members, output),
             Type::Intersect(x) if self.use_annotation_syntax => {
                 self.fmt_helper_generic(&x.1, false, output)
             }
@@ -1640,32 +1573,7 @@ impl<'a> TypeDisplayContext<'a> {
                         | LspDisplayMode::ProvideType
                             if is_toplevel =>
                         {
-                            let func_name = metadata.kind.function_name(self.env);
-                            output.write_str("def ")?;
-                            self.write_func_fqn(output, &func_name, &metadata.kind)?;
-                            output.write_str("[")?;
-                            write!(
-                                output,
-                                "{}",
-                                commas_iter(|| tparams.iter().enumerate().map(|(index, param)| {
-                                    Fmt(move |f| self.fmt_tparam(tparams, index, param, f))
-                                }))
-                            )?;
-                            output.write_str("]")?;
-                            let _scope = self.push_forall_scope(tparams.iter());
-                            match self.lsp_display_mode {
-                                LspDisplayMode::Hover => {
-                                    self.fmt_callable_hover(signature, output, 0)
-                                }
-                                _ => signature.fmt_with_type(output, &|t, o| {
-                                    self.fmt_helper_generic(t, false, o)
-                                }),
-                            }?;
-                            if self.always_display_module_name {
-                                Ok(())
-                            } else {
-                                output.write_str(": ...")
-                            }
+                            self.fmt_def(metadata, Some(tparams), signature, output)
                         }
                         _ => {
                             output.write_str("[")?;
@@ -1807,6 +1715,7 @@ impl<'a> TypeDisplayContext<'a> {
             Type::Ellipsis => output.write_str("..."),
             Type::Falsy => output.write_str("Falsy"),
             Type::Truthy => output.write_str("Truthy"),
+            Type::HasAttr(name) => write!(output, "HasAttr[\"{name}\"]"),
             Type::Any(style) => match style {
                 AnyStyle::Explicit => self.maybe_fmt_with_module("typing", "Any", output),
                 AnyStyle::Implicit | AnyStyle::Error | AnyStyle::MissingImport
@@ -2077,7 +1986,6 @@ pub(crate) mod tests {
     use crate::dimension::canonicalize;
     use crate::function::FuncMetadata;
     use crate::function::Function;
-    use crate::identity::IdentityIgnored;
     use crate::literal::Lit;
     use crate::literal::LitEnum;
     use crate::literal::LitStyle;
@@ -3107,13 +3015,60 @@ pub(crate) mod tests {
             "None | Literal[True, 'test'] | LiteralString"
         );
         assert_eq!(
-            Type::type_of(Type::Union(Box::new(Union {
-                members: vec![nonlit1, nonlit2],
-                display_name: IdentityIgnored(Some((ModuleName::unknown(), Name::new("MyUnion"),)))
-            })))
+            Type::type_of({
+                let mut union = Union::new(vec![nonlit1, nonlit2]);
+                union.set_alias(Some((ModuleName::unknown(), Name::new("MyUnion"))));
+                Type::Union(Box::new(union))
+            })
             .display_with(&env)
             .to_string(),
             "type[MyUnion]"
+        );
+    }
+
+    #[test]
+    fn test_display_union_alias_with_extras() {
+        let env = TestTypeEnv::new();
+        let extra = Type::ClassType(ClassType::new(
+            fake_class(&env, "Extra", "mod", 1),
+            TArgs::default(),
+        ));
+        let mut alias = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        let display = alias.display().cloned();
+        let with_display = |members| {
+            Type::type_of(Type::Union(Box::new(Union::with_display(
+                members,
+                display.clone(),
+            ))))
+        };
+
+        let extended = with_display(vec![
+            Type::None,
+            Type::LiteralString(LitStyle::Implicit),
+            extra.clone(),
+        ]);
+        assert_eq!(
+            extended.display_with(&env).to_string(),
+            "type[Alias | Extra]"
+        );
+
+        let with_literals = with_display(vec![
+            Type::None,
+            Type::LiteralString(LitStyle::Implicit),
+            Lit::Bool(true).to_implicit_type(),
+            Lit::Str("test".into()).to_implicit_type(),
+        ]);
+        assert_eq!(
+            with_literals.display_with(&env).to_string(),
+            "type[Alias | Literal[True, 'test']]"
+        );
+
+        // Once a member of the alias is gone, the union is displayed in full.
+        let narrowed = with_display(vec![Type::None, extra]);
+        assert_eq!(
+            narrowed.display_with(&env).to_string(),
+            "type[None | Extra]"
         );
     }
 
@@ -3190,9 +3145,9 @@ pub(crate) mod tests {
         let t = fake_tparam(0, "T", QuantifiedKind::TypeVar);
         let p = fake_tparam(1, "P", QuantifiedKind::ParamSpec);
         let r = fake_tparam(2, "R", QuantifiedKind::TypeVar);
-        let t_type = Type::Quantified(Box::new(t.clone()));
-        let p_type = Type::Quantified(Box::new(p.clone()));
-        let r_type = Type::Quantified(Box::new(r.clone()));
+        let t_type = Type::Quantified(t.clone());
+        let p_type = Type::Quantified(p.clone());
+        let r_type = Type::Quantified(r.clone());
         let str_type = Type::ClassType(ClassType::new(
             fake_class(&env, "str", "builtins", 0),
             TArgs::default(),
@@ -4077,8 +4032,7 @@ def overloaded_func[T](
             &QName::new(name.clone(), NestingContext::toplevel(), mi.dupe()),
             QuantifiedKind::TypeVarTuple,
         );
-        let tv_tuple = crate::type_var_tuple::TypeVarTuple::new(decl);
-        let t = Type::TypeVarTuple(tv_tuple);
+        let t = Type::TypeVar(TypeVar::new(decl));
         let parts = get_parts(&env, &t);
 
         assert_output_contains(&parts, "TypeVarTuple");
@@ -4121,8 +4075,7 @@ def overloaded_func[T](
             &QName::new(name.clone(), NestingContext::toplevel(), mi.dupe()),
             QuantifiedKind::ParamSpec,
         );
-        let param_spec = crate::param_spec::ParamSpec::new(decl);
-        let t = Type::ParamSpec(param_spec);
+        let t = Type::TypeVar(TypeVar::new(decl));
         let parts = get_parts(&env, &t);
 
         assert_output_contains(&parts, "ParamSpec");

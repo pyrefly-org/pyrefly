@@ -38,6 +38,7 @@ use crate::binding::binding::KeyClassField;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::bindings::Bindings;
 use crate::lsp::wasm::hover::format_parameter_docs;
+use crate::lsp::wasm::signature_help::CallSignature;
 use crate::state::annotation_renderer::AnnotationRenderer;
 use crate::state::lsp::AllOffPartial;
 use crate::state::lsp::AnnotationKind;
@@ -270,21 +271,14 @@ impl<'a> Transaction<'a> {
                     }
                 }
                 key @ Key::Definition(_)
-                    if inlay_hint_config.variable_types
-                        && in_selection(key.range())
-                        && let Some(ty) = answers.get_type_at(idx) =>
+                    if inlay_hint_config.variable_types && in_selection(key.range()) =>
                 {
-                    let declaration_type = answers.get_class_field_type_at_definition(idx);
-                    // A bare type annotation can discard an inherited field's ClassVar/Final qualifiers.
-                    let mut insertable = declaration_type.is_none();
-                    let mut ty = declaration_type.unwrap_or(ty);
-                    if let Some(constructor) = self.new_type_constructor_signature(handle, &ty) {
-                        ty = constructor;
-                        insertable = false;
-                    }
-                    // Inspect the value-producing binding before deciding whether to show a hint.
+                    // Inspect the value-producing binding before deciding whether to show a hint,
+                    // and before reading the type: most definitions, such as those of functions,
+                    // classes and imports, can't get one.
                     // A pattern capture is a definition boundary for navigation, but stays
                     // transparent here when examining how its type was produced.
+                    let mut insertable = true;
                     let binding = bindings.get(idx);
                     let is_pattern_capture = matches!(binding, Binding::PatternCapture(_));
                     let source = match binding {
@@ -322,8 +316,19 @@ impl<'a> Transaction<'a> {
                             );
                             (element_expr, true)
                         }
-                        _ => (None, false),
+                        _ => continue,
                     };
+                    let Some(ty) = answers.get_type_at(idx) else {
+                        continue;
+                    };
+                    let declaration_type = answers.get_class_field_type_at_definition(idx);
+                    // A bare type annotation can discard an inherited field's ClassVar/Final qualifiers.
+                    insertable &= declaration_type.is_none();
+                    let mut ty = declaration_type.unwrap_or(ty);
+                    if let Some(constructor) = self.new_type_constructor_signature(handle, &ty) {
+                        ty = constructor;
+                        insertable = false;
+                    }
                     // If the inferred type is a class type w/ no type arguments and the
                     // RHS is a call to a function that's the same name as the inferred class,
                     // we assume it's a constructor and do not display an inlay hint
@@ -504,62 +509,51 @@ impl<'a> Transaction<'a> {
             let function_calls = Self::collect_function_calls_from_ast(mod_module);
 
             for call in function_calls {
-                if let Some(answers) = self.get_answers(handle) {
-                    let callee_type = if let Some((overloads, chosen_idx)) =
-                        answers.get_all_overload_trace(call.arguments.range)
-                    {
-                        // If we have overload information, use the chosen overload
-                        overloads
-                            .get(chosen_idx.unwrap_or_default())
-                            .map(|c| Type::Callable(Box::new(c.callable.clone())))
-                    } else {
-                        // Otherwise, try to get the type of the callee directly
-                        answers.get_type_trace(call.func.range())
-                    };
-
-                    if let Some(params) = callee_type
-                        .map(|ty| self.coerce_type_to_callable(handle, ty))
-                        .and_then(Self::normalize_singleton_function_type_into_params)
-                    {
-                        for (arg_idx, arg) in call.arguments.args.iter().enumerate() {
-                            // Account for keyword arguments omitted from `args`, including
-                            // malformed calls while an inlay edit is being applied.
-                            let positional_arg_idx = arg_idx
-                                + call
-                                    .arguments
-                                    .keywords
-                                    .iter()
-                                    .filter(|kw| kw.range().start() < arg.range().start())
-                                    .count();
-                            // Skip keyword arguments - they already show their parameter name.
-                            let is_keyword_arg = call
+                if let Some((signatures, chosen)) =
+                    self.call_signatures(handle, call.func.range(), call.arguments.range)
+                    && let Some(params) = signatures
+                        .into_iter()
+                        .nth(chosen.unwrap_or_default())
+                        .and_then(CallSignature::argument_params)
+                {
+                    for (arg_idx, arg) in call.arguments.args.iter().enumerate() {
+                        // Account for keyword arguments omitted from `args`, including
+                        // malformed calls while an inlay edit is being applied.
+                        let positional_arg_idx = arg_idx
+                            + call
                                 .arguments
                                 .keywords
                                 .iter()
-                                .any(|kw| kw.value.range() == arg.range());
+                                .filter(|kw| kw.range().start() < arg.range().start())
+                                .count();
+                        // Skip keyword arguments - they already show their parameter name.
+                        let is_keyword_arg = call
+                            .arguments
+                            .keywords
+                            .iter()
+                            .any(|kw| kw.value.range() == arg.range());
 
-                            if !is_keyword_arg
-                                && let Some(param_match) = Self::param_name_for_positional_argument(
-                                    &params,
-                                    positional_arg_idx,
-                                )
-                                && !param_match.is_vararg_repeat
-                                && param_match.name.as_str() != "self"
-                                && param_match.name.as_str() != "__self"
-                                && param_match.name.as_str() != "cls"
-                                && param_match.name.as_str() != "_cls"
-                                && !Self::inlay_hint_is_redundant(arg, &param_match)
-                            {
-                                param_hints.push((
-                                    arg.range().start(),
-                                    format!("{}= ", param_match.display_name()),
-                                    ParameterHint {
-                                        callee_start: call.func.range().start().to_u32(),
-                                        callee_end: call.func.range().end().to_u32(),
-                                        name: param_match.name.clone(),
-                                    },
-                                ));
-                            }
+                        if !is_keyword_arg
+                            && let Some(param_match) = Self::param_name_for_positional_argument(
+                                &params,
+                                positional_arg_idx,
+                            )
+                            && !param_match.is_vararg_repeat
+                            && param_match.name.as_str() != "self"
+                            && param_match.name.as_str() != "__self"
+                            && param_match.name.as_str() != "cls"
+                            && param_match.name.as_str() != "_cls"
+                            && !Self::inlay_hint_is_redundant(arg, &param_match)
+                        {
+                            param_hints.push((
+                                arg.range().start(),
+                                format!("{}= ", param_match.display_name()),
+                                ParameterHint {
+                                    callee_start: call.func.range().start().to_u32(),
+                                    callee_end: call.func.range().end().to_u32(),
+                                    name: param_match.name.clone(),
+                                },
+                            ));
                         }
                     }
                 }

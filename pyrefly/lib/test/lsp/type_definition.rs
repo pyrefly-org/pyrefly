@@ -14,6 +14,7 @@ use ruff_text_size::TextSize;
 use crate::state::state::State;
 use crate::test::util::code_frame_of_source_at_range;
 use crate::test::util::get_batched_lsp_operations_report;
+use crate::test::util::get_batched_lsp_operations_report_allow_error;
 
 fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String {
     // `goto_type_definition` never returns an empty `Vec`: every success path yields at
@@ -146,9 +147,8 @@ Type Definition Result:
     );
 }
 
-/// `FunctionKind` special-cases a set of well-known functions and discards their
-/// `FuncId`, so they cannot be resolved by `def_index`. `numba.jit` is one of them, and
-/// resolves instead through the module `FunctionKind` records it under.
+/// A special-cased function such as `numba.jit` goes to its `def`, even when imported
+/// through a re-export.
 #[test]
 fn special_cased_function_resolves_through_declaring_module() {
     let numba = r#"
@@ -316,6 +316,270 @@ Type Definition Result:
     );
 }
 
+/// The type definition of a class that is called is the class, not the types of the parameters
+/// of its constructor.
+#[test]
+fn called_class_goes_to_the_class() {
+    let code = r#"
+class Foo:
+    def __init__(self, x: int) -> None: ...
+
+class Bar:
+    Foo = Foo
+
+Foo(1)
+#^
+Bar.Foo(1)
+#    ^
+ValueError("a")
+#^
+
+def foo(x=Foo):
+    x(1)
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+8 | Foo(1)
+     ^
+Type Definition Result:
+2 | class Foo:
+          ^^^
+
+10 | Bar.Foo(1)
+          ^
+Type Definition Result:
+2 | class Foo:
+          ^^^
+
+12 | ValueError("a")
+      ^
+Type Definition Result:
+6882 | class ValueError(Exception):
+             ^^^^^^^^^^
+
+16 |     x(1)
+         ^
+Type Definition Result:
+2 | class Foo:
+          ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn called_name_bound_to_two_classes_goes_to_both() {
+    let code = r#"
+class Foo:
+    def __init__(self, x: int) -> None: ...
+
+if bool():
+    Bar = Foo
+else:
+    class Bar:
+        def __init__(self, x: int) -> None: ...
+
+Bar(1)
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 | Bar(1)
+      ^
+Type Definition Result:
+8 |     class Bar:
+              ^^^
+Type Definition Result:
+2 | class Foo:
+          ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn class_called_through_a_parameter_goes_to_the_class() {
+    let code = r#"
+from typing import Self
+
+class Foo:
+    def __init__(self, x: int) -> None: ...
+
+    @classmethod
+    def make(cls) -> Self:
+        return cls(1)
+#               ^
+
+class Bar: ...
+
+def concrete(cls: type[Foo]) -> Foo:
+    return cls(1)
+#           ^
+def narrowed(cls: type[Foo]) -> None:
+    if issubclass(cls, Bar):
+        cls(1)
+#        ^
+def bounded[T: Foo](cls: type[T]) -> T:
+    return cls(1)
+#           ^
+def constrained[T: (int, str)](cls: type[T]) -> T:
+    return cls(1)
+#           ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+9 |         return cls(1)
+                    ^
+Type Definition Result:
+4 | class Foo:
+          ^^^
+
+15 |     return cls(1)
+                 ^
+Type Definition Result:
+4 | class Foo:
+          ^^^
+
+19 |         cls(1)
+              ^
+Type Definition Result:
+12 | class Bar: ...
+           ^^^
+Type Definition Result:
+4 | class Foo:
+          ^^^
+
+22 |     return cls(1)
+                 ^
+Type Definition Result:
+4 | class Foo:
+          ^^^
+
+25 |     return cls(1)
+                 ^
+Type Definition Result:
+447 | class int:
+            ^^^
+Type Definition Result:
+1064 | class str(Sequence[str]):
+             ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn called_generic_class_goes_only_to_the_class() {
+    let code = r#"
+class Foo[T]:
+    def __init__(self, x: T) -> None: ...
+
+Foo[int](1)
+#^
+
+def generic(cls: type[Foo[int]]) -> None:
+    cls(1)
+#    ^
+def tuples(cls: type[tuple[int, ...]]) -> None:
+    cls([1])
+#    ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+5 | Foo[int](1)
+     ^
+Type Definition Result:
+2 | class Foo[T]:
+          ^^^
+
+9 |     cls(1)
+         ^
+Type Definition Result:
+2 | class Foo[T]:
+          ^^^
+
+12 |     cls([1])
+          ^
+Type Definition Result:
+3383 | class tuple(Sequence[_T_co]):
+             ^^^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn unbounded_type_variable_goes_to_the_parameter() {
+    // Nothing is known about the class, so this falls back to the definition of the name.
+    let code = r#"
+def foo[T](cls: type[T]) -> T:
+    return cls()
+#           ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+3 |     return cls()
+                ^
+Type Definition Result:
+2 | def foo[T](cls: type[T]) -> T:
+               ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn called_function_goes_to_its_own_def() {
+    let code = r#"
+def foo(x: int) -> str:
+    return ""
+
+class Bar:
+    def bar(self, x: int) -> str:
+        return ""
+
+foo(1)
+#^
+Bar().bar(1)
+#      ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+9 | foo(1)
+     ^
+Type Definition Result:
+2 | def foo(x: int) -> str:
+        ^^^
+
+11 | Bar().bar(1)
+            ^
+Type Definition Result:
+6 |     def bar(self, x: int) -> str:
+            ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 #[test]
 fn class_instance_is_unchanged() {
     let code = r#"
@@ -400,11 +664,10 @@ Type Definition Result:
     );
 }
 
-/// `FunctionKind` records the *public* module a special-cased function is declared
-/// under, so importing one straight out of its private module leaves nothing to look
-/// up. Reporting nothing is deliberate: the alternative is the parameter types.
+/// A special-cased function imported straight out of the private module that defines
+/// it still goes to its `def`.
 #[test]
-fn special_cased_function_not_reexported_reports_nothing() {
+fn special_cased_function_not_reexported_goes_to_definition() {
     let numba = r#"
 "#;
     let decorators = r#"
@@ -434,7 +697,9 @@ def foo(x, y):
 # main.py
 4 | @jit
       ^
-Type Definition Result: None (definition_not_found)
+Type Definition Result:
+2 | def jit(signature_or_function=None, cache=False):
+        ^^^
 
 
 # numba.py
@@ -475,8 +740,8 @@ Type Definition Result:
     );
 }
 
-/// `register` is reached through the dispatcher rather than through `functools`, so it
-/// has no name to resolve and reports nothing.
+/// The type of a dispatcher's `register` method does not keep the method's definition,
+/// so it reports nothing.
 #[test]
 fn singledispatch_register_reports_nothing() {
     let code = r#"

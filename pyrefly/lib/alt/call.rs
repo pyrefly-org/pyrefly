@@ -25,10 +25,12 @@ use pyrefly_types::function::Deprecation;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
+use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::keywords::CallWithMetadata;
 use pyrefly_types::keywords::KwCall;
 use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::module::ModuleType;
 use pyrefly_types::quantified::Quantified;
@@ -70,7 +72,8 @@ use vec1::Vec1;
 
 use crate::alt::answers::AttributeReferenceKind;
 use crate::alt::answers::LookupAnswer;
-use crate::alt::answers::TraceReceiver;
+use crate::alt::answers::OverloadTrace;
+use crate::alt::answers::OverloadedCallee;
 use crate::alt::answers::TraceSideEffects;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::attr::NoAccessReason;
@@ -80,6 +83,7 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
 use crate::alt::class::dataclass::ReplaceKind;
@@ -135,12 +139,27 @@ fn nests_calls(x: &Expr, depth: u32) -> bool {
 pub(crate) enum ConstructorKind {
     // `MyClass`
     BareClassName,
-    // `MyClass[int]`
+    // `MyClass[int]`, or an alias of `MyClass`
     SpecializedClassName,
     // `type[MyClass]`
     TypeOfClass,
     // `type[Self]`
     TypeOfSelf,
+    // `type[T]`, where `T` is bounded by the class
+    TypeOfTypeVar(Quantified),
+}
+
+impl ConstructorKind {
+    /// The type of the instances that the class object creates. `cls` provides the constructor.
+    fn instance_type(&self, cls: ClassType, heap: &TypeHeap) -> Type {
+        match self {
+            Self::BareClassName | Self::SpecializedClassName | Self::TypeOfClass => {
+                heap.mk_class_type(cls)
+            }
+            Self::TypeOfSelf => heap.mk_self_type(cls),
+            Self::TypeOfTypeVar(quantified) => Type::Quantified(quantified.clone()),
+        }
+    }
 }
 
 /// A thing that can be called (see as_call_target and call_infer).
@@ -154,11 +173,8 @@ pub(crate) enum CallTarget {
     Function(TargetWithTParams<Function>),
     /// Method of a class. The `Type` is the self/cls argument.
     BoundMethod(Type, TargetWithTParams<Function>),
-    /// A class object.
-    /// The optional Quantified argument is for the case where this call target
-    /// occurs in a bounded type var, where the current class is being used as
-    /// the upper bound.
-    Class(ClassType, ConstructorKind, Option<Quantified>),
+    /// A class object. The class provides the constructor.
+    Class(ClassType, ConstructorKind),
     /// A TypedDict.
     TypedDict(ClassType),
     /// An overloaded function.
@@ -167,15 +183,16 @@ pub(crate) enum CallTarget {
     BoundMethodOverload(Type, Vec1<TargetWithTParams<Function>>, FuncMetadata),
     /// A union of call targets.
     Union(Vec<CallTarget>),
-    /// Dispatched intersection members, with constructor return witnesses kept separately.
-    Intersect(Vec1<IntersectionCallTarget>),
+    /// The type of an intersection and its dispatched members.
+    Intersect(Type, Vec1<IntersectionCallTarget>),
     /// Any, as a call target.
     Any(AnyStyle),
     /// Never, as a call target. Like `Any`, it accepts every argument, but the call is `Never`.
     Never(NeverStyle),
 }
 
-/// One callable view and the return identities justified by its constructor.
+/// One callable member of an intersection. If it is a constructor, the object that it creates is also
+/// an instance of each of the `constructor_witnesses`.
 #[derive(Debug, Clone)]
 pub(crate) struct IntersectionCallTarget {
     ty: Type,
@@ -206,17 +223,25 @@ impl CallOutcome {
 pub(crate) struct ConstructorTArgs {
     pub(super) args: TArgs,
     pub(super) infer: bool,
+    /// The signatures that the call checked its arguments against. The call fills this in if the
+    /// module records traces.
+    pub(super) callee: Option<Box<OverloadedCallee>>,
 }
 
 impl ConstructorTArgs {
     pub(crate) fn new(args: TArgs, infer: bool) -> Self {
-        Self { args, infer }
+        Self {
+            args,
+            infer,
+            callee: None,
+        }
     }
 }
 
 struct AcceptedIntersectionCall {
     index: usize,
-    ty: Type,
+    /// The result for each row of the overload table.
+    results: Vec1<Type>,
     arg_errors: ErrorCollector,
     call_errors: ErrorCollector,
     return_errors: ErrorCollector,
@@ -227,6 +252,16 @@ struct AcceptedIntersectionCall {
 pub(crate) struct TargetWithTParams<T>(pub(crate) Option<Arc<TParams>>, pub(crate) T);
 
 impl TargetWithTParams<Function> {
+    pub(crate) fn trace(&self, has_receiver: bool) -> OverloadTrace {
+        let Self(tparams, function) = self;
+        OverloadTrace::new(
+            function.signature.clone(),
+            tparams.clone(),
+            has_receiver,
+            function.metadata.kind.func_def_id_arc(),
+        )
+    }
+
     fn into_type(self) -> Type {
         match self {
             Self(None, function) => Type::Function(Box::new(function)),
@@ -274,6 +309,19 @@ impl CallTarget {
             _ => None,
         }
     }
+
+    /// The signature of a target that has exactly one, for IDE services.
+    fn single_signature(&self) -> Option<OverloadedCallee> {
+        let callable = match self {
+            Self::Function(target) => target.trace(false),
+            Self::BoundMethod(_, target) => target.trace(true),
+            Self::Callable(TargetWithTParams(tparams, callable)) => {
+                OverloadTrace::new(callable.clone(), tparams.clone(), false, None)
+            }
+            _ => return None,
+        };
+        Some(OverloadedCallee::Resolved { callable })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +350,8 @@ impl CallTargetLookup {
 /// A constructor outcome whose diagnostics remain local until `take`.
 struct ConstructedInstance {
     ty: Type,
+    /// The signatures to show for the call in an IDE, see `shown_constructor_method`.
+    callee: Option<Box<OverloadedCallee>>,
     /// Does the type match the provided hint? False if no hint was provided
     matched_hint: bool,
     errors: ErrorCollector,
@@ -333,6 +383,9 @@ impl ConstructedInstance {
         context: Option<&dyn Fn() -> ErrorContext>,
         answers: &AnswersSolver<Ans>,
     ) -> Type {
+        if let Some(callee) = self.callee {
+            answers.record_callee(arguments_range, *callee);
+        }
         errors.extend(self.errors);
         arg_errors.extend(self.arg_errors);
         return_errors.extend(self.return_errors);
@@ -607,17 +660,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn proxy_method_call_error(&self, ty: &Type) -> Option<NoAccessReason> {
-        match ty {
-            Type::ClassType(cls) | Type::SelfType(cls) => {
-                match self
-                    .get_instance_attribute(cls, &dunder::CALL)
-                    .map(|found| found.attribute)
-                {
-                    Some(ClassAttribute::NoAccess(
-                        error @ NoAccessReason::ProxyMethodTargetInvalid { .. },
-                    )) => Some(error),
-                    _ => None,
-                }
+        match self
+            .get_instance_attribute(&*ty.general_class_type(self)?, &dunder::CALL)?
+            .attribute
+        {
+            ClassAttribute::NoAccess(error @ NoAccessReason::ProxyMethodTargetInvalid { .. }) => {
+                Some(error)
             }
             _ => None,
         }
@@ -635,18 +683,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             CallTarget::BoundMethod(obj, _) | CallTarget::BoundMethodOverload(obj, ..) => match obj
             {
                 Type::ClassDef(_) | Type::SuperInstance(_) => true,
-                Type::ClassType(cls) | Type::SelfType(cls) => {
-                    let metadata = self.get_metadata_for_class(cls.class_object());
-                    metadata.is_final() && !metadata.is_protocol()
-                }
-                Type::Type(inner) => match &**inner {
-                    Type::ClassType(cls) | Type::SelfType(cls) => {
+                obj => {
+                    let instance = match obj {
+                        Type::Type(instance) => instance,
+                        instance => instance,
+                    };
+                    instance.general_class_type(self).is_some_and(|cls| {
                         let metadata = self.get_metadata_for_class(cls.class_object());
                         metadata.is_final() && !metadata.is_protocol()
-                    }
-                    _ => false,
-                },
-                _ => false,
+                    })
+                }
             },
             _ => false,
         }
@@ -715,20 +761,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Type::ClassType(cls) => CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     cls,
                     ConstructorKind::BareClassName,
-                    None,
                 ))),
                 _ => unreachable!(),
             },
             Type::SpecializedClassDef(cls) => CallTargetLookup::Ok(Box::new(CallTarget::Class(
                 cls,
                 ConstructorKind::SpecializedClassName,
-                None,
             ))),
             Type::Type(inner) if matches!(&*inner, Type::SpecializedClassDef(_)) => {
                 CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     self.stdlib.generic_alias().clone(),
                     ConstructorKind::TypeOfClass,
-                    None,
                 )))
             }
             Type::Type(f) if matches!(&*f, Type::ClassType(_)) => {
@@ -738,7 +781,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     cls,
                     ConstructorKind::TypeOfClass,
-                    None,
                 )))
             }
             // `type[A | B]` is equivalent to `type[A] | type[B]` for call target resolution.
@@ -761,17 +803,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Type::Intersect(intersection) = *f else {
                     unreachable!("guarded by matches! above")
                 };
-                let original = Type::Type(Box::new(Type::Intersect(intersection.clone())));
-                let (members, fallback) = *intersection;
-                let constructors = self.heap.mk_intersect(
-                    members
-                        .into_iter()
-                        .map(|member| self.heap.mk_type_of(member))
-                        .collect(),
-                    self.heap.mk_type_of(fallback),
-                );
-                self.as_call_target_impl(constructors, quantified)
-                    .with_error_type(|_| original)
+                let members = intersection.0.clone();
+                self.intersection_call_target(
+                    self.heap.mk_type_of(Type::Intersect(intersection)),
+                    members.into_map(|member| self.heap.mk_type_of(member)),
+                    quantified,
+                )
             }
             Type::Type(f) if matches!(&*f, Type::SelfType(_)) => {
                 let Type::SelfType(cls) = *f else {
@@ -780,7 +817,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     cls,
                     ConstructorKind::TypeOfSelf,
-                    None,
                 )))
             }
             Type::Type(f) if matches!(&*f, Type::Tuple(_)) => {
@@ -790,14 +826,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     self.erase_tuple_type(tuple),
                     ConstructorKind::TypeOfClass,
-                    None,
                 )))
             }
             Type::Type(f) if matches!(&*f, Type::Quantified(_)) => {
                 let Type::Quantified(quantified) = *f else {
                     unreachable!("guarded by matches! above")
                 };
-                let call_target = match quantified.restriction(self) {
+                let call_target = match &*quantified.restriction(self) {
                     Restriction::Unrestricted => {
                         // Assume this is object.__init__, reject any argument
                         CallTarget::Callable(TargetWithTParams(
@@ -812,11 +847,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // Use the bound to determine call target, but keep
                         // the original quantified for the return type to allow
                         // type variables in the return type to be resolved.
-                        CallTarget::Class(
-                            cls.clone(),
-                            ConstructorKind::TypeOfClass,
-                            Some(*quantified),
-                        )
+                        CallTarget::Class(cls.clone(), ConstructorKind::TypeOfTypeVar(quantified))
                     }
                     Restriction::ShapeExtension(extension) => {
                         let targets = extension
@@ -833,8 +864,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 };
                                 CallTarget::Class(
                                     cls,
-                                    ConstructorKind::TypeOfClass,
-                                    Some((*quantified).clone()),
+                                    ConstructorKind::TypeOfTypeVar(quantified.clone()),
                                 )
                             })
                             .collect::<Vec<_>>();
@@ -970,65 +1000,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .with_error_type(|_| original)
             }
             Type::Intersect(intersect) => {
-                let original = Type::Intersect(intersect.clone());
-                let targets = intersect
-                    .0
-                    .into_iter()
-                    .filter_map(|ty| {
-                        match self.as_call_target_impl(ty.clone(), quantified.clone()) {
-                            CallTargetLookup::Ok(target) => Some((ty, *target)),
-                            CallTargetLookup::Error(..) | CallTargetLookup::CircularCall(..) => {
-                                None
-                            }
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let mut witnesses = vec![Vec::new(); targets.len()];
-                let mut return_only = SmallSet::new();
-                for (witness_index, (ty, _)) in targets.iter().enumerate() {
-                    let Type::Type(witness) = ty else {
-                        continue;
-                    };
-                    if !matches!(&**witness, Type::Quantified(_) | Type::SelfType(_)) {
-                        continue;
-                    }
-                    for (index, (_, target)) in targets.iter().enumerate() {
-                        if let CallTarget::Class(
-                            class,
-                            ConstructorKind::TypeOfClass | ConstructorKind::BareClassName,
-                            None,
-                        ) = target
-                            && self.constructor_witness_matches(witness, class)
-                        {
-                            witnesses[index].push((**witness).clone());
-                            return_only.insert(witness_index);
-                        }
-                    }
-                }
-                let targets = targets
-                    .into_iter()
-                    .zip(witnesses)
-                    .enumerate()
-                    .filter_map(|(index, ((ty, target), constructor_witnesses))| {
-                        (!return_only.contains(&index)).then_some(IntersectionCallTarget {
-                            ty,
-                            target,
-                            constructor_witnesses,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                match Vec1::try_from_vec(targets) {
-                    Ok(targets)
-                        if targets.len() == 1
-                            && targets.first().constructor_witnesses.is_empty() =>
-                    {
-                        CallTargetLookup::Ok(Box::new(
-                            targets.into_iter().next().expect("length checked").target,
-                        ))
-                    }
-                    Ok(targets) => CallTargetLookup::Ok(Box::new(CallTarget::Intersect(targets))),
-                    Err(_) => CallTargetLookup::Error(original, Vec::new()),
-                }
+                let members = intersect.0.clone();
+                self.intersection_call_target(Type::Intersect(intersect), members, quantified)
             }
             Type::Any(style) => CallTargetLookup::Ok(Box::new(CallTarget::Any(style))),
             Type::Never(style) => CallTargetLookup::Ok(Box::new(CallTarget::Never(style))),
@@ -1038,6 +1011,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     // This comes from an expression like `int | str`, which is not callable.
                     Type::Type(f) if matches!(&*f, Type::Union(_)) => {
                         CallTargetLookup::Error(Type::TypeAlias(ta), vec![])
+                    }
+                    // An alias of a class is the class itself, with its type arguments fixed by
+                    // the alias, not a `type[...]` value that may hold a subclass.
+                    Type::Type(f) if matches!(&*f, Type::ClassType(_)) => {
+                        let Type::ClassType(cls) = *f else {
+                            unreachable!("guarded by matches! above")
+                        };
+                        CallTargetLookup::Ok(Box::new(CallTarget::Class(
+                            cls,
+                            ConstructorKind::SpecializedClassName,
+                        )))
                     }
                     _ => self
                         .as_call_target_impl(body, quantified)
@@ -1099,10 +1083,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 CallTargetLookup::Ok(Box::new(CallTarget::Class(
                     cls,
                     ConstructorKind::TypeOfClass,
-                    None,
                 )))
             }
-            Type::Quantified(q) if q.is_type_var() => match q.restriction(self) {
+            Type::Quantified(q) if q.is_type_var() => match &*q.restriction(self) {
                 Restriction::Unrestricted => CallTargetLookup::Error(Type::Quantified(q), vec![]),
                 Restriction::Bound(bound) => match bound {
                     Type::Union(f) => {
@@ -1112,7 +1095,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             // The receiver is `q` narrowed to `member`, which binding a member
                             // expresses as the intersection of the two.
                             if let CallTargetLookup::Ok(target) =
-                                self.as_call_target_impl(member.clone(), Some((*q).clone()))
+                                self.as_call_target_impl(member.clone(), Some(q.clone()))
                             {
                                 targets.push(*target);
                             } else {
@@ -1122,14 +1105,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         CallTargetLookup::Ok(Box::new(CallTarget::Union(targets)))
                     }
                     _ => self
-                        .as_call_target_impl(bound.clone(), Some((*q).clone()))
+                        .as_call_target_impl(bound.clone(), Some(q.clone()))
                         .with_error_type(|_| Type::Quantified(q)),
                 },
                 Restriction::Constraints(constraints) => {
                     let mut targets = Vec::new();
                     for constraint in constraints {
                         if let CallTargetLookup::Ok(target) =
-                            self.as_call_target_impl(constraint.clone(), Some((*q).clone()))
+                            self.as_call_target_impl(constraint.clone(), Some(q.clone()))
                         {
                             targets.push(*target);
                         } else {
@@ -1139,7 +1122,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     CallTargetLookup::Ok(Box::new(CallTarget::Union(targets)))
                 }
                 Restriction::ShapeExtension(extension) => self
-                    .as_call_target_impl(extension.upper_bound(self, self.heap), Some((*q).clone()))
+                    .as_call_target_impl(extension.upper_bound(self, self.heap), Some(q.clone()))
                     .with_error_type(|_| Type::Quantified(q)),
             },
             Type::CallWithMetadata(call) => {
@@ -1377,8 +1360,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
-    /// If the metaclass defines a custom `__call__`, call it. If the `__call__` comes from `type`, ignore
-    /// it because `type.__call__` behavior is baked into our constructor logic.
+    /// If the metaclass defines a custom `__call__`, call it, and return the outcome and the
+    /// signatures of `__call__`. If the `__call__` comes from `type`, ignore it because
+    /// `type.__call__` behavior is baked into our constructor logic.
     fn call_metaclass(
         &self,
         cls: &ClassType,
@@ -1391,7 +1375,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-    ) -> Option<CallOutcome> {
+    ) -> Option<(CallOutcome, Option<Box<OverloadedCallee>>)> {
         let dunder_call = self.get_metaclass_dunder_call(cls)?;
         // Clone these arguments because metaclass inference must not change the class call.
         let mut ctor_targs = ConstructorTArgs::new(cls.targs().clone(), infer_class_targs);
@@ -1420,7 +1404,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ret.ty
                 .subst_mut(&ctor_targs.args.inferred_args_substitution(cls.targs()));
         }
-        Some(ret)
+        Some((ret, ctor_targs.callee))
     }
 
     pub(crate) fn add_specialization_errors(
@@ -1447,12 +1431,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn add_return_type_resolution_errors(
         &self,
-        errors_to_add: impl IntoIterator<Item = ShapeDslDiagnostic>,
+        errors_to_add: impl IntoIterator<Item = ReturnTypeResolutionError>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         for diagnostic in errors_to_add.into_iter().unique() {
+            let diagnostic = match diagnostic {
+                ReturnTypeResolutionError::TypeLookup(error) => {
+                    self.report_type_lookup_error(&error, range, errors);
+                    continue;
+                }
+                ReturnTypeResolutionError::Shape(diagnostic) => diagnostic,
+            };
             match diagnostic {
                 ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { message }) => {
                     self.error_with_context(
@@ -1621,11 +1612,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .merge_accepted(&batch_call, probes, ConstructedInstance::diagnostics)
                     .into_iter();
                 let mut result = outcomes.next().expect("argument expansion is nonempty");
-                result.ty = self.unions(
-                    iter::once(result.ty)
-                        .chain(outcomes.map(|outcome| outcome.ty))
-                        .collect(),
-                );
+                let mut types = vec![result.ty];
+                for outcome in outcomes {
+                    types.push(outcome.ty);
+                    if let (Some(callee), Some(other)) = (&mut result.callee, outcome.callee) {
+                        callee.merge_alternative(*other);
+                    }
+                }
+                result.ty = self.unions(types);
                 Some(result)
             });
             if batch.value.is_some() {
@@ -1684,7 +1678,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn construct_class(
         &self,
         cls: ClassType,
-        constructor_kind: ConstructorKind,
+        constructor_kind: &ConstructorKind,
         args: &[CallArg],
         keywords: &[CallKeyword],
         arguments_range: TextRange,
@@ -1697,7 +1691,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         let enum_lookup = self.prepare_enum_lookup(
             &cls,
-            &constructor_kind,
+            constructor_kind,
             args,
             keywords,
             arg_errors,
@@ -1746,7 +1740,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             })
             .chain(keywords.iter().map(|k| &k.value))
             .any(is_deeply_nested)
-            && checks_args_twice(&cls, constructor_kind == ConstructorKind::TypeOfSelf);
+            && checks_args_twice(&cls, *constructor_kind == ConstructorKind::TypeOfSelf);
 
         let call = CallWithTypes::new();
         let flattened = flatten_nested.then(|| {
@@ -1776,7 +1770,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let (args, keywords) = prepared.prepare(args, keywords);
 
         // An IntVar is one dimension, so distinct union arms need separate instances.
-        let distribute_without_hint = constructor_kind == ConstructorKind::BareClassName
+        let distribute_without_hint = *constructor_kind == ConstructorKind::BareClassName
             && cls
                 .targs()
                 .tparams()
@@ -1791,7 +1785,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             |solver, args, keywords, hint| {
                 solver.construct_class_inner(
                     cls.clone(),
-                    constructor_kind.clone(),
+                    constructor_kind,
                     args,
                     keywords,
                     arguments_range,
@@ -1814,7 +1808,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn construct_class_inner(
         &self,
         mut cls: ClassType,
-        constructor_kind: ConstructorKind,
+        constructor_kind: &ConstructorKind,
         args: &[CallArg],
         keywords: &[CallKeyword],
         arguments_range: TextRange,
@@ -1824,7 +1818,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> ConstructedInstance {
         // Only a bare class name introduces slots for this call to infer. An explicit
         // argument can be the very same quantified type found in the class declaration.
-        let infer_class_targs = constructor_kind == ConstructorKind::BareClassName;
+        let infer_class_targs = *constructor_kind == ConstructorKind::BareClassName;
         let (vs, matched_hint) = if let Some(hint) = hint {
             let vs = if infer_class_targs {
                 self.solver()
@@ -1840,7 +1834,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .filter(|v| self.solver().var_is_quantified(*v))
                 .collect::<Vec<_>>();
             let snapshot = self.solver().snapshot_exact_vars(&call_vars);
-            let matched_hint = self.is_subset_eq(&self.heap.mk_class_type(cls.clone()), hint);
+            let instance = constructor_kind.instance_type(cls.clone(), self.heap);
+            let matched_hint = self.is_subset_eq(&instance, hint);
             if infer_class_targs {
                 self.solver().generalize_class_targs_for_constructor_hint(
                     cls.targs_mut(),
@@ -1855,19 +1850,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let hint = None; // discard hint
         let class_metadata = self.get_metadata_for_class(cls.class_object());
-        // Tracks whether we've already recorded a trace for IDE features.
-        // Priority: metaclass __call__ > overridden __new__ > __init__.
-        let mut recorded_trace = false;
-        let prefer_init_trace = self.constructor_prefers_init_over_inherited_new(&cls);
+        // The signatures to show for the call, see `shown_constructor_method`.
+        let mut callee = None;
         let errors = self.error_collector();
         let arg_errors = self.error_collector();
         let return_errors = self.error_collector();
         // The solutions the constructor call settled on.
         let mut ctor_table = None;
         let mut constructor_argmap = None;
-        if let Some(CallOutcome {
-            ty: ret, argmap, ..
-        }) = self.call_metaclass(
+        if let Some((
+            CallOutcome {
+                ty: ret, argmap, ..
+            },
+            metaclass_callee,
+        )) = self.call_metaclass(
             &cls,
             infer_class_targs,
             arguments_range,
@@ -1880,25 +1876,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             hint,
         ) {
             constructor_argmap = Some(argmap);
-            if let Some(metaclass_dunder_call) = self.get_metaclass_dunder_call(&cls) {
-                if let Some(callee_range) = callee_range
-                    && let Some(metaclass) = class_metadata.custom_metaclass()
-                {
-                    self.record_attribute_definition_index(
-                        &self.heap.mk_class_type(metaclass.clone()),
-                        &dunder::CALL,
-                        callee_range,
-                        AttributeReferenceKind::ConstructorCall,
-                    );
-                }
-                self.record_resolved_trace(arguments_range, &metaclass_dunder_call);
-                recorded_trace = true;
+            callee = metaclass_callee;
+            if let Some(callee_range) = callee_range
+                && let Some(metaclass) = class_metadata.custom_metaclass()
+            {
+                self.record_attribute_definition_index(
+                    &self.heap.mk_class_type(metaclass.clone()),
+                    &dunder::CALL,
+                    callee_range,
+                    AttributeReferenceKind::ConstructorCall,
+                );
             }
             // Enum construction is routed through EnumMeta.__call__, which performs
             // member lookup by value. A custom enum __new__ is used for member creation
             // during class definition and should not be re-applied at call sites.
             if class_metadata.is_enum() {
-                let ty = if constructor_kind == ConstructorKind::TypeOfSelf {
+                let ty = if *constructor_kind == ConstructorKind::TypeOfSelf {
                     self.heap.mk_self_type(cls)
                 } else {
                     ret
@@ -1908,6 +1901,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .err();
                 return ConstructedInstance {
                     ty,
+                    callee,
                     matched_hint,
                     arg_errors,
                     return_errors,
@@ -1922,6 +1916,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .err();
                 return ConstructedInstance {
                     ty: ret,
+                    callee,
                     matched_hint,
                     arg_errors,
                     return_errors,
@@ -1933,7 +1928,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut ctor_targs = ConstructorTArgs::new(cls.targs().clone(), infer_class_targs);
         let mut dunder_new_ret = None;
         let mut new_signature_targs = None;
-        let preserve_self = constructor_kind == ConstructorKind::TypeOfSelf;
+        let preserve_self = *constructor_kind == ConstructorKind::TypeOfSelf;
         let (overrides_new, dunder_new_has_errors) =
             if let Some(new_method) = self.get_dunder_new(&cls, preserve_self) {
                 new_signature_targs = infer_class_targs.then(|| cls.targs().clone());
@@ -1989,20 +1984,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         AttributeReferenceKind::ConstructorCall,
                     );
                 }
-                if !recorded_trace && !prefer_init_trace {
-                    self.record_resolved_trace(arguments_range, &new_method);
-                    recorded_trace = true;
-                }
+                let new_callee = ctor_targs.callee.take().map(|mut new_callee| {
+                    // `cls` is an argument of the call above, but not of the constructor call.
+                    new_callee.for_each_signature_mut(&mut |signature| {
+                        signature.has_receiver = true;
+                    });
+                    new_callee
+                });
+                callee = Self::shown_constructor_method(callee, new_callee);
                 // An implicit `Any` that comes from a type variable declared as the return of
                 // `__new__` stands for that annotation, not for a missing one.
                 let keeps_constructed_class = match &ret {
-                    Type::Any(AnyStyle::Error | AnyStyle::MissingImport) => true,
+                    Type::Any(style) if style.is_error() => true,
                     Type::Any(AnyStyle::Implicit) => !new_method
                         .toplevel_callable_signatures()
                         .any(|(signature, _)| matches!(signature.ret, Type::Quantified(_))),
                     _ => false,
                 };
-                if constructor_kind == ConstructorKind::TypeOfSelf {
+                if *constructor_kind == ConstructorKind::TypeOfSelf {
                     // Pyright, mypy, and ty all infer `Self` for `type[Self]` construction
                     // regardless of the resolved `__new__` return annotation.
                     // TODO: flag incompatible `__new__` return annotations at the method definition.
@@ -2025,6 +2024,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .err();
                     return ConstructedInstance {
                         ty: ret,
+                        callee,
                         matched_hint,
                         arg_errors,
                         return_errors,
@@ -2065,6 +2065,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 hint,
                 Some(&mut ctor_targs),
             );
+            let init_callee = ctor_targs
+                .callee
+                .map(|init| self.constructor_from_init(init, &cls));
+            callee = Self::shown_constructor_method(callee, init_callee);
             if infer_class_targs {
                 *cls.targs_mut() = ctor_targs.args;
             }
@@ -2083,9 +2087,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     callee_range,
                     AttributeReferenceKind::ConstructorCall,
                 );
-            }
-            if !recorded_trace {
-                self.record_resolved_trace(arguments_range, &init_method);
             }
         }
         // When no constructor method checked the arguments, the constructor is unknown (for
@@ -2107,8 +2108,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             )
             .argmap
         });
-        if class_metadata.is_pydantic_model()
-            && let Some(dataclass) = class_metadata.dataclass_metadata()
+        if let Some(dataclass) = class_metadata.dataclass_metadata()
+            && dataclass.kind.is_pydantic()
         {
             self.check_pydantic_argument_constraints(
                 cls.class_object(),
@@ -2131,16 +2132,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ret.subst_mut(&cls.targs().inferred_args_substitution(signature_targs));
             }
             ret
-        } else if constructor_kind == ConstructorKind::TypeOfSelf {
-            self.heap.mk_self_type(cls)
         } else {
-            self.heap.mk_class_type(cls)
+            constructor_kind.instance_type(cls, self.heap)
         };
         // Build an instance per solution to preserve correlations between its type arguments.
         let result = if let Some(ctor_table) = ctor_table {
-            self.finish_return(&ctor_table, result).0
+            let (ty, late_errors) = self.finish_return(&ctor_table, result, arguments_range);
+            // This second return pass substitutes the constructor's final class arguments.
+            // Shape diagnostics retain their existing reporting policy.
+            self.add_return_type_resolution_errors(
+                late_errors
+                    .into_iter()
+                    .filter(|error| matches!(error, ReturnTypeResolutionError::TypeLookup(_))),
+                arguments_range,
+                &return_errors,
+                context,
+            );
+            ty
         } else {
-            self.solver().expand(result, self)
+            let mut ty = self.solver().expand(result, self);
+            if ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_))) {
+                self.prepare_type_lookups(&mut ty);
+                for error in self.normalize_type_lookups(&mut ty, arguments_range) {
+                    self.report_type_lookup_error(&error, arguments_range, &return_errors);
+                }
+            }
+            ty
         };
         // Normalize builtins.tuple instances to structural Type::Tuple so downstream
         // match arms (concat, unpacking, except, etc.) handle them directly.
@@ -2154,6 +2171,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .unwrap_or_else(|| self.heap.mk_unbounded_tuple(targ));
             ConstructedInstance {
                 ty,
+                callee,
                 matched_hint,
                 arg_errors,
                 return_errors,
@@ -2163,6 +2181,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             ConstructedInstance {
                 ty: result,
+                callee,
                 matched_hint,
                 arg_errors,
                 return_errors,
@@ -2170,6 +2189,46 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 specialization_errors,
             }
         }
+    }
+
+    /// Of two methods that a constructor call runs, `first` and then `second`, the one that hover,
+    /// signature help and parameter-name hints show. The call checks its arguments against both, so
+    /// this is only a rule for display: show the first one, unless it takes
+    /// `*args: Any, **kwargs: Any` and the second one doesn't take only that. The second one says
+    /// more about the arguments then, even if the first one also has parameters of its own.
+    fn shown_constructor_method(
+        first: Option<Box<OverloadedCallee>>,
+        second: Option<Box<OverloadedCallee>>,
+    ) -> Option<Box<OverloadedCallee>> {
+        match (first, second) {
+            (Some(first), Some(second))
+                if first.closest_signature().has_gradual_variadic_params()
+                    && !second.closest_signature().is_catch_all() =>
+            {
+                Some(second)
+            }
+            (first, second) => first.or(second),
+        }
+    }
+
+    /// The signatures of the constructor of `cls` whose arguments `init` checks: those of `init`,
+    /// but they return the instance, which is the receiver if they have one.
+    fn constructor_from_init(
+        &self,
+        mut init: Box<OverloadedCallee>,
+        cls: &ClassType,
+    ) -> Box<OverloadedCallee> {
+        init.for_each_signature_mut(&mut |signature| {
+            if signature.callable.ret.is_none() {
+                signature.callable.ret = signature
+                    .callable
+                    .get_first_param()
+                    .filter(|_| signature.has_receiver)
+                    .cloned()
+                    .unwrap_or_else(|| self.heap.mk_class_type(cls.clone()));
+            }
+        });
+        init
     }
 
     fn construct_typed_dict(
@@ -2240,10 +2299,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let hint = None; // discard hint
         let init_method = self.get_typed_dict_dunder_init(&typed_dict);
-        let mut ctor_targs = ConstructorTArgs {
-            args: typed_dict.targs().clone(),
-            infer: true,
-        };
+        let mut ctor_targs = ConstructorTArgs::new(typed_dict.targs().clone(), true);
         let errors = self.error_collector();
         let arg_errors = self.error_collector();
         let return_errors = self.error_collector();
@@ -2266,6 +2322,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             hint,
             Some(&mut ctor_targs),
         );
+        let callee = ctor_targs
+            .callee
+            .map(|init| self.constructor_from_init(init, &typed_dict));
         *typed_dict.targs_mut() = ctor_targs.args;
         self.solver()
             .finish_class_targs(typed_dict.targs_mut(), self.uniques, self);
@@ -2274,6 +2333,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .err();
         ConstructedInstance {
             ty: Type::ClassType(typed_dict),
+            callee,
             matched_hint,
             arg_errors,
             return_errors,
@@ -2447,8 +2507,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut ConstructorTArgs>,
+        mut ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> CallOutcome {
+        if let Some(targs) = &mut ctor_targs
+            && self.current().tracing_enabled()
+        {
+            // The call of an overloaded target fills in its overloads later.
+            targs.callee = call_target.single_signature().map(Box::new);
+        }
         let metadata = call_target.function_metadata();
         if let Some(FunctionKind::Synthesized(symbol)) = metadata.map(|meta| &meta.kind)
             && (symbol.name == dunder::INIT || symbol.name == dunder::NEW)
@@ -2487,8 +2553,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let kw_metadata = {
             if let Some(m) = metadata
                 && (matches!(
-                    m.kind,
-                    FunctionKind::Dataclass | FunctionKind::DataclassTransform
+                    m.kind.known(),
+                    Some(
+                        KnownFunction::DataclassesDataclass
+                            | KnownFunction::TypingDataclassTransform
+                    )
                 ) || m.kind.is_signature_preserving_decorator()
                     || m.flags.dataclass_transform_metadata.is_some())
             {
@@ -2499,7 +2568,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let wrapped_arg = self.functools_wrapped_arg(metadata, args, keywords, errors);
         let outcome = match call_target {
-            CallTarget::Class(cls, constructor_kind, as_quantified_bound) => {
+            CallTarget::Class(cls, constructor_kind) => {
                 if cls.is(KnownClass::TypingAny) {
                     return CallOutcome::of_ty(self.error_with_context(
                         call_errors,
@@ -2566,7 +2635,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         }
                     }
                 };
-                self.check_unnecessary_type_conversion(&cls, args, arguments_range, errors);
+                // A `type[str]` value can hold a subclass of `str`, whose call is a real conversion.
+                if is_direct_class {
+                    self.check_unnecessary_type_conversion(&cls, args, arguments_range, errors);
+                }
                 let is_deprecated = cls.is(KnownClass::WarningsDeprecated)
                     || cls.is(KnownClass::TypingExtensionsDeprecated);
                 // Share message inference with constructor checking so collecting metadata
@@ -2595,7 +2667,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let class_object = *cls.class_object();
                 let constructed_type = self.construct_class(
                     cls,
-                    constructor_kind,
+                    &constructor_kind,
                     args,
                     keywords,
                     arguments_range,
@@ -2610,10 +2682,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // this class is being called via a quantified type with a class
                 // bound, to allow calls on TypeVars with class bounds to work
                 // as expected.
-                let ty = if let Some(quantified) = as_quantified_bound
+                let ty = if let ConstructorKind::TypeOfTypeVar(quantified) = constructor_kind
                     && self.is_compatible_constructor_return(&constructed_type, &class_object)
                 {
-                    Type::Quantified(Box::new(quantified))
+                    Type::Quantified(quantified)
                 } else {
                     constructed_type
                 };
@@ -2738,7 +2810,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             &overload,
                             arguments_range,
                             true,
-                            TraceReceiver::Present,
+                            true,
+                            ctor_targs.as_deref_mut(),
                         );
                         self.report_deprecated_overload(
                             &overload.1,
@@ -2761,28 +2834,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         );
                     }
                     Ok(accepting) => (accepting, OverloadReceiver::Bound(obj)),
-                    // No overload accepts the receiver. Report it once, as for a non-overloaded
-                    // method, and match the arguments as if `self` were bound.
+                    // No overload accepts the receiver. Report that instead of the arguments, and
+                    // match them as if `self` were bound.
                     Err(_) => {
                         let rejecting = Vec1::try_from_vec(rejecting)
                             .expect("an overloaded function has at least one signature");
-                        let signature = &rejecting.first().1.signature;
-                        let self_name = match &signature.params {
-                            Params::List(params) | Params::Partial(params) => {
-                                params.items().first().and_then(|param| param.name())
-                            }
-                            _ => None,
-                        };
-                        let self_ty = signature
-                            .get_first_param()
-                            .expect("a signature that rejects the receiver has a first parameter");
-                        self.check_type(&obj, self_ty, arguments_range, call_errors, &|| {
-                            TypeCheckContext::of_kind(TypeCheckKind::CallArgument(
-                                self_name.cloned(),
-                                Some(meta.kind.clone()),
-                            ))
-                            .with_context(context.map(|ctx| ctx()))
-                        });
+                        let mut details = vec!["Possible overloads:".to_owned()];
+                        details.extend(rejecting.iter().map(|overload| {
+                            let signature =
+                                self.heap.mk_callable_from(overload.1.signature.clone());
+                            format!("  {}", self.display(signature))
+                        }));
+                        call_errors
+                            .error_builder(
+                                arguments_range,
+                                ErrorKind::NoMatchingOverload,
+                                format!(
+                                    "No matching overload found for function `{}` with receiver `{}`",
+                                    meta.kind.format(self, self.module().name()),
+                                    self.display(obj.clone())
+                                ),
+                            )
+                            .with_context(self, context)
+                            .with_details(details)
+                            .emit();
                         let unbound = rejecting.mapped(|TargetWithTParams(tparams, func)| {
                             TargetWithTParams(
                                 tparams,
@@ -2849,7 +2924,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     argmap,
                 }
             }
-            CallTarget::Intersect(targets) => self.call_intersection(
+            CallTarget::Intersect(ty, targets) => self.call_intersection(
+                ty,
                 targets,
                 args,
                 keywords,
@@ -2899,7 +2975,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             argmap,
         } = outcome;
         let res = if let Some((func_metadata, wrapped)) = wrapped_arg.as_ref()
-            && func_metadata.kind == FunctionKind::FunctoolsWraps
+            && func_metadata.kind.is(KnownFunction::FunctoolsWraps)
         {
             let mut kws = TypeMap::new();
             kws.0
@@ -2915,7 +2991,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // The call form `dataclass(C)` transforms `C` in place, so reject the same
             // class kinds as the `@dataclass` decorator (see `report_forbidden_dataclass_target`).
             // The decorator path never reaches here: a bare decorator is not a call.
-            if matches!(func_metadata.kind, FunctionKind::Dataclass) {
+            if func_metadata.kind.is(KnownFunction::DataclassesDataclass) {
                 let transformed = match &res {
                     Type::ClassDef(c) => Some(c),
                     Type::Type(t) => match t.as_ref() {
@@ -2955,7 +3031,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         // Keep ordinary functions as functions so descriptor binding and function flags survive.
         let res = if let Some((metadata, wrapped)) = wrapped_arg
-            && metadata.kind == FunctionKind::FunctoolsUpdateWrapper
+            && metadata.kind.is(KnownFunction::FunctoolsUpdateWrapper)
             && let Some(mut wrapper) = self.arg_type(args, keywords, 0, "wrapper", errors)
             && wrapper.set_wrapped(wrapped)
         {
@@ -2967,6 +3043,69 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ty: res,
             overload_table,
             argmap,
+        }
+    }
+
+    /// The target of a call to a value of type `ty`, which is an intersection of `members`.
+    fn intersection_call_target(
+        &self,
+        ty: Type,
+        members: Vec<Type>,
+        quantified: Option<Quantified>,
+    ) -> CallTargetLookup {
+        let targets = members
+            .into_iter()
+            .filter_map(
+                |ty| match self.as_call_target_impl(ty.clone(), quantified.clone()) {
+                    CallTargetLookup::Ok(target) => Some((ty, *target)),
+                    CallTargetLookup::Error(..) | CallTargetLookup::CircularCall(..) => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        // The constructor of one class creates an instance of all of them, but only the constructors
+        // of known classes say which arguments a type variable accepts.
+        let is_implied = |ty: &Type| {
+            let Type::Type(witness) = ty else {
+                return false;
+            };
+            matches!(&**witness, Type::Quantified(_) | Type::SelfType(_))
+                && targets.iter().any(|(_, target)| {
+                    matches!(
+                        target,
+                        CallTarget::Class(
+                            class,
+                            ConstructorKind::TypeOfClass | ConstructorKind::BareClassName,
+                        ) if self.constructor_witness_matches(witness, class)
+                    )
+                })
+        };
+        let members = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, (ty, _))| !is_implied(ty))
+            .map(|(index, (ty, target))| IntersectionCallTarget {
+                ty: ty.clone(),
+                target: target.clone(),
+                constructor_witnesses: targets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(other, (ty, _))| match ty {
+                        Type::Type(witness) if other != index => Some((**witness).clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        match Vec1::try_from_vec(members) {
+            Ok(members)
+                if members.len() == 1 && members.first().constructor_witnesses.is_empty() =>
+            {
+                CallTargetLookup::Ok(Box::new(
+                    members.into_iter().next().expect("length checked").target,
+                ))
+            }
+            Ok(members) => CallTargetLookup::Ok(Box::new(CallTarget::Intersect(ty, members))),
+            Err(_) => CallTargetLookup::Error(ty, Vec::new()),
         }
     }
 
@@ -2991,7 +3130,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .members
                 .iter()
                 .any(|bound| self.constructor_witness_matches(bound, class)),
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Unrestricted => true,
                 Restriction::Bound(bound) => self.constructor_witness_matches(bound, class),
                 Restriction::Constraints(bounds) => bounds
@@ -3008,9 +3147,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Probe each callable constituent independently, then retain every applicable return contract.
+    /// Call a value of type `ty`, which is an intersection of `targets`.
+    ///
+    /// Every member is a promise about the same object. So each one is tried by itself, and the result
+    /// is the intersection of the results of all members that accept the arguments. The order of the
+    /// members does not matter, unlike the order of overloads, where the first match decides.
+    ///
+    /// Constructors are special: whichever one accepts the arguments, the call creates an instance of
+    /// all members. The exception is a member whose own constructor accepts the arguments and returns
+    /// something other than an instance of it.
+    ///
+    /// TODO: If `A.method` accepts an `int` and `B.method` a `str`, then `method` of an `A & B` should
+    /// accept an `int | str`. An argument of type `Any` should not make the result `Never`, which is
+    /// the intersection of what the two methods return.
     fn call_intersection(
         &self,
+        ty: Type,
         targets: Vec1<IntersectionCallTarget>,
         args: &[CallArg],
         keywords: &[CallKeyword],
@@ -3027,19 +3179,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let call = CallWithTypes::new();
         let args = call.vec_call_arg(args, &solver, errors);
         let keywords = call.vec_call_keyword(keywords, &solver, errors);
-        let add_constructor_witnesses = |ty: Type, index: usize| {
-            let CallTarget::Class(class, _, _) = &targets[index].target else {
-                return ty;
-            };
-            if targets[index].constructor_witnesses.is_empty()
-                || !self.is_compatible_constructor_return(&ty, class.class_object())
-            {
-                return ty;
-            }
-            let mut guarantees = vec![ty];
-            guarantees.extend(targets[index].constructor_witnesses.iter().cloned());
-            self.intersect_guarantees(&guarantees)
-        };
         let hint_ty = hint.map(|hint| self.unions(hint.types().to_vec()));
         let call_site = CallSpeculation::new(
             self,
@@ -3085,13 +3224,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 );
                 // Materialize each correlated world before its variable state is rolled back.
                 let results = self.solver().per_row(&outcome.overload_table, || {
-                    add_constructor_witnesses(self.solver().expand(outcome.ty.clone(), self), index)
+                    self.solver().expand(outcome.ty.clone(), self)
                 });
-                let ty = Type::combine_overload_results(results.into_vec(), self.heap, self)
-                    .expect("an applicable call has at least one result");
                 AcceptedIntersectionCall {
                     index,
-                    ty,
+                    results,
                     arg_errors,
                     call_errors: attempt_errors,
                     return_errors: attempt_return_errors,
@@ -3109,11 +3246,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .enumerate()
             .min_by_key(|(_, attempt)| attempt.value.arg_errors.len_hard())
         else {
+            // The members are listed below, which is enough if they are not classes.
+            let name = match ty {
+                Type::Type(_) => format!(" `{}`", self.display(ty)),
+                _ => String::new(),
+            };
             let mut builder = call_errors
                 .error_builder(
                     arguments_range,
                     ErrorKind::NoMatchingOverload,
-                    "No intersection member accepts this call".to_owned(),
+                    format!("No member of the intersection{name} accepts this call"),
                 )
                 .with_context(self, context);
             for AcceptedIntersectionCall {
@@ -3132,6 +3274,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             builder.emit();
             return CallOutcome::of_ty(self.heap.mk_any_error());
+        };
+        let class_of = |index: usize| match &targets[index].target {
+            CallTarget::Class(class, _) => Some(class.class_object()),
+            _ => None,
+        };
+        // A constructor can accept the call and return something other than an instance of its class.
+        // Then the call does not create one, whichever other constructor accepts it too.
+        let not_created = accepted
+            .iter()
+            .map(|attempt| &attempt.value)
+            .filter(|attempt| {
+                class_of(attempt.index).is_some_and(|class| {
+                    !attempt
+                        .results
+                        .iter()
+                        .any(|ty| ty.is_any() || self.is_compatible_constructor_return(ty, class))
+                })
+            })
+            .map(|attempt| targets[attempt.index].ty.clone())
+            .collect::<Vec<_>>();
+        let add_constructor_witnesses = |ty: Type, index: usize| {
+            if !class_of(index)
+                .is_some_and(|class| self.is_compatible_constructor_return(&ty, class))
+            {
+                return ty;
+            }
+            let mut guarantees = vec![ty];
+            guarantees.extend(
+                targets[index]
+                    .constructor_witnesses
+                    .iter()
+                    .filter(|witness| {
+                        !not_created
+                            .iter()
+                            .any(|ty| matches!(ty, Type::Type(instance) if **instance == **witness))
+                    })
+                    .cloned(),
+            );
+            self.intersect_guarantees(&guarantees)
         };
         let first_index = first.value.index;
         let fewest_arg_errors = first.value.arg_errors.len_hard();
@@ -3175,7 +3356,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
                 context,
             );
-            results.push(attempt.value.ty.clone());
+            let rows = attempt.value.results.iter().cloned();
+            let rows = rows.map(|ty| add_constructor_witnesses(ty, attempt.value.index));
+            results.push(
+                Type::combine_overload_results(rows.collect(), self.heap, self)
+                    .expect("an applicable call has at least one result"),
+            );
         }
         // Return guarantees include every applicable signature. Contextual effects come from
         // the best argument checks, with the representative's caller inference state.
@@ -3217,9 +3403,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> Option<(FuncMetadata, Type)> {
         let metadata = metadata?;
-        let wrapped = match metadata.kind {
-            FunctionKind::FunctoolsWraps => self.arg_type(args, keywords, 0, "wrapped", errors),
-            FunctionKind::FunctoolsUpdateWrapper => {
+        let wrapped = match metadata.kind.known()? {
+            KnownFunction::FunctoolsWraps => self.arg_type(args, keywords, 0, "wrapped", errors),
+            KnownFunction::FunctoolsUpdateWrapper => {
                 self.arg_type(args, keywords, 1, "wrapped", errors)
             }
             _ => None,
@@ -3311,6 +3497,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if !call_errors_no_hint.has_hard()
                 && let Some((callable, self_obj)) = retry_input
             {
+                let snapshot = self.solver().snapshot_reachable_vars(
+                    &hint
+                        .iter()
+                        .flat_map(|hint| hint.types())
+                        .collect::<Vec<_>>(),
+                );
                 let mut ctor_targs_with_hint = ctor_targs.as_ref().map(|x| (**x).clone());
                 let arg_errors_with_hint = self.error_collector();
                 let call_errors_with_hint = self.error_collector();
@@ -3339,6 +3531,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         res_with_hint,
                     )
                 } else {
+                    // A hint that does not fit must not bound the variables in it.
+                    self.solver().restore_vars(snapshot);
                     (
                         ctor_targs_no_hint,
                         call_errors_no_hint,
@@ -3501,15 +3695,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // the `obj` and `objtype` arguments. When it is accessed on a class, it gets `None` as `obj`
         // and the class object as `objtype`.
         let (objtype, obj) = match base {
-            DescriptorBase::Instance(classtype) => (
-                self.heap
-                    .mk_type_of(self.heap.mk_class_type(classtype.clone())),
-                self.heap.mk_class_type(classtype),
-            ),
-            DescriptorBase::SelfInstance(classtype) => (
-                self.heap
-                    .mk_type_of(self.heap.mk_self_type(classtype.clone())),
-                self.heap.mk_self_type(classtype),
+            DescriptorBase::Instance { obj, .. } => (self.heap.mk_type_of(obj.clone()), obj),
+            DescriptorBase::MetaclassInstance { cls, metaclass } => (
+                self.heap.mk_type_of(self.heap.mk_class_type(metaclass)),
+                cls.to_type(self.heap),
             ),
             DescriptorBase::ClassDef(class_base) => {
                 (class_base.to_type(self.heap), self.heap.mk_none())
@@ -3541,8 +3730,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Descriptor setters cannot be called on a class (an attempt to assign will overwrite the
         // descriptor itself rather than call the setter).
         let instance = match base {
-            DescriptorBase::Instance(ct) => self.heap.mk_class_type(ct),
-            DescriptorBase::SelfInstance(ct) => self.heap.mk_self_type(ct),
+            DescriptorBase::Instance { obj, .. } => obj,
+            DescriptorBase::MetaclassInstance { cls, .. } => cls.to_type(self.heap),
             DescriptorBase::ClassDef(_) => {
                 unreachable!("descriptor setter is never called on a class")
             }
@@ -3759,16 +3948,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn constructor_to_callable_for_type_of(&self, inner: &Type) -> Option<Type> {
         let cls = match inner {
             Type::ClassType(cls) => return Some(self.constructor_to_callable(cls)),
-            Type::SelfType(cls) => cls,
+            Type::SelfType(cls) => cls.clone(),
             Type::Quantified(q)
-                if let Restriction::Bound(Type::ClassType(cls)) = q.restriction(self) =>
+                if let Restriction::Bound(Type::ClassType(cls)) = &*q.restriction(self) =>
             {
-                cls
+                cls.clone()
             }
             _ => return None,
         };
         Some(
-            self.distribute_over_union(&self.constructor_to_callable(cls), |ty| {
+            self.distribute_over_union(&self.constructor_to_callable(&cls), |ty| {
                 let mut ty = ty.clone();
                 ty.transform_toplevel_callable_signatures(|callable: &mut Callable, _| {
                     if self.is_compatible_constructor_return(&callable.ret, cls.class_object()) {
@@ -3912,7 +4101,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     errors,
                 );
                 match ty.callee_kind(self) {
-                Some(CalleeKind::Function(FunctionKind::AssertType)) => self
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::TypingAssertType) => self
                     .call_assert_type(
                         &callee.expr.arguments.args,
                         &callee.expr.arguments.keywords,
@@ -3921,7 +4110,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     ),
                 _ if ty.toplevel_func_metadata().is_some_and(|meta| {
-                    meta.flags.is_assert_shape || meta.kind == FunctionKind::AssertShape
+                    meta.flags.is_assert_shape || meta.kind.is(KnownFunction::ShapeExtensionsAssertShape)
                 }) => self
                     .call_assert_shape(
                         ty,
@@ -3931,7 +4120,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         hint,
                         errors,
                     ),
-                Some(CalleeKind::Function(FunctionKind::RevealType)) => self
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::TypingRevealType) => self
                     .call_reveal_type(
                         &callee.expr.arguments.args,
                         &callee.expr.arguments.keywords,
@@ -3939,7 +4128,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         hint,
                         errors,
                     ),
-                Some(CalleeKind::Function(FunctionKind::Cast)) => {
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::TypingCast) => {
                     // For typing.cast, we have to hard-code a check for whether the first argument
                     // is a type, so it's simplest to special-case the entire call.
                     self.call_typing_cast(
@@ -3949,27 +4138,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(FunctionKind::InspectUnwrap))
-                    if let Some(ret) = self.call_inspect_unwrap(callee.expr, errors) =>
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::InspectUnwrap)
+                        && let Some(ret) = self.call_inspect_unwrap(callee.expr, errors) =>
                 {
                     ret
                 }
                 // `attr.evolve` validates kwargs like `dataclasses.replace`; `attr.assoc` validates
                 // against attribute names, including `init=False` fields. Both require an attrs class.
-                Some(CalleeKind::Function(
-                    kind @ (FunctionKind::DataclassReplace
-                    | FunctionKind::CopyReplace
-                    | FunctionKind::AttrsEvolve
-                    | FunctionKind::AttrsAssoc),
-                )) => {
-                    let replace_kind = match kind {
-                        FunctionKind::DataclassReplace | FunctionKind::CopyReplace => {
-                            ReplaceKind::Replace
+                Some(CalleeKind::Function(kind))
+                    if let Some(replace_kind) = match kind.known() {
+                        Some(KnownFunction::DataclassesReplace | KnownFunction::CopyReplace) => {
+                            Some(ReplaceKind::Replace)
                         }
-                        FunctionKind::AttrsEvolve => ReplaceKind::Evolve,
-                        FunctionKind::AttrsAssoc => ReplaceKind::Assoc,
-                        _ => unreachable!("guarded by the enclosing match arm"),
-                    };
+                        Some(KnownFunction::AttrsEvolve) => Some(ReplaceKind::Evolve),
+                        Some(KnownFunction::AttrsAssoc) => Some(ReplaceKind::Assoc),
+                        _ => None,
+                    } =>
+                {
                     self.call_dataclasses_replace(
                         replace_kind,
                         ty,
@@ -3981,7 +4167,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(FunctionKind::DataclassAsdict)) => {
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::DataclassesAsdict) => {
                     self.call_dataclasses_asdict(
                         ty,
                         &args,
@@ -3992,9 +4178,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(
-                    kind @ (FunctionKind::AttrsFields | FunctionKind::AttrsFieldsDict),
-                )) => {
+                Some(CalleeKind::Function(kind))
+                    if matches!(
+                        kind.known(),
+                        Some(KnownFunction::AttrsFields | KnownFunction::AttrsFieldsDict)
+                    ) =>
+                {
                     self.call_attrs_fields(
                         &kind.function_name(self),
                         ty,
@@ -4018,7 +4207,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(FunctionKind::SqlAlchemyMappedColumn(_))) => self
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::SqlAlchemyMappedColumn) => self
                     .call_sqlalchemy_mapped_column(
                         ty.clone(),
                         &args,
@@ -4046,18 +4236,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         hint,
                         errors,
                     ),
-                Some(CalleeKind::Function(FunctionKind::IsInstance))
-                    if self.has_exactly_two_posargs(&callee.expr.arguments) =>
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::IsInstance)
+                        && self.has_exactly_two_posargs(&callee.expr.arguments) =>
                 {
-                    self.call_isinstance(&callee.expr.arguments.args[0], &callee.expr.arguments.args[1], errors)
+                    self.call_isinstance(&callee.expr.arguments.args[0], &callee.expr.arguments.args[1], &kind, errors)
                 }
-                Some(CalleeKind::Function(FunctionKind::IsSubclass))
-                    if self.has_exactly_two_posargs(&callee.expr.arguments) =>
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::IsSubclass)
+                        && self.has_exactly_two_posargs(&callee.expr.arguments) =>
                 {
-                    self.call_issubclass(&callee.expr.arguments.args[0], &callee.expr.arguments.args[1], errors)
+                    self.call_issubclass(&callee.expr.arguments.args[0], &callee.expr.arguments.args[1], &kind, errors)
                 }
-                Some(CalleeKind::Function(FunctionKind::Len))
-                    if callee.expr.arguments.args.len() == 1
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::Len)
+                        && callee.expr.arguments.args.len() == 1
                         && callee.expr.arguments.keywords.is_empty()
                         && !matches!(&callee.expr.arguments.args[0], Expr::Starred(_)) =>
                 {
@@ -4071,8 +4264,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(FunctionKind::Def(func)))
-                    if func.has_toplevel_qname(self, "builtins", "getattr")
+                Some(CalleeKind::Function(kind))
+                    if kind.is(KnownFunction::GetAttr)
                         && callee.expr.arguments.keywords.is_empty() =>
                 {
                     let (obj, name, default) = match args.as_slice() {
@@ -4442,8 +4635,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let is_enumerate = matches!(ty, Type::ClassDef(cls) if cls.is(KnownClass::Enumerate))
             || matches!(
                 ty.callee_kind(self),
-                Some(CalleeKind::Function(FunctionKind::Def(func)))
-                    if func.has_toplevel_qname(self, "builtins", "enumerate")
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::Enumerate)
             );
         if !is_enumerate {
             return None;

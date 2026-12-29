@@ -98,14 +98,22 @@ impl ImportCycles {
     /// The analysis for `transaction` after a completed run, reusing the import targets of
     /// modules whose source has not changed since this analysis.
     ///
-    /// Only finding the modules that report `import-cycle` scans the whole transaction. When
-    /// there are none, as under the default configuration, the analysis does no graph work and
-    /// keeps no results.
+    /// When no module reports `import-cycle`, as under the default configuration, the analysis
+    /// does no graph work and keeps no results. Finding the modules that report it resolves each
+    /// module's settings, which costs a large share of a recheck in a large project, so it only
+    /// happens when some config can enable `import-cycle` at all.
     pub(crate) fn update(
         &self,
         transaction: &Transaction,
         pool: &ThreadPool,
     ) -> Result<Self, Cancelled> {
+        if !transaction
+            .configs()
+            .iter()
+            .any(|config| config.can_report(ErrorKind::ImportCycle))
+        {
+            return Ok(Self::default());
+        }
         let reporters: HashSet<Handle> = transaction
             .handles()
             .into_iter()
@@ -257,7 +265,7 @@ impl ImportCycles {
                     ModulePathDetails::FileSystem(path) if transaction.has_memory(path) => {
                         let open = imported
                             .for_module(imported.module(), ModulePath::memory((**path).clone()))
-                            .with_importer_site_package_path(imported.importer_site_package_path());
+                            .with_importer_environment(imported.importer_environment());
                         if transaction.get_load(&open).is_some() {
                             open
                         } else {
@@ -278,12 +286,14 @@ impl ImportCycles {
 /// the Python environment that `importer` is checked in.
 fn is_first_party_source(config: &ConfigFile, importer: &Handle, handle: &Handle) -> bool {
     let path = handle.path();
-    let environment = importer.importer_site_package_path();
+    let environment = importer.importer_environment();
     !path.is_interface()
         && !path.is_bundled()
         && !config.is_third_party_path(
             path.as_path(),
-            environment.as_ref().map(|environment| environment.paths()),
+            environment
+                .as_ref()
+                .map(|environment| environment.site_package_path()),
         )
 }
 

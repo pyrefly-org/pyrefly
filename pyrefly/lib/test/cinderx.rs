@@ -234,6 +234,11 @@ fn test_fixture_static_call_mixed_args() {
     check_fixture("static_call_mixed_args");
 }
 
+#[test]
+fn test_fixture_lambda_default() {
+    check_fixture("lambda_default");
+}
+
 // ---------------------------------------------------------------------------
 // Property-based unit tests
 // ---------------------------------------------------------------------------
@@ -600,7 +605,7 @@ fn test_attr_contextual_type_of_a_class_checked_in_the_importer_environment() {
         .import_handle(&main, ModuleName::from_str("foo"), None)
         .finding()
         .unwrap();
-    assert!(foo.importer_site_package_path().is_some());
+    assert!(foo.importer_environment().is_some());
 
     let data = collect_module_types(&transaction, &main).expect("should collect types");
     let output = format_module_types(&data.entries, &data.locations);
