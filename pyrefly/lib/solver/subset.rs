@@ -1568,6 +1568,39 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         }))
     }
 
+    /// Whether `got` is `bool` or an enum, and the union `members` list every one of its literals.
+    ///
+    /// A union of literals written out directly is collapsed to its class when it is built.
+    /// When the literals come from type aliases, the union is built before the aliases are
+    /// expanded, so it can still list every member separately.
+    fn literals_cover_class(&self, got: &Type, members: &[Type]) -> bool {
+        let Type::ClassType(cls) = got else {
+            return false;
+        };
+        let member_count = if cls.is(KnownClass::Bool) {
+            2
+        } else if let Some(count) = self
+            .type_order
+            .get_expandable_enum_member_count(cls.class_object())
+        {
+            count
+        } else {
+            return false;
+        };
+        let literals: SmallSet<&Lit> = members
+            .iter()
+            .filter_map(|member| match member {
+                Type::Literal(lit)
+                    if lit.value.general_class_type(self.type_order.stdlib()) == cls =>
+                {
+                    Some(&lit.value)
+                }
+                _ => None,
+            })
+            .collect();
+        member_count > 0 && literals.len() == member_count
+    }
+
     fn is_subset_tuple(&mut self, got: &Tuple, want: &Tuple) -> Result<(), SubsetError> {
         match (got, want) {
             (Tuple::Concrete(lelts), Tuple::Concrete(uelts)) => {
@@ -3125,6 +3158,8 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     all(members.iter(), |m| {
                         self.is_subset_eq(&Type::type_of(m.clone()), want)
                     })
+                } else if self.literals_cover_class(l, &u_union.members) {
+                    Ok(())
                 } else {
                     Err(error.unwrap_or(SubsetError::Other))
                 }

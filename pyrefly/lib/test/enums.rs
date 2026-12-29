@@ -2109,3 +2109,81 @@ def incompatible(value: int | None) -> E:
 E(False)  # E: Argument `Literal[False]` is not assignable to parameter `value` with type `E | str`
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/6059
+testcase!(
+    test_enum_assignable_to_literals_in_nested_type_aliases,
+    r#"
+from enum import Enum, Flag
+from typing import Literal
+
+class Choice(Enum):
+    A = "A"
+    B = "B"
+    C = "C"
+
+type A = Literal[Choice.A]
+type B = Literal[Choice.B]
+type C = Literal[Choice.C]
+type AB = A | B
+type All = AB | C
+type Mixed = AB | Literal[Choice.C] | int
+type Repeated = A | AB
+
+type T = Literal[True]
+type F = Literal[False]
+type Bool = T | F
+
+type Recursive = A | B | C | list[Recursive]
+
+class Perm(Flag):
+    R = 1
+    W = 2
+
+type R = Literal[Perm.R]
+type W = Literal[Perm.W]
+type RW = R | W
+
+def f(choice: Choice, b: bool, perm: Perm, xs: list[Choice]) -> None:
+    all_members: All = choice
+    mixed: Mixed = choice
+    recursive: Recursive = choice
+    both: Bool = b
+    missing: AB = choice  # E: `Choice` is not assignable to
+    repeated: Repeated = choice  # E: `Choice` is not assignable to
+    only_true: T | None = b  # E: `bool` is not assignable to
+    flag: RW = perm  # E: `Perm` is not assignable to
+    invariant: list[All] = xs
+"#,
+);
+
+fn env_enum_literal_aliases() -> TestEnv {
+    TestEnv::one(
+        "choices",
+        r#"
+from enum import Enum
+from typing import Literal
+
+class Choice(Enum):
+    A = "A"
+    B = "B"
+
+type A = Literal[Choice.A]
+type B = Literal[Choice.B]
+"#,
+    )
+}
+
+testcase!(
+    test_enum_assignable_to_imported_literal_type_aliases,
+    env_enum_literal_aliases(),
+    r#"
+from choices import A, B, Choice
+
+type Either = A | B
+
+def f(choice: Choice) -> None:
+    either: Either = choice
+    one: A | None = choice  # E: `Choice` is not assignable to
+"#,
+);
