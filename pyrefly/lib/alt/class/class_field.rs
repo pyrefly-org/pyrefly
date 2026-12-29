@@ -4634,10 +4634,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn is_class_object_field(&self, field: &ClassField) -> bool {
+    fn is_class_object_field(&self, field: &ClassField, allow_none: bool) -> bool {
         match &field.0 {
             ClassFieldInner::NestedClass { .. } => true,
-            ClassFieldInner::ClassAttribute { ty, .. } => self.is_class_object_type(ty),
+            ClassFieldInner::ClassAttribute { ty, .. } => match ty {
+                Type::Union(union) if allow_none => {
+                    let mut has_class_object = false;
+                    for m in &union.members {
+                        if matches!(m, Type::None) {
+                            continue;
+                        }
+                        if !self.is_class_object_type(m) {
+                            return false;
+                        }
+                        has_class_object = true;
+                    }
+                    has_class_object
+                }
+                _ => self.is_class_object_type(ty),
+            },
             _ => false,
         }
     }
@@ -4932,10 +4947,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // use a `Meta` or `Config` class object for configuration, where child classes define
             // their own without inheriting from the parent's.
             if matches!(field_name.as_str(), "Meta" | "Config")
-                && self.is_class_object_field(class_field)
-                && self.is_class_object_field(want_class_field.as_ref())
+                && self.is_class_object_field(want_class_field.as_ref(), true)
             {
-                continue;
+                let parent_allows_none =
+                    !self.is_class_object_field(want_class_field.as_ref(), false);
+                if self.is_class_object_field(class_field, parent_allows_none) {
+                    continue;
+                }
             }
             if want_class_field.has_explicit_annotation() && class_field.has_explicit_annotation() {
                 let want_is_class_var = want_class_field.is_class_var();
@@ -5544,7 +5562,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if matches!(field_name.as_str(), "Meta" | "Config")
                     && inherited_field_infos_by_ancestor
                         .iter()
-                        .all(|info| self.is_class_object_field(info.field.as_ref()))
+                        .all(|info| self.is_class_object_field(info.field.as_ref(), true))
                 {
                     continue;
                 }

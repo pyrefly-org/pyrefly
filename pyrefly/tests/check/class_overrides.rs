@@ -3789,6 +3789,20 @@ class OtherMeta:
 class AliasMeta(ParentMeta):
     Meta = OtherMeta
 
+class OptionalMetaParent:
+    Meta: type | None = None
+
+class OptionalMetaChild(OptionalMetaParent):
+    class Meta:
+        abstract = True
+
+class OptionalConfigParent:
+    Config: type[BaseConfig] | None = None
+
+class OptionalConfigChild(OptionalConfigParent):
+    class Config:
+        coerce = True
+
 class Mixin1:
     class Config:
         a = 1
@@ -3832,6 +3846,15 @@ class AttrChild(AttrParent):
 
 class IntConfigChild(AttrParent):
     class Config: ...  # E: overrides parent class `AttrParent` in an inconsistent manner
+
+class OptionalIntMetaParent:
+    Meta: int | None = None
+
+class OptionalIntMetaChild(OptionalIntMetaParent):
+    class Meta: ...  # E: overrides parent class `OptionalIntMetaParent` in an inconsistent manner
+
+class WidenedOptionalMetaChild(Parent):
+    Meta: type | None = None  # E: overrides parent class `Parent` in an inconsistent manner
 
 class MixinInt:
     Config: int = 1
