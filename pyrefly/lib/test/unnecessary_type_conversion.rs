@@ -97,3 +97,70 @@ def f() -> None:
     y = str()  # OK - no argument
 "#,
 );
+
+testcase!(
+    test_new_type_to_same_new_type,
+    r#"
+from typing import NewType
+UserId = NewType("UserId", int)
+def f(x: UserId) -> None:
+    y = UserId(x)  # E: Unnecessary `UserId()` call; argument is already of type `UserId`
+"#,
+);
+
+testcase!(
+    test_new_type_from_base_ok,
+    r#"
+from typing import NewType
+UserId = NewType("UserId", int)
+def f(x: int) -> None:
+    y = UserId(x)  # OK - converting int to UserId
+    z = UserId(3)  # OK - converting a literal int to UserId
+"#,
+);
+
+testcase!(
+    test_new_type_from_other_new_type_ok,
+    r#"
+from typing import NewType
+UserId = NewType("UserId", int)
+AdminId = NewType("AdminId", UserId)
+def f(user: UserId, admin: AdminId) -> None:
+    a = AdminId(user)  # OK - converting UserId to AdminId
+    b = UserId(admin)  # OK - AdminId is a subtype of UserId, types are not equal
+    c = AdminId(admin)  # E: Unnecessary `AdminId()` call; argument is already of type `AdminId`
+"#,
+);
+
+testcase!(
+    test_new_type_any_ok,
+    r#"
+from typing import Any, NewType
+UserId = NewType("UserId", int)
+def f(x: Any) -> None:
+    y = UserId(x)  # OK - argument is Any, type is unknown
+"#,
+);
+
+testcase!(
+    test_new_type_of_generic_base,
+    r#"
+from typing import NewType
+Ids = NewType("Ids", list[int])
+def f(x: Ids, y: list[int]) -> None:
+    a = Ids(x)  # E: Unnecessary `Ids()` call; argument is already of type `Ids`
+    b = Ids(y)  # OK - converting list[int] to Ids
+"#,
+);
+
+testcase!(
+    test_new_type_attribute_access,
+    r#"
+import typing
+UserId = typing.NewType("UserId", int)
+class User:
+    id: UserId
+def f(user: User) -> None:
+    y = UserId(user.id)  # E: Unnecessary `UserId()` call; argument is already of type `UserId`
+"#,
+);

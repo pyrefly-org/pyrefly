@@ -2240,7 +2240,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !matches!(
             cls.known(),
             Some(KnownClass::Str | KnownClass::Int | KnownClass::Bool | KnownClass::Bytes)
-        ) {
+        ) && !self
+            .get_metadata_for_class(cls.class_object())
+            .is_new_type()
+        {
             return;
         }
         if let Some(arg_ty) = self.first_arg_type(args, errors) {

@@ -3170,6 +3170,41 @@ def f(x: str) -> None:
     );
 }
 
+#[test]
+fn unnecessary_new_type_call_quickfix() {
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[(
+            "main",
+            "from typing import NewType\nUserId = NewType(\"UserId\", int)\ndef f(x: UserId) -> None:\n    y = UserId(x)\n#       ^",
+        )],
+        get_test_report,
+    );
+    assert_eq!(
+        r#"
+# main.py
+4 |     y = UserId(x)
+            ^
+Code Actions Results:
+# Title: Remove unnecessary `UserId()` call
+
+## Before:
+from typing import NewType
+UserId = NewType("UserId", int)
+def f(x: UserId) -> None:
+    y = UserId(x)
+#       ^
+## After:
+from typing import NewType
+UserId = NewType("UserId", int)
+def f(x: UserId) -> None:
+    y = x
+#       ^
+"#
+        .trim(),
+        report.trim()
+    );
+}
+
 fn redundant_cast_action_after(code: &str, cursor_offset: usize) -> Option<String> {
     let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
     let handle = handles.get("main")?;

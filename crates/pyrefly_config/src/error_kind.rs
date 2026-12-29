@@ -553,7 +553,8 @@ pub enum ErrorKind {
     /// Identity comparison (`is` or `is not`) between types that are provably disjoint
     /// or between literals whose comparison result is statically known.
     UnnecessaryComparison,
-    /// Warning when calling a builtin type constructor (str, int, float, bool, bytes) on a value that is already of that type.
+    /// Warning when calling a builtin type constructor (str, int, bool, bytes) or a `NewType` on a
+    /// value that is already of that exact type.
     UnnecessaryTypeConversion,
     /// A function-scoped type variable that appears only once in the function's signature, so it
     /// relates no types and can be replaced by its bound.
