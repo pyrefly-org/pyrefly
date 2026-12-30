@@ -2125,7 +2125,8 @@ g = lambda p=foo(1): p
 #[test]
 fn test_enum_auto_inlay_hint() {
     let code = r#"
-from enum import Enum, IntEnum, StrEnum, auto
+from enum import Enum, Flag, IntEnum, StrEnum, auto
+from typing import Self
 class A(Enum):
     a = auto()
 class B(IntEnum):
@@ -2136,22 +2137,53 @@ class D(str, Enum):
     d = auto()
 class E(Enum):
     e = 1
+class F(Flag):
+    f = auto()
+class G(Enum):
+    @staticmethod
+    def _generate_next_value_(name: str, start: int, count: int, last_values: list[bytes]) -> bytes:
+        return b""
+    g = auto()
+class N(Enum):
+    _value_: bytes
+    def __new__(cls, value: object) -> Self:
+        obj: Self = object.__new__(cls)
+        obj._value_ = b"x"
+        return obj
+    n = auto()
+class O(Enum):
+    def __new__(cls, value: object) -> Self:
+        obj: Self = object.__new__(cls)
+        obj._value_ = value
+        return obj
+    o = auto()
 "#;
-    // `auto()` members show the type of the value that `auto()` generates.
+    // An `auto()` member shows the type of its `.value`. A custom `__new__` can replace the
+    // generated value, so `N` shows its `_value_` annotation, and `O`, whose `.value` is
+    // `Any`, shows no hint.
     assert_eq!(
         r#"
 # main.py
-4 |     a = auto()
+5 |     a = auto()
          ^ inlay-hint: `: int`
 
-6 |     b = auto()
+7 |     b = auto()
          ^ inlay-hint: `: int`
 
-8 |     c = auto()
+9 |     c = auto()
          ^ inlay-hint: `: str`
 
-10 |     d = auto()
+11 |     d = auto()
           ^ inlay-hint: `: str`
+
+15 |     f = auto()
+          ^ inlay-hint: `: int`
+
+20 |     g = auto()
+          ^ inlay-hint: `: bytes`
+
+27 |     n = auto()
+          ^ inlay-hint: `: bytes`
 "#
         .trim(),
         generate_inlay_hint_report(code, Default::default()).trim()

@@ -330,18 +330,27 @@ impl<'a> Transaction<'a> {
                         ty = constructor;
                         insertable = false;
                     }
-                    // An enum member assigned `auto()` shows the type of the value `auto()`
-                    // generates. It cannot be annotated, because enum members may not be.
+                    // An enum member assigned `auto()` shows the type of its `.value`. That can
+                    // differ from what `auto()` generates, because a custom `__new__` can replace
+                    // the value. The hint cannot be inserted, because enum members may not be
+                    // annotated.
                     if matches!(&ty, Type::ClassType(cls) if cls.is(KnownClass::EnumAuto))
                         && let Some(field) = answers.get_class_field_at_definition(idx)
                         && let Type::Literal(lit) = field.ty()
                         && let Lit::Enum(lit_enum) = &lit.value
-                    {
-                        ty = self
-                            .ad_hoc_solve(handle, "inlay_hint_enum_auto", |solver| {
-                                solver.auto_value_type(lit_enum.class.class_object())
+                        && let Some(Some(value_ty)) =
+                            self.ad_hoc_solve(handle, "inlay_hint_enum_auto", |solver| {
+                                let metadata =
+                                    solver.get_metadata_for_class(lit_enum.class.class_object());
+                                let enum_metadata = metadata.enum_metadata()?;
+                                Some(solver.enum_value_lookup_on_member(
+                                    &lit_enum.class,
+                                    lit_enum,
+                                    enum_metadata,
+                                ))
                             })
-                            .expect("the handle was already solved above");
+                    {
+                        ty = value_ty;
                         insertable = false;
                     }
                     // If the inferred type is a class type w/ no type arguments and the
