@@ -197,6 +197,53 @@ class A:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5808
+testcase!(
+    test_type_var_tuple_unpack_quantified_with_fixed_ends,
+    r#"
+from typing import Callable, Generic, TypeVarTuple
+
+Ts = TypeVarTuple("Ts")
+
+class Item(Generic[*Ts]):
+    func: Callable[[str, *Ts], None]
+    args: tuple[str, *Ts]
+
+    def resolve(self) -> None:
+        self.func(*self.args)
+
+def prefix(f: Callable[[str, *Ts], None], t: tuple[str, *Ts]) -> None:
+    f(*t)
+    f("x", *t)  # E: Unpacked argument `tuple[Literal['x'], str, *Ts]` is not assignable to varargs type `tuple[str, *Ts]`
+
+def suffix(f: Callable[[*Ts, int], None], t: tuple[*Ts, int]) -> None:
+    f(*t)
+
+def wrong_prefix(f: Callable[[int, *Ts], None], t: tuple[str, *Ts]) -> None:
+    f(*t)  # E: Unpacked argument `tuple[str, *Ts]` is not assignable to varargs type `tuple[int, *Ts]`
+
+class Relay(Generic[*Ts]):
+    def target(self, first: str, second: object, /, *rest: *Ts) -> None: ...
+
+    def relay(self, t: tuple[str, *Ts]) -> None:
+        # `second` takes an element of `*Ts`, so the rest is no longer `*Ts`.
+        self.target(*t)  # E: Unpacked argument `tuple[object, ...]` is not assignable to parameter `*rest` with type `tuple[*Ts]` in function `Relay.target`
+
+    def rest(self, first: str, /, *rest: *Ts) -> None: ...
+
+    def relay_rest(self, t: tuple[str, *Ts]) -> None:
+        self.rest(*t)
+
+def sink(*args: *tuple[str, *tuple[object, ...], int]) -> None: ...
+
+def two_splats(t: tuple[str, *Ts, int], xs: list[int]) -> None:
+    sink(*t)
+    # With a second splat, the `*Ts` elements are merged with the others.
+    sink(*t, *t)
+    sink(*t, *xs, 1)
+"#,
+);
+
 testcase!(
     test_type_var_tuple_unpack_quantified,
     r#"

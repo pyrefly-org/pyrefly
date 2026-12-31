@@ -689,9 +689,21 @@ impl<'a> CallArg<'a> {
                     } else {
                         (Vec::new(), solver.get_produced_type(iterables), Vec::new())
                     };
+                    // Iteration widens a `*Ts` middle to `object`. Remember `Ts` so that
+                    // `tuple[str, *Ts]` can match a `*args: *tuple[str, *Ts]` parameter.
+                    let type_var_tuple = match &ty {
+                        Type::Tuple(Tuple::Unpacked(unpacked))
+                            if let Type::Quantified(q) = unpacked.parts().1
+                                && q.is_type_var_tuple() =>
+                        {
+                            Some(q.clone())
+                        }
+                        _ => None,
+                    };
                     CallArgPreEval::Star {
                         prefix,
                         middle,
+                        type_var_tuple,
                         suffix,
                         consumed: 0,
                         matched_count: 0,
@@ -712,6 +724,8 @@ enum CallArgPreEval<'a> {
     Star {
         prefix: Vec<Type>,
         middle: Type,
+        /// The `Ts` of a `*Ts` middle, which `middle` holds only as its iterated element type.
+        type_var_tuple: Option<Quantified>,
         suffix: Vec<Type>,
         consumed: usize,
         matched_count: usize,
@@ -1710,6 +1724,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let mut prefix = Vec::new();
             let mut middle = Vec::new();
             let mut suffix = Vec::new();
+            let has_single_splat = unpacked_vararg_matched_args
+                .iter()
+                .filter(|(arg, _)| matches!(arg, CallArgPreEval::Star { .. }))
+                .count()
+                == 1;
             for (arg, range) in unpacked_vararg_matched_args {
                 let ty = match arg {
                     CallArgPreEval::Type(ty, _) => ty.clone(),
@@ -1732,10 +1751,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     CallArgPreEval::Star {
                         prefix: star_prefix,
                         middle: star_middle,
+                        type_var_tuple,
                         suffix: star_suffix,
                         consumed,
+                        matched_count,
                         ..
                     } => {
+                        // The remaining elements are still exactly `*Ts` only if every
+                        // parameter matched so far took a prefix element. With several
+                        // splats, the middles are merged into one element type instead.
+                        let star_middle = match type_var_tuple {
+                            Some(q) if has_single_splat && matched_count == consumed => {
+                                self.heap.mk_element_of_type_var_tuple(q)
+                            }
+                            _ => star_middle,
+                        };
                         let report_unknown = |ty: &Type| {
                             if map_pattern.is_some() {
                                 self.error_any_type(AnyTypeSite::Argument, ty, range, arg_errors);
