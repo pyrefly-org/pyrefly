@@ -659,7 +659,7 @@ django_testcase!(
     test_many_to_many_reverse_default_name,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 class Tag(models.Model):
@@ -670,7 +670,7 @@ class Article(models.Model):
 
 tag = Tag()
 # ManyToMany default reverse name is <model_lowercase>_set
-assert_type(tag.article_set, ManyRelatedManager[Article, models.Model])
+assert_type(tag.article_set.all(), QuerySet[Article, Article])
 "#,
 );
 
@@ -712,7 +712,7 @@ django_testcase!(
     test_many_to_many_reverse_custom_name,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 class Tag(models.Model):
@@ -722,7 +722,7 @@ class Article(models.Model):
     tags = models.ManyToManyField(Tag, related_name='tagged_articles')
 
 tag = Tag()
-assert_type(tag.tagged_articles, ManyRelatedManager[Article, models.Model])
+assert_type(tag.tagged_articles.all(), QuerySet[Article, Article])
 "#,
 );
 
@@ -765,7 +765,7 @@ django_testcase!(
     test_many_to_many_self_reference_asymmetrical,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 class Person(models.Model):
@@ -775,7 +775,7 @@ class Person(models.Model):
 
 person = Person()
 # With symmetrical=False, reverse accessor is created
-assert_type(person.followers, ManyRelatedManager[Person, models.Model])
+assert_type(person.followers.all(), QuerySet[Person, Person])
 "#,
 );
 
@@ -783,7 +783,7 @@ django_testcase!(
     test_many_to_many_self_reference_dynamic_symmetry,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 symmetrical = False
@@ -792,7 +792,7 @@ class Person(models.Model):
     following = models.ManyToManyField('self', symmetrical=symmetrical, related_name='followers')
 
 person = Person()
-assert_type(person.followers, ManyRelatedManager[Person, models.Model])
+assert_type(person.followers.all(), QuerySet[Person, Person])
 "#,
 );
 
@@ -864,7 +864,7 @@ django_testcase!(
     test_meta_default_related_name_one_to_one_and_m2m,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 class Place(models.Model):
@@ -882,7 +882,7 @@ class Restaurant(models.Model):
 
 assert_type(Place().restaurants, Restaurant)
 Place().restaurant  # E: `Place` has no attribute `restaurant`
-assert_type(Tag().restaurants, ManyRelatedManager[Restaurant, models.Model])
+assert_type(Tag().restaurants.all(), QuerySet[Restaurant, Restaurant])
 Tag().restaurant_set  # E: `Tag` has no attribute `restaurant_set`
 "#,
 );
@@ -891,7 +891,7 @@ django_testcase!(
     test_meta_default_related_name_self_m2m,
     r#"
 from django.db import models
-from django.db.models.fields.related_descriptors import ManyRelatedManager
+from django.db.models.query import QuerySet
 from typing import assert_type
 
 class SymPerson(models.Model):
@@ -908,7 +908,7 @@ class AsymPerson(models.Model):
 
 SymPerson().friend_links  # E: `SymPerson` has no attribute `friend_links`
 SymPerson().symperson_set  # E: `SymPerson` has no attribute `symperson_set`
-assert_type(AsymPerson().followers, ManyRelatedManager[AsymPerson, models.Model])
+assert_type(AsymPerson().followers.all(), QuerySet[AsymPerson, AsymPerson])
 AsymPerson().asymperson_set  # E: `AsymPerson` has no attribute `asymperson_set`
 "#,
 );
