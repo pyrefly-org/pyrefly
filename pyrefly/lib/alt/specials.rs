@@ -473,6 +473,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             TypeFormContext::TypeExpression,
                             errors,
                         ) {
+                            // A splat of unknown length can supply the required positional arguments.
+                            Some((Tuple::Unpacked(ref parts), true))
+                                if let (prefix, Type::Tuple(Tuple::Unbounded(elem)), []) =
+                                    parts.parts() =>
+                            {
+                                let mut params = prefix
+                                    .map(|t| Param::PosOnly(None, t.clone(), Required::Required));
+                                params.push(Param::Varargs(None, (**elem).clone()));
+                                self.heap
+                                    .mk_type_of(self.heap.mk_callable_from_vec(params, ret))
+                            }
                             Some((tuple, true)) => self.heap.mk_type_of(
                                 self.heap.mk_callable_from_vec(
                                     vec![Param::Varargs(

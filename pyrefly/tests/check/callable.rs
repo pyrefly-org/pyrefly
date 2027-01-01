@@ -388,6 +388,21 @@ y: VarCallback = bad  # E: `(*args: str) -> None` is not assignable to `(**tuple
 );
 
 testcase!(
+    test_callable_unbounded_tuple_with_required_prefix,
+    r#"
+from typing import Callable
+def test(f: Callable[[int, *tuple[int, ...]], None], xs: tuple[int, ...]) -> None:
+    f(*xs)
+    f()  # E: Expected 1 more positional argument
+    f(1, "x")  # E: `Literal['x']` is not assignable to varargs type `int`
+
+def mixed(f: Callable[[str, *tuple[int, ...]], None], xs: tuple[int, ...]) -> None:
+    f("x", *xs)
+    f(*xs)  # E: `int` is not assignable to parameter with type `str`
+"#,
+);
+
+testcase!(
     test_callable_unpack_vararg,
     r#"
 from typing import Protocol
