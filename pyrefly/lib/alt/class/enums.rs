@@ -258,7 +258,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Look up the `_value_` attribute for a specific enum member (e.g. `MyEnum.X._value_`).
     /// Whether `_value_` should be read-write is unspecified, but we need to allow assigning
     /// it in `__init__` so we make it read-write.
-    fn enum_value_lookup_on_member(
+    pub(crate) fn enum_value_lookup_on_member(
         &self,
         class: &ClassType,
         lit_enum: &LitEnum,
