@@ -466,6 +466,68 @@ def f() -> Generator[None, None, int]:  # E: Function declared to return `int` b
     "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5928
+testcase!(
+    test_generator_return_before_yield,
+    r#"
+from collections.abc import Generator
+from typing import Never
+
+class Suppress:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> bool:
+        return True
+
+def direct() -> Generator[Never, Never, int]:
+    return 3
+    yield
+
+def delegated() -> Generator[Never, Never, int]:
+    return 3
+    yield from ()
+
+def branches(flag: bool) -> Generator[Never, Never, int]:
+    if flag:
+        return 3
+    else:
+        return 4
+    yield
+
+def with_open(p: str) -> Generator[Never, Never, int]:
+    with open(p):
+        return 3
+    yield
+
+def with_open_branch(flag: bool, p: str) -> Generator[Never, Never, int]:
+    if flag:
+        with open(p):
+            return 3
+    else:
+        return 4
+    yield
+
+def with_open_fallthrough(p: str) -> Generator[None, None, int]:  # E: is missing an explicit `return`
+    with open(p):
+        x = 1
+    yield
+
+def with_suppress_raise() -> Generator[None, None, int]:  # E: is missing an explicit `return`
+    with Suppress():
+        raise ValueError()
+    yield
+
+def with_suppress_return() -> Generator[None, None, int]:  # E: one or more paths are missing an explicit `return`
+    with Suppress():
+        return 3
+    yield
+
+def partial(flag: bool) -> Generator[None, None, int]:  # E: one or more paths are missing an explicit `return`
+    if flag:
+        return 3
+    yield
+"#,
+);
+
 testcase!(
     test_bad_return,
     r#"
