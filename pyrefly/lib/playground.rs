@@ -25,6 +25,9 @@ use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::toml_error_span;
 use pyrefly_config::error_kind::ShownSeverity;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_config::migration::run::AUTO_CONFIG_NAMES;
+use pyrefly_config::pyproject::PyProject;
+use pyrefly_config::resolve_unconfigured::resolve_unconfigured_from_files;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
@@ -41,8 +44,10 @@ use ruff_text_size::TextSize;
 use serde::Deserialize;
 use serde::Serialize;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 
 use crate::lsp::wasm::hover::get_hover;
+use crate::memory_project::SharedMapDatabase;
 use crate::memory_project::memory_config;
 use crate::state::load::FileContents;
 use crate::state::lsp::AllOffPartial;
@@ -117,8 +122,23 @@ impl Range {
     }
 }
 
-fn toml_parse_error_range(contents: &str, err: &anyhow::Error) -> (i32, i32, i32, i32) {
-    let Some(span) = toml_error_span::<ConfigFile>(contents, err) else {
+#[derive(Serialize)]
+pub struct DefinitionLocation {
+    pub filename: String,
+    pub range: Range,
+}
+
+fn toml_parse_error_range(
+    filename: &str,
+    contents: &str,
+    err: &anyhow::Error,
+) -> (i32, i32, i32, i32) {
+    let span = if filename == "pyproject.toml" {
+        toml_error_span::<PyProject>(contents, err)
+    } else {
+        toml_error_span::<ConfigFile>(contents, err)
+    };
+    let Some(span) = span else {
         return (1, 1, 1, 1);
     };
     // Delegate byte-offset -> (line, column) conversion to `LinedBuffer` so the
@@ -248,7 +268,11 @@ pub struct Playground {
     handles: SmallMap<String, Handle>,
     active_filename: String,
     sys_info: SysInfo,
-    config_finder: ConfigFinder,
+    default_sys_info: SysInfo,
+    config: ArcId<ConfigFile>,
+    modules: SharedMapDatabase,
+    web_files: Option<SmallMap<String, Arc<String>>>,
+    import_roots: Vec<PathBuf>,
     /// Diagnostics produced while loading/parsing configuration in the sandbox
     config_diagnostics: Vec<Diagnostic>,
 }
@@ -262,14 +286,17 @@ impl Playground {
         let config_finder = ConfigFinder::new_constant(config.dupe());
 
         let state = State::new(config_finder, ThreadCount::default());
-        let config_finder_for_self = ConfigFinder::new_constant(config.dupe());
 
         Ok(Self {
             state,
             handles: SmallMap::new(),
             active_filename: String::new(),
+            modules: SharedMapDatabase::new(MapDatabase::new(sys_info.dupe())),
+            default_sys_info: sys_info.dupe(),
             sys_info,
-            config_finder: config_finder_for_self,
+            config,
+            web_files: None,
+            import_roots: Vec::new(),
             config_diagnostics: Vec::new(),
         })
     }
@@ -279,114 +306,244 @@ impl Playground {
         files: SmallMap<String, String>,
         force_update: bool,
     ) -> Option<String> {
-        self.config_diagnostics.clear();
-        // Parse configuration if present in the in-memory files
-        let mut parsed_config: Option<ConfigFile> = None;
-        if let Some(cfg_str) = files.get("pyrefly.toml") {
-            match ConfigFile::parse_config(cfg_str) {
-                Ok(cfg) => parsed_config = Some(cfg),
-                Err(err) => {
-                    let (start_line, start_col, end_line, end_col) =
-                        toml_parse_error_range(cfg_str, &err);
-                    // Attach a diagnostic to pyrefly.toml on parse/validation failure
-                    self.config_diagnostics.push(Diagnostic {
-                        start_line,
-                        start_col,
-                        end_line,
-                        end_col,
-                        message_header: "TOML parse error".to_owned(),
-                        message_details: err.to_string(),
-                        kind: "parse-error".to_owned(),
-                        // MarkerSeverity.Error (8)
-                        severity: 8,
-                        tags: Vec::new(),
-                        filename: "pyrefly.toml".to_owned(),
-                    });
-                    if !force_update {
-                        return None;
-                    }
-                }
-            }
+        self.configure(
+            |name| files.get(name).map(String::as_str),
+            force_update,
+            false,
+        )?;
+        self.web_files = None;
+        self.apply_files(
+            files
+                .into_iter()
+                .map(|(name, text)| (name, Some(Arc::new(text)))),
+        );
+        if self.handles.contains_key("sandbox.py") {
+            self.active_filename = "sandbox.py".to_owned();
+        } else if let Some((first_filename, _)) = self.handles.first() {
+            self.active_filename = first_filename.clone();
         }
+        let version = self.sys_info.version();
+        Some(format!("{}.{}", version.major, version.minor))
+    }
+
+    /// Apply a workspace delta. A null entry removes a file. Only configuration
+    /// changes require new handles for every file and a new checking environment.
+    pub fn update_web_files(&mut self, changes: SmallMap<String, Option<String>>) {
+        let reconfigure = self.web_files.is_none()
+            || changes.contains_key("pyrefly.toml")
+            || AUTO_CONFIG_NAMES
+                .iter()
+                .any(|name| changes.contains_key(*name));
+        let mut files = self.web_files.take().unwrap_or_default();
+        let mut delta = Vec::new();
+        for (name, text) in changes {
+            let text = text.map(Arc::new);
+            if let Some(text) = &text {
+                files.insert(name.clone(), text.dupe());
+            } else {
+                files.shift_remove(&name);
+            }
+            delta.push((name, text));
+        }
+        if reconfigure {
+            self.configure(|name| files.get(name).map(|text| text.as_str()), true, true)
+                .expect("A forced update always installs a configuration");
+            self.apply_files(
+                files
+                    .iter()
+                    .map(|(name, text)| (name.clone(), Some(text.dupe()))),
+            );
+        } else {
+            self.apply_files(delta.into_iter());
+        }
+        self.web_files = Some(files);
+    }
+
+    fn configure<'a>(
+        &mut self,
+        read: impl Fn(&str) -> Option<&'a str>,
+        force_update: bool,
+        web: bool,
+    ) -> Option<()> {
+        self.config_diagnostics.clear();
+        let config_result = read("pyrefly.toml")
+            .map(|cfg| ("pyrefly.toml", cfg, ConfigFile::parse_config(cfg).map(Some)))
+            .or_else(|| {
+                read("pyproject.toml").map(|cfg| {
+                    (
+                        "pyproject.toml",
+                        cfg,
+                        ConfigFile::parse_pyproject_toml(cfg).map(|(config, _)| config),
+                    )
+                })
+            });
+        let parsed_config = match config_result {
+            Some((_, _, Ok(config))) => config,
+            Some((filename, contents, Err(err))) => {
+                let (start_line, start_col, end_line, end_col) =
+                    toml_parse_error_range(filename, contents, &err);
+                self.config_diagnostics.push(Diagnostic {
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                    message_header: "TOML parse error".to_owned(),
+                    message_details: err.to_string(),
+                    kind: "parse-error".to_owned(),
+                    // MarkerSeverity.Error (8)
+                    severity: 8,
+                    tags: Vec::new(),
+                    filename: filename.to_owned(),
+                });
+                if !force_update {
+                    return None;
+                }
+                None
+            }
+            None => None,
+        };
 
         self.handles.clear();
-        // Base configuration: use parsed config if available, otherwise defaults
-        let mut config = parsed_config.unwrap_or_default();
-        config.python_environment.set_empty_to_default();
+        // The website sandbox has its own defaults. The editor uses the CLI fallback.
+        let mut config = parsed_config.unwrap_or_else(|| {
+            if web {
+                resolve_unconfigured_from_files(read)
+            } else {
+                ConfigFile::default()
+            }
+        });
         config.interpreters.skip_interpreter_query = true;
 
         // Keep module handles and the source database on the configured Python environment.
         let desired_version = config
             .python_environment
             .python_version
-            .unwrap_or(self.sys_info.version());
+            .unwrap_or(self.default_sys_info.version());
         let desired_platform = config
             .python_environment
             .python_platform
             .clone()
-            .expect("set_empty_to_default should set the Python platform");
+            .unwrap_or_else(|| self.default_sys_info.platform().clone());
         self.sys_info = SysInfo::new(desired_version, desired_platform.clone());
         config.python_environment.python_version = Some(self.sys_info.version());
         config.python_environment.python_platform = Some(desired_platform);
+        self.import_roots.clear();
+        if web {
+            // The host can only read workspace-relative paths. Probe src/ before
+            // the flat layout without requiring a directory listing from the host.
+            let mut roots = SmallSet::new();
+            let mut add_root = |root: &Path| {
+                if root
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    roots.insert(
+                        root.components()
+                            .filter(|c| *c != Component::CurDir)
+                            .collect::<PathBuf>(),
+                    );
+                }
+            };
+            for root in config.search_path() {
+                add_root(root);
+            }
+            if !config.disable_search_path_heuristics {
+                add_root(Path::new("src"));
+                add_root(Path::new(""));
+            }
+            if let Some(paths) = &config.python_environment.site_package_path {
+                for root in paths {
+                    add_root(root);
+                }
+            } else {
+                add_root(Path::new("typings"));
+                add_root(Path::new(&format!(
+                    ".venv/lib/python{}.{}/site-packages",
+                    desired_version.major, desired_version.minor
+                )));
+                add_root(Path::new(".venv/Lib/site-packages"));
+            }
+            self.import_roots.extend(roots);
+        }
+        config.python_environment.set_empty_to_default();
+        config.source_db = Some(ArcId::new(Box::new(self.modules.clone())));
+        config.configure();
+        self.config = ArcId::new(config);
+        self.state = State::new(
+            ConfigFinder::new_constant(self.config.dupe()),
+            ThreadCount::default(),
+        );
+        Some(())
+    }
 
-        // Build source DB from .py and .pyi files only
-        let mut file_contents = Vec::new();
-        let mut source_db = MapDatabase::new(self.sys_info.dupe());
-        for (filename, content) in &files {
-            if !filename.ends_with(".py") && !filename.ends_with(".pyi") {
+    fn apply_files(&mut self, changes: impl Iterator<Item = (String, Option<Arc<String>>)>) {
+        let mut memory = Vec::new();
+        let mut modules_changed = false;
+        for (name, text) in changes {
+            if !name.ends_with(".py") && !name.ends_with(".pyi") {
                 continue;
             }
-            let suffix = if filename.ends_with(".pyi") {
-                ".pyi"
-            } else {
-                ".py"
-            };
-            // Use from_relative_path to properly convert file paths like "folder/file.py"
-            // to module names like "folder.file" (instead of incorrectly creating "folder/file").
-            // Only the normal components count, so `./folder//file.py` and `/folder/file.py`
-            // give the same module name.
-            let relative_path: PathBuf = Path::new(filename.as_str())
-                .components()
-                .filter(|component| matches!(component, Component::Normal(_)))
-                .collect();
-            let module_name = ModuleName::from_relative_path(&relative_path).unwrap_or_else(|_| {
-                ModuleName::from_str(filename.strip_suffix(suffix).unwrap_or(filename))
-            });
-            let module_path = PathBuf::from(filename.clone());
-            let memory_path = ModulePath::memory(module_path.clone());
-
-            source_db.insert(module_name, memory_path.dupe());
-
-            let handle = Handle::new(module_name, memory_path, self.sys_info.dupe());
-            self.handles.insert(filename.clone(), handle);
-            file_contents.push((
-                module_path,
-                Some(Arc::new(FileContents::from_source(content.clone()))),
-            ));
+            let path = PathBuf::from(&name);
+            if text.is_none() {
+                modules_changed |= self.handles.shift_remove(&name).is_some();
+            } else if !self.handles.contains_key(&name) {
+                let relative: PathBuf = path
+                    .components()
+                    .filter(|part| matches!(part, Component::Normal(_)))
+                    .collect();
+                // An empty root matches every file. Prefer the explicit package
+                // roots for naming, even when lookup probes the flat layout first.
+                let roots = self
+                    .import_roots
+                    .iter()
+                    .filter(|root| !root.as_os_str().is_empty());
+                let module = ModuleName::from_path(&relative, roots, &[])
+                    .or_else(|| ModuleName::from_relative_path(&relative).ok())
+                    .expect("Python filenames have a supported extension and UTF-8 components");
+                self.handles.insert(
+                    name,
+                    Handle::new(
+                        module,
+                        ModulePath::memory(path.clone()),
+                        self.sys_info.dupe(),
+                    ),
+                );
+                modules_changed = true;
+            }
+            memory.push((path, text.map(|text| Arc::new(FileContents::Source(text)))));
         }
 
-        config.source_db = Some(ArcId::new(Box::new(source_db)));
-
-        config.configure();
-        let config = ArcId::new(config);
-        let new_config_finder = ConfigFinder::new_constant(config.dupe());
-
-        self.state = State::new(new_config_finder, ThreadCount::default());
-        self.config_finder = ConfigFinder::new_constant(config.dupe());
-
-        if self.handles.contains_key("sandbox.py") {
-            self.active_filename = "sandbox.py".to_owned();
-        } else if let Some((first_filename, _)) = self.handles.first() {
-            self.active_filename = first_filename.clone();
+        if modules_changed {
+            let mut db = MapDatabase::new(self.sys_info.dupe());
+            for handle in self.handles.values() {
+                db.insert(handle.module(), handle.path().dupe());
+            }
+            // A child module proves its parent directories exist. Real packages
+            // take precedence over implicit namespace packages (PEP 420).
+            for handle in self.handles.values() {
+                let mut module = handle.module();
+                let skip = if handle.path().is_init() { 2 } else { 1 };
+                for dir in handle.path().as_path().ancestors().skip(skip) {
+                    let Some(parent) = module.parent() else { break };
+                    if db.contains_key(&parent) {
+                        break;
+                    }
+                    db.insert(parent, ModulePath::namespace(dir.to_path_buf()));
+                    module = parent;
+                }
+            }
+            self.modules.replace(db);
         }
-
         let mut transaction = self
             .state
             .new_committable_transaction(Require::Exports, None);
-        transaction.as_mut().set_memory(file_contents);
-
-        let handles: Vec<Handle> = self.handles.values().map(|handle| handle.dupe()).collect();
-
+        transaction.as_mut().set_memory(memory);
+        if modules_changed {
+            transaction
+                .as_mut()
+                .invalidate_find_for_configs(SmallSet::from_iter([self.config.dupe()]));
+        }
+        let handles: Vec<_> = self.handles.values().map(|handle| handle.dupe()).collect();
         self.state.run_with_committing_transaction(
             transaction,
             &handles,
@@ -394,45 +551,41 @@ impl Playground {
             None,
             None,
         );
-        Some(format!(
-            "{}.{}",
-            desired_version.major, desired_version.minor
-        ))
     }
 
     pub fn update_single_file(&mut self, filename: String, content: String) {
-        if let Some(_handle) = self.handles.get(&filename) {
-            let module_path = PathBuf::from(&filename);
-            let file_content = vec![(
-                module_path,
-                Some(Arc::new(FileContents::from_source(content))),
-            )];
-
-            let mut transaction = self
-                .state
-                .new_committable_transaction(Require::Exports, None);
-            transaction.as_mut().set_memory(file_content);
-
-            let handles: Vec<Handle> = self.handles.values().map(|handle| handle.dupe()).collect();
-
-            self.state.run_with_committing_transaction(
-                transaction,
-                &handles,
-                Require::Everything,
-                None,
-                None,
-            );
-
-            if self.handles.contains_key(&filename) {
-                self.active_filename = filename;
-            }
+        if self.handles.contains_key(&filename) {
+            self.apply_files(std::iter::once((filename.clone(), Some(Arc::new(content)))));
+            self.active_filename = filename;
         }
     }
 
     pub fn set_active_file(&mut self, filename: &str) {
-        if self.handles.contains_key(filename) {
-            self.active_filename = filename.to_owned();
-        }
+        self.active_filename = filename.to_owned();
+    }
+
+    /// Each request lists the workspace files to try in Python lookup order.
+    pub fn pending_imports(&self) -> Vec<Vec<String>> {
+        self.state
+            .imports_to_probe(self.handles.values())
+            .into_iter()
+            .filter(|module| module.is_importable())
+            .map(|module| {
+                let path = module.as_str().replace('.', "/");
+                self.import_roots
+                    .iter()
+                    .flat_map(|root| {
+                        let path = root.join(&path).to_string_lossy().replace('\\', "/");
+                        [
+                            format!("{path}/__init__.pyi"),
+                            format!("{path}/__init__.py"),
+                            format!("{path}.pyi"),
+                            format!("{path}.py"),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub fn get_errors(&self) -> Vec<Diagnostic> {
@@ -569,7 +722,29 @@ impl Playground {
             .collect()
     }
 
-    pub fn autocomplete(&self, pos: Position) -> Vec<AutoCompletionItem> {
+    pub fn goto_definition_locations(&mut self, pos: Position) -> Vec<DefinitionLocation> {
+        let handle = match self.handles.get(&self.active_filename) {
+            Some(handle) => handle,
+            None => return Vec::new(),
+        };
+        let transaction = self.state.transaction();
+        let position = match self.to_text_size(&transaction, pos) {
+            Some(position) => position,
+            None => return Vec::new(),
+        };
+        transaction
+            .goto_definition(handle, position)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| DefinitionLocation {
+                filename: r.module.path().as_path().to_string_lossy().to_string(),
+                range: Range::new(r.module.display_range(r.range)),
+            })
+            .collect()
+    }
+
+    /// Returns LSP completion items with UTF-16 edit ranges.
+    pub fn autocomplete_lsp(&self, pos: Position) -> Vec<CompletionItem> {
         let handle = match self.handles.get(&self.active_filename) {
             Some(h) => h,
             None => return Vec::new(),
@@ -579,33 +754,36 @@ impl Playground {
             .map_or(Vec::new(), |position| {
                 transaction.completion(handle, position, Default::default(), false, None)
             })
-            .into_map(
-                |CompletionItem {
-                     label,
-                     detail,
-                     sort_text,
-                     kind,
-                     additional_text_edits,
-                     ..
-                 }| AutoCompletionItem {
-                    label,
-                    detail,
-                    kind: kind.map(to_monaco_completion_kind),
-                    sort_text,
-                    // Convert LSP ranges (0-based) to the 1-based coordinates Monaco wants.
-                    import_edits: additional_text_edits.map(|edits| {
-                        edits.into_map(|TextEdit { range, new_text }| CompletionTextEdit {
-                            range: Range {
-                                start_line: range.start.line as i32 + 1,
-                                start_col: range.start.character as i32 + 1,
-                                end_line: range.end.line as i32 + 1,
-                                end_col: range.end.character as i32 + 1,
-                            },
-                            text: new_text,
-                        })
-                    }),
-                },
-            )
+    }
+
+    pub fn autocomplete(&self, pos: Position) -> Vec<AutoCompletionItem> {
+        self.autocomplete_lsp(pos).into_map(
+            |CompletionItem {
+                 label,
+                 detail,
+                 sort_text,
+                 kind,
+                 additional_text_edits,
+                 ..
+             }| AutoCompletionItem {
+                label,
+                detail,
+                kind: kind.map(to_monaco_completion_kind),
+                sort_text,
+                // Convert LSP ranges (0-based) to the 1-based coordinates Monaco wants.
+                import_edits: additional_text_edits.map(|edits| {
+                    edits.into_map(|TextEdit { range, new_text }| CompletionTextEdit {
+                        range: Range {
+                            start_line: range.start.line as i32 + 1,
+                            start_col: range.start.character as i32 + 1,
+                            end_line: range.end.line as i32 + 1,
+                            end_col: range.end.character as i32 + 1,
+                        },
+                        text: new_text,
+                    })
+                }),
+            },
+        )
     }
 
     pub fn inlay_hint(&self, call_argument_names: bool) -> Vec<InlayHint> {
@@ -642,6 +820,7 @@ impl Playground {
 #[cfg(test)]
 mod tests {
     use pyrefly_config::error_kind::ErrorKind;
+    use pyrefly_python::sys_info::PythonVersion;
 
     use super::*;
 
@@ -692,6 +871,93 @@ assert_type(a, Literal[{expected}])
                 "unexpected diagnostics for {config:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_session_python_version_precedence() {
+        let mut state = Playground::new(Some("3.11")).unwrap();
+        let mut files = SmallMap::new();
+        files.insert("main.py".to_owned(), "x = 1".to_owned());
+        for config in [
+            None,
+            Some("preset = \"strict\""),
+            Some("python-platform = \"win32\""),
+            Some("python-version = \"3.12\""),
+            None,
+        ] {
+            files.shift_remove("pyrefly.toml");
+            if let Some(config) = config {
+                files.insert("pyrefly.toml".to_owned(), config.to_owned());
+            }
+            state.update_sandbox_files(files.clone(), true);
+            let expected = if config == Some("python-version = \"3.12\"") {
+                12
+            } else {
+                11
+            };
+            assert_eq!(state.sys_info.version(), PythonVersion::new(3, expected, 0));
+        }
+    }
+
+    #[test]
+    fn test_import_requests_ignore_diagnostic_suppression() {
+        let mut state = Playground::new(None).unwrap();
+        let mut files = SmallMap::new();
+        files.insert(
+            "main.py".to_owned(),
+            Some("from utils import f  # pyrefly: ignore[missing-import]\nf()\n".to_owned()),
+        );
+        state.update_web_files(files);
+        assert!(
+            state
+                .get_errors()
+                .iter()
+                .all(|error| error.kind != "missing-import")
+        );
+        assert!(
+            state
+                .pending_imports()
+                .iter()
+                .flatten()
+                .any(|path| path == "utils.py")
+        );
+        let generation = state.state.generation();
+        let mut files = SmallMap::new();
+        files.insert(
+            "utils.py".to_owned(),
+            Some("def f() -> int: return 1\n".to_owned()),
+        );
+        state.update_web_files(files);
+        assert!(state.state.generation() > generation);
+        assert!(
+            !state
+                .pending_imports()
+                .iter()
+                .flatten()
+                .any(|path| path == "utils.py")
+        );
+    }
+
+    #[test]
+    fn test_lsp_completions_and_unknown_active_file() {
+        let mut state = Playground::new(None).unwrap();
+        let mut files = SmallMap::new();
+        files.insert("main.py".to_owned(), "s = \"😀\"; reveal_type".to_owned());
+        state.update_sandbox_files(files, true);
+        state.set_active_file("main.py");
+        let items = state.autocomplete_lsp(Position::new(1, 21));
+        let item = items
+            .iter()
+            .find(|item| item.label == "reveal_type")
+            .unwrap();
+        assert_eq!(item.kind, Some(CompletionItemKind::Function));
+        let edit = &item.additional_text_edits.as_ref().unwrap()[0];
+        assert_eq!(edit.new_text, "from typing import reveal_type\n");
+        assert_eq!(edit.range.start.line, 0);
+        assert_eq!(edit.range.start.character, 0);
+        state.set_active_file("unknown.py");
+        assert!(state.hover(Position::new(1, 1)).is_none());
+        assert!(state.autocomplete_lsp(Position::new(1, 1)).is_empty());
     }
 
     #[test]
@@ -947,6 +1213,68 @@ assert_type(a, Literal[{expected}])
     }
 
     #[test]
+    fn test_cross_file_goto_definition_locations() {
+        let mut state = Playground::new(None).unwrap();
+        let mut files = SmallMap::new();
+        files.insert(
+            "sandbox.py".to_owned(),
+            "from utils import helper_function\nresult = helper_function()".to_owned(),
+        );
+        files.insert(
+            "utils.py".to_owned(),
+            "def helper_function() -> str:\n    return \"Hello from utils!\"".to_owned(),
+        );
+
+        state.update_sandbox_files(files, true);
+        state.set_active_file("sandbox.py");
+
+        let locations = state.goto_definition_locations(Position::new(2, 10));
+
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].filename, "utils.py");
+        assert_eq!(locations[0].range.start_line, 1);
+        assert_eq!(locations[0].range.start_col, 5);
+    }
+
+    #[test]
+    fn test_update_sandbox_files_removes_missing_files() {
+        let mut state = Playground::new(None).unwrap();
+        let mut files = SmallMap::new();
+        files.insert(
+            "sandbox.py".to_owned(),
+            "from utils import helper_function\nresult = helper_function()".to_owned(),
+        );
+        files.insert(
+            "utils.py".to_owned(),
+            "def helper_function() -> str:\n    return \"Hello from utils!\"".to_owned(),
+        );
+
+        state.update_sandbox_files(files, true);
+        state.set_active_file("sandbox.py");
+        assert!(
+            state
+                .get_errors()
+                .into_iter()
+                .all(|e| !e.message_header.contains("Cannot find module `utils`"))
+        );
+
+        let mut files = SmallMap::new();
+        files.insert(
+            "sandbox.py".to_owned(),
+            "from utils import helper_function\nresult = helper_function()".to_owned(),
+        );
+        state.update_sandbox_files(files, true);
+        state.set_active_file("sandbox.py");
+
+        assert!(
+            state
+                .get_errors()
+                .into_iter()
+                .any(|e| e.message_header.contains("Cannot find module `utils`"))
+        );
+    }
+
+    #[test]
     fn test_multi_file_errors_with_filenames() {
         let mut state = Playground::new(None).unwrap();
         let mut files = SmallMap::new();
@@ -1139,6 +1467,21 @@ assert_type(a, Literal[{expected}])
             !state.handles.contains_key("pyrefly.toml"),
             "Config file should not be a module"
         );
+    }
+
+    #[test]
+    fn test_pyproject_config_sets_python_version() {
+        let mut state = Playground::new(None).unwrap();
+        let mut files = SmallMap::new();
+        files.insert("module.py".to_owned(), "x: int = 1".to_owned());
+        files.insert(
+            "pyproject.toml".to_owned(),
+            "[tool.pyrefly]\npython-version = \"3.11\"".to_owned(),
+        );
+
+        state.update_sandbox_files(files, true);
+
+        assert_eq!(state.sys_info.version(), PythonVersion::new(3, 11, 0));
     }
 
     #[test]
