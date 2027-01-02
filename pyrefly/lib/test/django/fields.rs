@@ -1391,3 +1391,53 @@ def update(record: Record) -> None:
     record.value = 1
 "#,
 );
+
+// A custom field's own type parameters keep what the constructor call solves them to, even when
+// its `__init__` names a parameter `to` like a relationship field does.
+django_testcase!(
+    test_custom_field_constructor_type_parameter,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+from django.db import models
+
+T = TypeVar("T")
+
+class CodecField(models.CharField[str, str], Generic[T]):
+    def __init__(self, to: T) -> None:
+        super().__init__(max_length=20)
+        self.to = to
+
+class Book(models.Model):
+    code = CodecField(int)
+
+assert_type(CodecField(int), CodecField[type[int]])
+assert_type(Book.code.field.to, type[int])
+assert_type(Book.code.field.to("42"), int)
+"#,
+);
+
+// A field's own type parameter may share its name with one of a many-to-many field's, and its read
+// type may take two arguments, like a many-to-many manager.
+django_testcase!(
+    test_custom_field_type_parameter_named_to,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+from django.db import models
+
+_To = TypeVar("_To")
+
+class MappingField(models.Field, Generic[_To]):
+    _pyi_private_get_type: dict[str, int]
+    _pyi_private_set_type: dict[str, int]
+    to: _To
+    def __init__(self, to: _To) -> None: ...
+
+class Book(models.Model):
+    counts = MappingField(b"")
+
+assert_type(Book().counts, dict[str, int])
+assert_type(Book.counts.field.to, bytes)
+"#,
+);

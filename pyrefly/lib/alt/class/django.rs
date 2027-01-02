@@ -141,7 +141,6 @@ const PK: Name = Name::new_static("pk");
 const AUTO_FIELD: Name = Name::new_static("AutoField");
 const NULL: Name = Name::new_static("null");
 const BLANK: Name = Name::new_static("blank");
-const MODEL: Name = Name::new_static("Model");
 const ANNOTATE: Name = Name::new_static("annotate");
 const AGGREGATE: Name = Name::new_static("aggregate");
 const PREFETCH_RELATED: Name = Name::new_static("prefetch_related");
@@ -1245,6 +1244,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // The parameters the generic class passes to its `Field` base are the ones to fill.
         let (get_param, set_param) =
             self.django_field_base_targs(&self.as_class_type_unchecked(field.class_object()));
+        let class = field.class_object();
         let mut field = field.clone();
         for (param, arg) in field.targs_mut().iter_paired_mut() {
             let param_type = Some(param.clone().to_type(self.heap));
@@ -1261,7 +1261,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else if for_get && (refine_get || missing) {
                 *arg = get_type.clone();
             } else if matches!(name, "_To" | "_Through")
-                && missing
+                && (refine_get || missing)
+                && self.is_many_to_many_field(class)
                 && let Type::ClassType(manager) = get_type
                 && let [target, through] = manager.targs().as_slice()
             {
@@ -1500,6 +1501,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     initial_value_expr,
                     None,
                 )?;
+                // A many-to-many field's arguments name its models rather than its `Field` slots.
+                if self.is_many_to_many_field(cls.class_object())
+                    && let [target, through] = cls.targs().as_slice()
+                    && !matches!(target, Type::Any(AnyStyle::Implicit))
+                {
+                    return self
+                        .get_manager_type(target.clone(), Some(through.clone()))
+                        .map(|ty| (ty.clone(), ty));
+                }
                 let (get_arg, set_arg) = self.django_explicit_field_base_targs(cls);
                 Some((get_arg.unwrap_or(get_type), set_arg.unwrap_or(set_type)))
             }
@@ -1558,7 +1568,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && let Some(model_type) = self.resolve_target(to_expr, class)
         {
             if self.is_many_to_many_field(field) {
-                return self.get_manager_type(model_type).map(|ty| (ty.clone(), ty));
+                return self
+                    .get_manager_type(model_type, self.django_through_type(call_expr, class))
+                    .map(|ty| (ty.clone(), ty));
             }
             Some((model_type.clone(), model_type))
         } else {
@@ -2388,13 +2400,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Get the ManyRelatedManager class from the django stubs, specialized to the target model.
-    /// The manager records that it uses the target model's default manager, and carries the
-    /// target's primary key type so that methods accepting related objects by primary key use
-    /// that type.
-    fn get_manager_type(&self, target_model_type: Type) -> Option<Type> {
-        let model_class = self.try_get_from_export(ModuleName::django_models(), MODEL)?;
-        let model_instance_type = self.class_def_to_instance_type(model_class);
+    /// The intermediate model that the many-to-many field `field_call` declared in `class` names
+    /// with `through`. Without one, Django creates a model that no stub can name.
+    fn django_through_type(&self, field_call: &ExprCall, class: &Class) -> Option<Type> {
+        field_call
+            .arguments
+            .find_argument_value("through", 5)
+            .and_then(|through| self.resolve_target(through, class))
+    }
+
+    /// Get the ManyRelatedManager class for a many-to-many field. The manager records that it uses
+    /// the target model's default manager, and carries the target's primary key type so that
+    /// methods accepting related objects by primary key use that type.
+    fn get_manager_type(
+        &self,
+        target_model_type: Type,
+        through_type: Option<Type>,
+    ) -> Option<Type> {
         let pk_type = match &target_model_type {
             Type::ClassType(target) => self
                 .get_pk_field_type(target.class_object())
@@ -2403,7 +2425,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let manager = self.specialize_manager_type(
             MANYRELATEDMANAGER,
-            vec![target_model_type, model_instance_type],
+            iter::once(target_model_type).chain(through_type).collect(),
         )?;
         match manager {
             Type::ClassType(manager) => Some(
@@ -2440,29 +2462,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ))
     }
 
+    /// The model that `to_expr`, a relationship field's `to` or `through` argument, names. Strings
+    /// are resolved as Django does; any other expression must evaluate to a model class.
     fn resolve_target(&self, to_expr: &Expr, class: &Class) -> Option<Type> {
-        match to_expr {
-            // Use expr_infer to resolve the model in the current scope.
-            Expr::Name(_) | Expr::Attribute(_) => {
-                let model_type = self.expr_infer(to_expr, &self.error_swallower());
-                Some(self.class_def_to_instance_type(&model_type))
-            }
-            Expr::StringLiteral(ExprStringLiteral { value, .. }) => {
-                let target = value.to_str();
-                if target == "self" {
-                    return Some(self.instantiate(class));
-                }
-                if let Some((app_label, model_name)) = target.rsplit_once('.') {
-                    return self
-                        .django_model_for_label(app_label, model_name, class.module_name())
-                        .map(|model| self.instantiate(&model));
-                }
-                self.try_get_from_export(class.module_name(), Name::new(target))
-                    .map(|model_type| self.class_def_to_instance_type(model_type))
-            }
-            // we may have to extend this function to handle different kinds of fields in the future
-            _ => None,
+        let Expr::StringLiteral(ExprStringLiteral { value, .. }) = to_expr else {
+            return self
+                .unwrap_class_object_silently(&self.expr_infer(to_expr, &self.error_swallower()))
+                .map(|(_, model)| model)
+                .filter(|model| !model.is_none());
+        };
+        let target = value.to_str();
+        if target == "self" {
+            return Some(self.instantiate(class));
         }
+        if let Some((app_label, model_name)) = target.rsplit_once('.') {
+            return self
+                .django_model_for_label(app_label, model_name, class.module_name())
+                .map(|model| self.instantiate(&model));
+        }
+        self.try_get_from_export(class.module_name(), Name::new(target))
+            .map(|model_type| self.class_def_to_instance_type(model_type))
     }
 
     fn class_def_to_instance_type(&self, ty: &Type) -> Type {
@@ -2816,7 +2835,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     continue;
                 };
                 let Some(related_type) =
-                    self.django_reverse_field_type(relation_kind, source_class)
+                    self.django_reverse_field_type(relation_kind, call_expr, source_class)
                 else {
                     continue;
                 };
@@ -2858,13 +2877,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn django_reverse_field_type(
         &self,
         relation_kind: DjangoRelationKind,
+        field_call: &ExprCall,
         source_class: &Class,
     ) -> Option<Type> {
         let source_type = self.instantiate(source_class);
         match relation_kind {
             DjangoRelationKind::ForeignKey => self.get_related_manager_type(source_type),
             DjangoRelationKind::OneToOne => Some(source_type),
-            DjangoRelationKind::ManyToMany => self.get_manager_type(source_type),
+            DjangoRelationKind::ManyToMany => self.get_manager_type(
+                source_type,
+                self.django_through_type(field_call, source_class),
+            ),
         }
     }
 
