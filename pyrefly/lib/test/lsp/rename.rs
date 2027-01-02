@@ -1109,6 +1109,25 @@ fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String
     )
 }
 
+/// Rename does not edit the keywords of class definitions, so it must not start from one.
+#[test]
+fn test_rename_refuses_init_subclass_keyword() {
+    let code = r#"
+class Foo:
+    def __init_subclass__(cls, value: int) -> None: ...
+class Bar(Foo, value=1): ...
+"#;
+    assert_eq!(
+        r#"From main.py:3:32:
+main.py:3:     def __init_subclass__(cls, renamed: int) -> None: ...
+
+From main.py:4:16 (prepare rename refused):
+Third-party symbols cannot be renamed
+"#,
+        rename_from_each_occurrence(&[("main.py", code)], "value"),
+    );
+}
+
 #[test]
 fn test_prepare_rename_identifier_without_answers() {
     let source = "value = 1\nvalue\n";

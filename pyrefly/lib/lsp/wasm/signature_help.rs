@@ -20,10 +20,12 @@ use lsp_types::ParameterInformationLabel;
 use lsp_types::SignatureHelp;
 use lsp_types::SignatureInformation;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::docstring::Docstring;
 use pyrefly_python::docstring::parse_parameter_documentation;
+use pyrefly_python::dunder;
 use pyrefly_python::module::Module;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::Params;
@@ -37,6 +39,7 @@ use pyrefly_util::prelude::VecExt;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
+use ruff_python_ast::Identifier;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_text_size::Ranged;
@@ -67,6 +70,25 @@ impl CallSignature {
             has_receiver: trace.has_receiver,
             function: trace.func_def_id,
         }
+    }
+
+    /// One signature for each overload of `callable`, or only one if it is not overloaded.
+    fn expand_overloads(callable: Type, has_receiver: bool) -> Vec<Self> {
+        let callables = match callable {
+            Type::Overload(overload) => overload
+                .signatures
+                .iter()
+                .map(|signature| signature.as_type())
+                .collect(),
+            callable => vec![callable],
+        };
+        callables.into_map(|callable| Self {
+            function: callable
+                .toplevel_func_metadata()
+                .and_then(|metadata| metadata.kind.func_def_id_arc()),
+            callable,
+            has_receiver,
+        })
     }
 
     /// The parameters that the arguments of the call can fill. `None` if the signature has no
@@ -262,25 +284,12 @@ impl Transaction<'_> {
         // signatures, so that signature help displays each overload separately.
         if let [
             CallSignature {
-                callable: Type::Overload(overload),
+                callable: callable @ Type::Overload(_),
                 ..
             },
         ] = callables.as_slice()
         {
-            callables = overload
-                .signatures
-                .iter()
-                .map(|signature| {
-                    let callable = signature.as_type();
-                    CallSignature {
-                        function: callable
-                            .toplevel_func_metadata()
-                            .and_then(|metadata| metadata.kind.func_def_id_arc()),
-                        callable,
-                        has_receiver: false,
-                    }
-                })
-                .collect();
+            callables = CallSignature::expand_overloads(callable.clone(), false);
             chosen_overload_index = None;
         }
         Some(CallInfo {
@@ -314,6 +323,46 @@ impl Transaction<'_> {
             function: None,
         };
         Some((vec![signature], Some(0)))
+    }
+
+    /// The signatures of the `__init_subclass__` that receives the keywords of the class
+    /// definition with the name `class_name`.
+    pub(crate) fn init_subclass_signatures(
+        &self,
+        handle: &Handle,
+        class_name: &Identifier,
+    ) -> Option<Vec<CallSignature>> {
+        let super_type = self.class_super_type(handle, class_name)?;
+        let init_subclass = self.ad_hoc_solve(handle, "init_subclass_signatures", |solver| {
+            solver.type_of_attr_get(
+                &super_type,
+                &dunder::INIT_SUBCLASS,
+                class_name.range,
+                &solver.error_swallower(),
+                ErrorKind::MissingAttribute,
+                None,
+                "init_subclass_signatures",
+            )
+        })?;
+        Some(match init_subclass {
+            Type::BoundMethod(method) => {
+                CallSignature::expand_overloads(method.func.as_type(), true)
+            }
+            callable => CallSignature::expand_overloads(callable, false),
+        })
+    }
+
+    /// Parameter documentation from the functions that declare `signatures`.
+    pub(crate) fn parameter_documentation_for_signatures(
+        &self,
+        handle: &Handle,
+        signatures: &[CallSignature],
+    ) -> HashMap<String, String> {
+        signatures
+            .iter()
+            .filter_map(|signature| func_def_doc_ranges(self, handle, signature.function.as_ref()?))
+            .flat_map(|(doc_ranges, module)| Self::parameter_docs_of(&doc_ranges, &module))
+            .collect()
     }
 
     /// Filters a list of overloaded callables to only those whose positional

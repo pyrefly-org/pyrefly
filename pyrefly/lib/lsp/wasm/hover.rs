@@ -74,6 +74,7 @@ use crate::lsp::wasm::signature_help::CallInfo;
 use crate::lsp::wasm::signature_help::is_constructor_call;
 use crate::lsp::wasm::type_source::set_display_pos_fragment;
 use crate::lsp::wasm::type_source::type_sources_for_hover;
+use crate::state::lsp::CalleeKind;
 use crate::state::lsp::DefinitionMetadata;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
@@ -739,11 +740,17 @@ fn keyword_argument_documentation(
     position: TextSize,
 ) -> Option<(String, String)> {
     let identifier = transaction.identifier_at(handle, position)?;
-    if !matches!(identifier.context, IdentifierContext::KeywordArgument(_)) {
+    let IdentifierContext::KeywordArgument(callee_kind) = &identifier.context else {
         return None;
-    }
-    let CallInfo { callee_range, .. } = transaction.get_callables_from_call(handle, position)?;
-    let docs = transaction.parameter_documentation_for_callee(handle, callee_range)?;
+    };
+    let docs = if let CalleeKind::ClassDefinition(class_name) = callee_kind {
+        let signatures = transaction.init_subclass_signatures(handle, class_name)?;
+        transaction.parameter_documentation_for_signatures(handle, &signatures)
+    } else {
+        let CallInfo { callee_range, .. } =
+            transaction.get_callables_from_call(handle, position)?;
+        transaction.parameter_documentation_for_callee(handle, callee_range)?
+    };
     let name = identifier.identifier.id.to_string();
     docs.get(name.as_str()).cloned().map(|doc| (name, doc))
 }

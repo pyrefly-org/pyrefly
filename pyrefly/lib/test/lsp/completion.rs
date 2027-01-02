@@ -3454,6 +3454,170 @@ Completion Results:
 }
 
 #[test]
+fn kwargs_completion_init_subclass() {
+    let code = r#"
+class Foo:
+    def __init_subclass__(cls, value: int, *, flag: bool = False) -> None:
+        """Register a subclass.
+
+        Args:
+            value: The registered value.
+        """
+
+class Bar(Foo, ): ...
+#             ^
+class Baz(Foo, value=1, fl): ...
+#                         ^
+class Qux(Foo, value=): ...
+#                    ^
+class Body(Foo, value=1):
+    Fo
+#     ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+10 | class Bar(Foo, ): ...
+                   ^
+Completion Results:
+- (Variable) flag=: bool
+- (Variable) value=: int
+**Parameter `value`**
+The registered value.
+
+12 | class Baz(Foo, value=1, fl): ...
+                               ^
+Completion Results:
+- (Variable) flag=: bool
+- (Variable) value=: int
+**Parameter `value`**
+The registered value.
+
+14 | class Qux(Foo, value=): ...
+                          ^
+Completion Results:
+- (Class) Bar: type[Bar]
+- (Class) Baz: type[Baz]
+- (Class) Body: type[Body]
+- (Class) Foo: type[Foo]
+- (Class) Qux: type[Qux]
+
+17 |     Fo
+           ^
+Completion Results:
+- (Class) Foo: type[Foo]
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn kwargs_completion_init_subclass_multiple_inheritance() {
+    let code = r#"
+from typing import overload
+
+class A:
+    def __init_subclass__(cls, a: int = 0) -> None: ...
+class B(A): ...
+class C(A):
+    def __init_subclass__(cls, c: int = 0) -> None: ...
+# The MRO is D, B, C, A.
+class D(B, C, ): ...
+#            ^
+class Plain: ...
+class E(Plain, A, ): ...
+#                ^
+class F(Plain, ): ...
+#             ^
+class Overloaded:
+    @overload
+    def __init_subclass__(cls, x: int) -> None: ...
+    @overload
+    def __init_subclass__(cls, y: str) -> None: ...
+    def __init_subclass__(cls, x: int = 0, y: str = "") -> None: ...
+class G(Overloaded, ): ...
+#                  ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+10 | class D(B, C, ): ...
+                  ^
+Completion Results:
+- (Variable) c=: int
+
+13 | class E(Plain, A, ): ...
+                      ^
+Completion Results:
+- (Variable) a=: int
+
+15 | class F(Plain, ): ...
+                   ^
+Completion Results:
+
+23 | class G(Overloaded, ): ...
+                        ^
+Completion Results:
+- (Variable) x=: int
+- (Variable) y=: str
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn kwargs_completion_init_subclass_metaclass() {
+    let code = r#"
+class Meta(type):
+    def __new__(mcs, name, bases, namespace, consumed: int = 0, **kwargs):
+        return super().__new__(mcs, name, bases, namespace, **kwargs)
+
+class Base(metaclass=Meta):
+    def __init_subclass__(cls, value: int = 0) -> None: ...
+
+class Inherited(Base, ): ...
+#                    ^
+
+class Reserved:
+    def __init_subclass__(cls, metaclass: int = 0, value: int = 0) -> None: ...
+class Sub(Reserved, ): ...
+#                  ^
+def function(metaclass: int): ...
+function()
+#        ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+9 | class Inherited(Base, ): ...
+                         ^
+Completion Results:
+- (Variable) value=: int
+
+14 | class Sub(Reserved, ): ...
+                        ^
+Completion Results:
+- (Variable) value=: int
+
+17 | function()
+              ^
+Completion Results:
+- (Variable) metaclass=: int
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
 fn kwargs_completion_nested_call() {
     let code = r#"
 def outer(a: int): ...

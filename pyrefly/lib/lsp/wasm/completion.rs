@@ -62,7 +62,6 @@ use crate::export::exports::Export;
 use crate::export::exports::ExportLocation;
 use crate::lsp::wasm::hover::format_parameter_docs;
 use crate::lsp::wasm::override_completion::OverrideCompletion;
-use crate::lsp::wasm::signature_help::CallInfo;
 use crate::state::ide::common_alias_target_module;
 use crate::state::ide::import_regular_import_edit;
 use crate::state::ide::insert_import_edit;
@@ -460,17 +459,57 @@ impl Transaction<'_> {
         }
     }
 
-    /// Adds keyword argument completions (e.g., `arg=`) for function/method calls.
+    /// The name of the class whose definition can have a keyword name at the cursor, as in
+    /// `class C(Base, |)`. A base class and a keyword name look the same until the `=`.
+    fn class_keyword_owner<'a>(covering_nodes: &[AnyNodeRef<'a>]) -> Option<&'a Identifier> {
+        match covering_nodes {
+            [
+                AnyNodeRef::Arguments(_),
+                AnyNodeRef::StmtClassDef(class_def),
+                ..,
+            ]
+            | [
+                AnyNodeRef::ExprName(_),
+                AnyNodeRef::Arguments(_),
+                AnyNodeRef::StmtClassDef(class_def),
+                ..,
+            ]
+            | [
+                AnyNodeRef::Identifier(_),
+                AnyNodeRef::Keyword(_),
+                AnyNodeRef::Arguments(_),
+                AnyNodeRef::StmtClassDef(class_def),
+                ..,
+            ] => Some(&class_def.name),
+            _ => None,
+        }
+    }
+
+    /// Adds keyword argument completions (e.g., `arg=`) for function/method calls and class
+    /// definitions.
     fn add_kwargs_completions(
         &self,
         handle: &Handle,
         position: TextSize,
         completions: &mut Vec<RankedCompletion>,
     ) {
-        let call_info = self.get_callables_from_call(handle, position);
-        let parameter_docs = call_info
-            .as_ref()
-            .and_then(|info| self.parameter_documentation_for_callee(handle, info.callee_range));
+        let ast = self.get_ast(handle);
+        let class_signatures = ast.as_ref().and_then(|module| {
+            let class_name = Self::class_keyword_owner(&Ast::locate_node(module, position))?;
+            self.init_subclass_signatures(handle, class_name)
+        });
+        let is_class_definition = class_signatures.is_some();
+        let (callables, parameter_docs) = if let Some(signatures) = class_signatures {
+            let docs = self.parameter_documentation_for_signatures(handle, &signatures);
+            (Some(signatures), Some(docs))
+        } else if let Some(info) = self.get_callables_from_call(handle, position) {
+            let docs = self.parameter_documentation_for_callee(handle, info.callee_range);
+            let callables =
+                self.filter_compatible_overloads(handle, info.callables, &info.provided_arg_ranges);
+            (Some(callables), docs)
+        } else {
+            (None, None)
+        };
         let type_env = self.type_env(handle);
         let mut seen = SmallSet::new();
         // Offers `name=` for one keyword argument, deduplicating against `seen`.
@@ -481,6 +520,10 @@ impl Transaction<'_> {
         // constructor — and inserting those would not parse.
         let mut push_kwarg_completion = |name: &Name, ty: &Type| {
             if !is_valid_identifier(name.as_str()) {
+                return;
+            }
+            // Python does not pass `metaclass` to `__init_subclass__`.
+            if is_class_definition && name == "metaclass" {
                 return;
             }
             let label = format!("{}=", name.as_str());
@@ -504,7 +547,7 @@ impl Transaction<'_> {
                 }));
             }
         };
-        if let Some(mod_module) = self.get_ast(handle)
+        if let Some(mod_module) = ast
             && let Some(fields) =
                 self.typed_dict_constructor_kwargs(handle, mod_module.as_ref(), position)
         {
@@ -512,14 +555,7 @@ impl Transaction<'_> {
                 push_kwarg_completion(&Name::new(name), &ty);
             }
         }
-        if let Some(CallInfo {
-            callables,
-            provided_arg_ranges,
-            ..
-        }) = call_info
-        {
-            let callables =
-                self.filter_compatible_overloads(handle, callables, &provided_arg_ranges);
+        if let Some(callables) = callables {
             for signature in callables {
                 if let Some(params) = signature.argument_params() {
                     for param in params {
@@ -560,12 +596,17 @@ impl Transaction<'_> {
     }
 
     /// Returns true when the cursor is at a position where only a keyword-argument
-    /// *name* is syntactically valid: inside a call whose argument list already
-    /// contains a keyword argument before the cursor, and where the cursor is not
-    /// itself inside a keyword argument's value.
+    /// *name* is syntactically valid: inside a call or class definition whose argument
+    /// list already contains a keyword argument before the cursor, and where the cursor
+    /// is not itself inside a keyword argument's value.
     fn is_typing_keyword_argument_name(covering_nodes: &[AnyNodeRef], position: TextSize) -> bool {
         let Some(arguments) = covering_nodes.iter().find_map(|node| match node {
             AnyNodeRef::ExprCall(call) => Some(&call.arguments),
+            // The class also covers its body, where the keywords do not matter.
+            AnyNodeRef::StmtClassDef(class_def) => class_def
+                .arguments
+                .as_deref()
+                .filter(|arguments| arguments.range().contains_inclusive(position)),
             _ => None,
         }) else {
             return false;

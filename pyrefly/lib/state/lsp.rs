@@ -54,6 +54,8 @@ use pyrefly_types::stdlib::Stdlib;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::AnyStyle;
+use pyrefly_types::types::SuperObj;
+use pyrefly_types::types::SuperReceiver;
 use pyrefly_types::types::Type;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::prelude::SliceExt;
@@ -75,6 +77,7 @@ use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Keyword;
 use ruff_python_ast::ModModule;
+use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtImportFrom;
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::name::Name;
@@ -101,6 +104,7 @@ use crate::binding::binding::Binding;
 use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
+use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyExport;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
@@ -175,6 +179,9 @@ pub(crate) enum CalleeKind {
     Function(Identifier),
     /// A method call: `obj.method()` - stores base expression range + method name
     Method(TextRange, Identifier),
+    /// A class definition with keyword arguments: `class Bar(Foo, value=1)` - stores the
+    /// identifier of the class being defined (`Bar`)
+    ClassDefinition(Identifier),
     /// Unknown callee (e.g., callable returned from another call)
     Unknown,
 }
@@ -1077,6 +1084,15 @@ impl IdentifierWithContext {
         }
     }
 
+    fn from_class_keyword_argument(id: &Identifier, class_def: &StmtClassDef) -> Self {
+        Self {
+            identifier: id.clone(),
+            context: IdentifierContext::KeywordArgument(CalleeKind::ClassDefinition(
+                class_def.name.clone(),
+            )),
+        }
+    }
+
     fn from_expr_attr(id: &Identifier, attr: &ExprAttribute) -> Self {
         fn base_identifier(expr: &Expr) -> Option<Identifier> {
             match expr {
@@ -1561,6 +1577,15 @@ impl<'a> Transaction<'a> {
             ) => {
                 // XXX(..., id=..., ...)
                 Some(IdentifierWithContext::from_keyword_argument(id, call))
+            }
+            (
+                Some(AnyNodeRef::Identifier(id)),
+                Some(AnyNodeRef::Keyword(_)),
+                Some(AnyNodeRef::Arguments(_)),
+                Some(AnyNodeRef::StmtClassDef(stmt)),
+            ) => {
+                // class XXX(..., id=..., ...): ...
+                Some(IdentifierWithContext::from_class_keyword_argument(id, stmt))
             }
             (Some(AnyNodeRef::Identifier(id)), Some(AnyNodeRef::ExprAttribute(attr)), _, _) => {
                 // `XXX.id`
@@ -3623,6 +3648,9 @@ impl<'a> Transaction<'a> {
     /// callee's own declaration. A class whose `__init__` or `__new__` in the MRO is synthesized
     /// takes its fields instead, which an attribute lookup finds through the MRO. A keyword that
     /// no declaration takes, such as one that only `**kwargs` accepts, names nothing.
+    ///
+    /// A keyword of a class definition names a parameter of the `__init_subclass__` that the class
+    /// inherits, except for `metaclass`, which Python does not pass on.
     pub(crate) fn find_definition_for_keyword_argument_with_ast(
         &self,
         handle: &Handle,
@@ -3635,11 +3663,6 @@ impl<'a> Transaction<'a> {
         let preference = FindPreference {
             import_behavior: ImportBehavior::JumpThroughEverything,
             ..preference
-        };
-        let callee_range = match callee_kind {
-            CalleeKind::Function(name) => name.range,
-            CalleeKind::Method(base_range, name) => base_range.cover(name.range),
-            CalleeKind::Unknown => return Vec::new(),
         };
         let parameters = |targets: Vec<FindDefinitionItemWithDocstring>| {
             targets
@@ -3657,6 +3680,24 @@ impl<'a> Transaction<'a> {
                     })
                 })
                 .collect::<Vec<_>>()
+        };
+        let callee_range = match callee_kind {
+            CalleeKind::Function(name) => name.range,
+            CalleeKind::Method(base_range, name) => base_range.cover(name.range),
+            CalleeKind::ClassDefinition(_) if identifier.id() == "metaclass" => return Vec::new(),
+            CalleeKind::ClassDefinition(name) => {
+                let super_type = self.class_super_type(handle, name);
+                return parameters(super_type.map_or_else(Vec::new, |ty| {
+                    self.find_attribute_definition_for_base_type(
+                        handle,
+                        preference,
+                        ty,
+                        &dunder::INIT_SUBCLASS,
+                    )
+                    .map_or_else(|_| Vec::new(), Vec1::into_vec)
+                }));
+            }
+            CalleeKind::Unknown => return Vec::new(),
         };
         let callee_type = self.get_type_trace(handle, callee_range);
         let call_target_parameters = parameters(callee_type.clone().map_or_else(Vec::new, |ty| {
@@ -3698,8 +3739,30 @@ impl<'a> Transaction<'a> {
             CalleeKind::Method(base_range, name) => self
                 .find_definition_for_attribute(handle, *base_range, name.id(), preference)
                 .map_or_else(|_| Vec::new(), Vec1::into_vec),
-            CalleeKind::Unknown => unreachable!("an unknown callee returns early"),
+            CalleeKind::ClassDefinition(_) | CalleeKind::Unknown => {
+                unreachable!("class definitions and unknown callees return early")
+            }
         })
+    }
+
+    /// The type of `super(cls, cls)`, where `class_name` is the name in the definition of `cls`.
+    /// Python calls `__init_subclass__` on it, which skips a declaration in the class itself.
+    pub(crate) fn class_super_type(
+        &self,
+        handle: &Handle,
+        class_name: &Identifier,
+    ) -> Option<Type> {
+        self.ad_hoc_solve(handle, "class_super_type", |solver| {
+            let key = KeyClass(ShortIdentifier::new(class_name));
+            let class_idx = solver.bindings().key_to_idx_hashed_opt(Hashed::new(&key))?;
+            let class = solver.get_idx(class_idx).0.as_ref()?.dupe();
+            let mro = solver.get_mro_for_class(&class);
+            let parent = mro.ancestors_no_object().first()?.clone();
+            Some(solver.heap.mk_super_instance(
+                parent,
+                SuperObj::Class(solver.as_class_type_unchecked(&class), SuperReceiver::Exact),
+            ))
+        })?
     }
 
     /// Whether the `__init__` or `__new__` that the MRO of `cls` gives is synthesized, as for a
@@ -5615,6 +5678,15 @@ impl<'a> Transaction<'a> {
         position: TextSize,
     ) -> Result<(TextRange, ImportBehavior), RenameRefusal> {
         let identifier_context = self.identifier_at(handle, position);
+        // References leave out the keywords of class definitions, so a rename that starts from one
+        // would not edit it.
+        if let Some(IdentifierWithContext {
+            context: IdentifierContext::KeywordArgument(CalleeKind::ClassDefinition(_)),
+            ..
+        }) = identifier_context
+        {
+            return Err(RenameRefusal::NotRenamable);
+        }
         let symbol_literal_range = if identifier_context.is_none()
             && let Some(answers) = self.get_answers(handle)
         {

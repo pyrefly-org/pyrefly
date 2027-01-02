@@ -2198,6 +2198,79 @@ Definition Result: None
 }
 
 #[test]
+fn keyword_argument_test_init_subclass() {
+    let code = r#"
+class Foo:
+    def __init_subclass__(cls, value: int) -> None:
+        pass
+
+class Bar(Foo, value=1):
+#              ^
+    pass
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+6 | class Bar(Foo, value=1):
+                   ^
+Definition Result:
+3 |     def __init_subclass__(cls, value: int) -> None:
+                                   ^^^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn keyword_argument_test_init_subclass_inherited() {
+    let base = r#"
+class Base:
+    def __init_subclass__(cls, value: int = 0, metaclass: object = None, **kwargs) -> None:
+        pass
+"#;
+    let code = r#"
+from base import Base
+
+class Middle(Base):
+    pass
+
+class Child(Middle, value=1, other=2, metaclass=type):
+#                   ^        ^        ^
+    def __init_subclass__(cls, value: str, other: str) -> None:
+        pass
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("base", base)],
+        get_test_report,
+    );
+    assert_eq!(
+        r#"
+# main.py
+7 | class Child(Middle, value=1, other=2, metaclass=type):
+                        ^
+Definition Result:
+3 |     def __init_subclass__(cls, value: int = 0, metaclass: object = None, **kwargs) -> None:
+                                   ^^^^^
+
+7 | class Child(Middle, value=1, other=2, metaclass=type):
+                                 ^
+Definition Result: None
+
+7 | class Child(Middle, value=1, other=2, metaclass=type):
+                                          ^
+Definition Result: None
+
+
+# base.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
 fn keyword_argument_test_method() {
     let code = r#"
 class Foo:
