@@ -1,8 +1,14 @@
+from re import Pattern
 from typing import Any
 
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Lookup, Transform
+from django.db.models.sql.compiler import SQLCompiler, _AsSqlType
+from typing_extensions import override
 
-class RasterBandTransform(Transform): ...
+class RasterBandTransform(Transform):
+    @override
+    def as_sql(self, compiler: SQLCompiler, connection: BaseDatabaseWrapper) -> _AsSqlType: ...  # type: ignore[override]
 
 class GISLookup(Lookup):
     sql_template: Any
@@ -13,9 +19,10 @@ class GISLookup(Lookup):
     template_params: Any
     def __init__(self, lhs: Any, rhs: Any) -> None: ...
     def process_rhs_params(self) -> None: ...
-    def process_band_indices(self, only_lhs: bool = ...) -> None: ...
+    def process_band_indices(self, only_lhs: bool = False) -> None: ...
+    @override
     def get_db_prep_lookup(self, value: Any, connection: Any) -> Any: ...
-    rhs: Any
+    @override
     def process_rhs(self, compiler: Any, connection: Any) -> Any: ...
     def get_rhs_op(self, connection: Any, rhs: Any) -> Any: ...
 
@@ -85,7 +92,8 @@ class OverlapsLookup(GISLookup):
 class RelateLookup(GISLookup):
     lookup_name: str
     sql_template: str
-    pattern_regex: Any
+    pattern_regex: Pattern[str]
+    @override
     def process_rhs(self, compiler: Any, connection: Any) -> Any: ...
 
 class TouchesLookup(GISLookup):
@@ -97,13 +105,16 @@ class WithinLookup(GISLookup):
 class DistanceLookupBase(GISLookup):
     distance: bool
     sql_template: str
+    @override
     def process_rhs_params(self) -> None: ...
     def process_distance(self, compiler: Any, connection: Any) -> Any: ...
 
 class DWithinLookup(DistanceLookupBase):
     lookup_name: str
     sql_template: str
+    @override
     def process_distance(self, compiler: Any, connection: Any) -> Any: ...
+    @override
     def process_rhs(self, compiler: Any, connection: Any) -> Any: ...
 
 class DistanceLookupFromFunction(DistanceLookupBase): ...

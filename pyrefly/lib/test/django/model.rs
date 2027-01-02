@@ -127,8 +127,8 @@ def accept_custom_model(model: HasCustomManager) -> None: ...
 accept_custom_model(Person)
 
 person = Person()
-person.objects = Person.objects  # E: Cannot set field `objects`
-person.records = Person.records  # E: Cannot set field `records`
+person.objects = Person.objects  # E: is a read-only descriptor with no `__set__`
+person.records = Person.records  # E: is a read-only descriptor with no `__set__`
 Person.locked = Person.locked  # E: Cannot set field `locked`
 
 class Child(Person):
@@ -139,15 +139,15 @@ assert_type(Child.objects.get(), Child)
 assert_type(Child.records.get(), Child)
 accept_model(Child)
 child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
-child.records = Child.records  # E: Cannot set field `records`
+child.objects = Child.objects  # E: is a read-only descriptor with no `__set__`
+child.records = Child.records  # E: is a read-only descriptor with no `__set__`
 
 class Plain(models.Model):
     objects = models.Manager()
 
 accept_model(Plain)
 plain = Plain()
-plain.objects = Plain.objects  # E: Cannot set field `objects`
+plain.objects = Plain.objects  # E: is a read-only descriptor with no `__set__`
 "#,
 );
 
@@ -208,20 +208,20 @@ class Sibling(Parent):
 
 assert_type(Plain.objects.get(), Plain)
 assert_type(Sibling.objects.sibling(), int)
-Plain().objects = Plain.objects  # E: Cannot set field `objects`
-Sibling().objects = Sibling.objects  # E: Cannot set field `objects`
+Plain().objects = Plain.objects  # E: is a read-only descriptor with no `__set__`
+Sibling().objects = Sibling.objects  # E: is a read-only descriptor with no `__set__`
 
 class DeclaredParent(models.Model):
     objects: ClassVar[CustomManager["DeclaredParent"]] = CustomManager()
 
 class InvalidCustom(DeclaredParent):
-    objects: ClassVar[models.Manager["InvalidCustom"]] = models.Manager()  # E: overrides parent class `DeclaredParent` in an inconsistent manner
+    objects: ClassVar[models.Manager["InvalidCustom"]] = models.Manager()
 
 class Middle(DeclaredParent):
     objects = CustomManager()
 
 class InvalidInherited(Middle):
-    objects: ClassVar[models.Manager["InvalidInherited"]] = models.Manager()  # E: overrides parent class `Middle` in an inconsistent manner
+    objects: ClassVar[models.Manager["InvalidInherited"]] = models.Manager()
 
 assert_type(Middle.objects.custom(), int)
 

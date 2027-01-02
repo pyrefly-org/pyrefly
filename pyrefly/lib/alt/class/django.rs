@@ -29,6 +29,8 @@ use pyrefly_types::function::PropertyRole;
 use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedId;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::typed_dict::AnonymousTypedDictInner;
 use pyrefly_types::typed_dict::TypedDictField;
@@ -141,7 +143,6 @@ const PK: Name = Name::new_static("pk");
 const AUTO_FIELD: Name = Name::new_static("AutoField");
 const NULL: Name = Name::new_static("null");
 const BLANK: Name = Name::new_static("blank");
-const MODEL: Name = Name::new_static("Model");
 const ANNOTATE: Name = Name::new_static("annotate");
 const AGGREGATE: Name = Name::new_static("aggregate");
 const PREFETCH_RELATED: Name = Name::new_static("prefetch_related");
@@ -1245,6 +1246,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // The parameters the generic class passes to its `Field` base are the ones to fill.
         let (get_param, set_param) =
             self.django_field_base_targs(&self.as_class_type_unchecked(field.class_object()));
+        let class = field.class_object();
         let mut field = field.clone();
         for (param, arg) in field.targs_mut().iter_paired_mut() {
             let param_type = Some(param.clone().to_type(self.heap));
@@ -1261,7 +1263,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else if for_get && (refine_get || missing) {
                 *arg = get_type.clone();
             } else if matches!(name, "_To" | "_Through")
-                && missing
+                && (refine_get || missing)
+                && self.is_many_to_many_field(class)
                 && let Type::ClassType(manager) = get_type
                 && let [target, through] = manager.targs().as_slice()
             {
@@ -1500,6 +1503,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     initial_value_expr,
                     None,
                 )?;
+                // A many-to-many field's arguments name its models rather than its `Field` slots.
+                if self.is_many_to_many_field(cls.class_object())
+                    && let [target, through] = cls.targs().as_slice()
+                    && !matches!(target, Type::Any(AnyStyle::Implicit))
+                {
+                    return self
+                        .get_manager_type(target.clone(), Some(through.clone()))
+                        .map(|ty| (ty.clone(), ty));
+                }
                 let (get_arg, set_arg) = self.django_explicit_field_base_targs(cls);
                 Some((get_arg.unwrap_or(get_type), set_arg.unwrap_or(set_type)))
             }
@@ -1558,7 +1570,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && let Some(model_type) = self.resolve_target(to_expr, class)
         {
             if self.is_many_to_many_field(field) {
-                return self.get_manager_type(model_type).map(|ty| (ty.clone(), ty));
+                return self
+                    .get_manager_type(model_type, self.django_through_type(call_expr, class))
+                    .map(|ty| (ty.clone(), ty));
             }
             Some((model_type.clone(), model_type))
         } else {
@@ -1721,28 +1735,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             constructor
         };
-        let mut base = iter::once(&constructor)
+        let base = iter::once(&constructor)
             .chain(
                 self.get_mro_for_class(constructor.class_object())
                     .ancestors(self.stdlib),
             )
             .find(|base| is_standard_django_manager(base))?
             .clone();
-        let [original_model] = base.targs().as_slice() else {
-            return None;
-        };
         // A class that `from_queryset` returns carries its queryset: `Manager` on itself, which
         // is then also `base`, and a strict subclass on its effective base. A class that
         // inherits from one finds it on `base`. The effective base comes first, because the
         // latest `from_queryset` call sets the queryset that all manager methods use at runtime.
-        let queryset = [constructor.effective_base(), Some(&base)]
+        let from_queryset = [constructor.effective_base(), Some(&base)]
             .into_iter()
             .flatten()
             .find_map(ClassType::django_queryset)
             .cloned();
         // Tentative diagnostics stay local until this path accepts the constructor result.
         let inference_errors = self.error_collector();
-        let Type::ClassType(mut manager) = self.expr_infer(initial_value_expr, &inference_errors)
+        let Type::ClassType(manager) = self.expr_infer(initial_value_expr, &inference_errors)
         else {
             return None;
         };
@@ -1751,30 +1762,60 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         errors.extend(inference_errors);
         let model = self.heap.mk_self_type(self.as_class_type_unchecked(model));
-        // The model parameter can occur at any position in a custom manager's parameters.
-        // Preserve other arguments inferred from the constructor.
-        let model_parameter = manager
+        // `base` is `Manager[_T_co, _QS_co]`, or `Manager[_T]` before django-stubs 6.1.3, written in
+        // the manager class's own type parameters. Binding substitutes the model and the
+        // queryset for the parameters that `base` names them by, keeping every other argument.
+        let declared_queryset = base
+            .targs()
+            .as_slice()
+            .get(1)
+            .map(|declared| manager.substitution().substitute_into(declared.clone()));
+        let queryset = from_queryset
+            .clone()
+            .or(match declared_queryset {
+                Some(Type::ClassType(declared)) => Some(declared),
+                _ => None,
+            })
+            .and_then(|queryset| self.bind_django_queryset_to_model(queryset, &model))
+            .map(|queryset| self.heap.mk_class_type(queryset));
+        let mut arguments: SmallMap<QuantifiedId, &Type> = manager
             .tparams()
             .iter()
-            .position(|parameter| matches!(original_model, Type::Quantified(q) if q == parameter));
-        if let Some(index) = model_parameter {
-            manager.targs_mut().as_mut()[index] = model.clone();
+            .map(Quantified::id)
+            .zip(manager.targs().as_slice())
+            .collect();
+        for (parameter, value) in base
+            .targs()
+            .as_slice()
+            .iter()
+            .zip([Some(&model), queryset.as_ref()])
+        {
+            if let (Type::Quantified(parameter), Some(value)) = (parameter, value) {
+                arguments.insert(parameter.id(), value);
+            }
         }
-        base.targs_mut().as_mut()[0] = model.clone();
-        if let Some(queryset) = &queryset {
-            // Only `Manager` carries a queryset, so `base` is `Manager` here.
-            base = base.with_django_queryset(
-                self.bind_django_queryset_to_model(queryset.clone(), &model)?,
-            );
-        }
-        let manager = if model_parameter.is_some() && queryset.is_none() {
-            manager
-        } else {
-            // Bare and concretely bound subclasses cannot express rebinding in their arguments,
-            // and no subclass can express a queryset in them.
-            manager.with_django_base(base)
+        let Type::ClassType(bound) = self
+            .heap
+            .mk_class_type(self.as_class_type_unchecked(manager.class_object()))
+            .subst(&arguments)
+        else {
+            unreachable!("substituting into a class type preserves it")
         };
-        let mut manager = self.heap.mk_class_type(manager);
+        // The effective base carries the model and queryset that a manager's own arguments cannot
+        // express: a subclass can name its model concretely, such as `Manager["Base"]`, and no
+        // subclass names a queryset that `from_queryset` gives it.
+        let mut base = base.clone();
+        let targs = base.targs_mut().as_mut();
+        targs[0] = model.clone();
+        if let (Some(arg), Some(queryset)) = (targs.get_mut(1), &queryset) {
+            *arg = queryset.clone();
+        }
+        if let Some(from_queryset) = from_queryset {
+            // Only `Manager` carries a queryset, so `base` is `Manager` here.
+            base = base
+                .with_django_queryset(self.bind_django_queryset_to_model(from_queryset, &model)?);
+        }
+        let mut manager = self.heap.mk_class_type(bound.with_django_base(base));
         self.expand_mut(&mut manager);
         self.error_any_type(
             AnyTypeSite::UnannotatedAttribute,
@@ -1933,10 +1974,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 | DjangoSpecialization::Expression { .. }
                 | DjangoSpecialization::Prefetch { .. },
             ) => None,
-            None => self
-                .django_known_base(cls, KnownClass::DjangoManager)?
-                .django_queryset()
-                .cloned(),
+            None => self.django_manager_base(cls)?.django_queryset().cloned(),
         }
     }
 
@@ -2102,6 +2140,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.get_django_instance_attribute(&base, name)
     }
 
+    /// Return `cls`'s `Manager` base, carrying the queryset whose methods it forwards: one that
+    /// `from_queryset` recorded, or else a `QuerySet` subclass that the base's `_QS_co` argument
+    /// names. django-stubs releases before 6.1.3 have no `_QS_co` parameter.
+    fn django_manager_base(&self, cls: &ClassType) -> Option<ClassType> {
+        let base = self.django_known_base(cls, KnownClass::DjangoManager)?;
+        Some(match base.targs().as_slice() {
+            [_, Type::ClassType(queryset)]
+                if base.django_queryset().is_none() && !queryset.is(KnownClass::DjangoQuerySet) =>
+            {
+                base.clone().with_django_queryset(queryset.clone())
+            }
+            _ => base,
+        })
+    }
+
     /// Find a queryset method on an instance of a class that inherits from a manager class that
     /// `from_queryset` returns. Model assignment records the queryset on the instance itself, but
     /// other instances, such as `self` in the class's methods, find it on their `Manager` base.
@@ -2118,8 +2171,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             return None;
         }
-        let base = self.django_known_base(cls, KnownClass::DjangoManager)?;
-        self.get_django_instance_attribute(&base, name)
+        self.get_django_instance_attribute(&self.django_manager_base(cls)?, name)
     }
 
     /// Resolve generated members through the same path as ordinary instance members.
@@ -2280,9 +2332,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             DjangoSpecialization::Queryset(queryset) => {
                 // A manager that no model receives binds its queryset to its own model argument.
                 // A model's manager already has a queryset bound to that model.
-                let [model] = cls.targs().as_slice() else {
-                    return None;
-                };
+                let model = cls.targs().as_slice().first()?;
                 let queryset = &self.bind_django_queryset_to_model(queryset.clone(), model)?;
                 let manager_member =
                     self.get_class_member_with_defining_class(cls.class_object(), name);
@@ -2388,13 +2438,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Get the ManyRelatedManager class from the django stubs, specialized to the target model.
-    /// The manager records that it uses the target model's default manager, and carries the
-    /// target's primary key type so that methods accepting related objects by primary key use
-    /// that type.
-    fn get_manager_type(&self, target_model_type: Type) -> Option<Type> {
-        let model_class = self.try_get_from_export(ModuleName::django_models(), MODEL)?;
-        let model_instance_type = self.class_def_to_instance_type(model_class);
+    /// The intermediate model that the many-to-many field `field_call` declared in `class` names
+    /// with `through`. Without one, Django creates a model that no stub can name.
+    fn django_through_type(&self, field_call: &ExprCall, class: &Class) -> Option<Type> {
+        field_call
+            .arguments
+            .find_argument_value("through", 5)
+            .and_then(|through| self.resolve_target(through, class))
+    }
+
+    /// Get the ManyRelatedManager class for a many-to-many field. The manager records that it uses
+    /// the target model's default manager, and carries the target's primary key type so that
+    /// methods accepting related objects by primary key use that type.
+    fn get_manager_type(
+        &self,
+        target_model_type: Type,
+        through_type: Option<Type>,
+    ) -> Option<Type> {
         let pk_type = match &target_model_type {
             Type::ClassType(target) => self
                 .get_pk_field_type(target.class_object())
@@ -2403,7 +2463,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let manager = self.specialize_manager_type(
             MANYRELATEDMANAGER,
-            vec![target_model_type, model_instance_type],
+            iter::once(target_model_type).chain(through_type).collect(),
         )?;
         match manager {
             Type::ClassType(manager) => Some(
@@ -2440,29 +2500,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ))
     }
 
+    /// The model that `to_expr`, a relationship field's `to` or `through` argument, names. Strings
+    /// are resolved as Django does; any other expression must evaluate to a model class.
     fn resolve_target(&self, to_expr: &Expr, class: &Class) -> Option<Type> {
-        match to_expr {
-            // Use expr_infer to resolve the model in the current scope.
-            Expr::Name(_) | Expr::Attribute(_) => {
-                let model_type = self.expr_infer(to_expr, &self.error_swallower());
-                Some(self.class_def_to_instance_type(&model_type))
-            }
-            Expr::StringLiteral(ExprStringLiteral { value, .. }) => {
-                let target = value.to_str();
-                if target == "self" {
-                    return Some(self.instantiate(class));
-                }
-                if let Some((app_label, model_name)) = target.rsplit_once('.') {
-                    return self
-                        .django_model_for_label(app_label, model_name, class.module_name())
-                        .map(|model| self.instantiate(&model));
-                }
-                self.try_get_from_export(class.module_name(), Name::new(target))
-                    .map(|model_type| self.class_def_to_instance_type(model_type))
-            }
-            // we may have to extend this function to handle different kinds of fields in the future
-            _ => None,
+        let Expr::StringLiteral(ExprStringLiteral { value, .. }) = to_expr else {
+            return self
+                .unwrap_class_object_silently(&self.expr_infer(to_expr, &self.error_swallower()))
+                .map(|(_, model)| model)
+                .filter(|model| !model.is_none());
+        };
+        let target = value.to_str();
+        if target == "self" {
+            return Some(self.instantiate(class));
         }
+        if let Some((app_label, model_name)) = target.rsplit_once('.') {
+            return self
+                .django_model_for_label(app_label, model_name, class.module_name())
+                .map(|model| self.instantiate(&model));
+        }
+        self.try_get_from_export(class.module_name(), Name::new(target))
+            .map(|model_type| self.class_def_to_instance_type(model_type))
     }
 
     fn class_def_to_instance_type(&self, ty: &Type) -> Type {
@@ -2816,7 +2873,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     continue;
                 };
                 let Some(related_type) =
-                    self.django_reverse_field_type(relation_kind, source_class)
+                    self.django_reverse_field_type(relation_kind, call_expr, source_class)
                 else {
                     continue;
                 };
@@ -2858,13 +2915,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn django_reverse_field_type(
         &self,
         relation_kind: DjangoRelationKind,
+        field_call: &ExprCall,
         source_class: &Class,
     ) -> Option<Type> {
         let source_type = self.instantiate(source_class);
         match relation_kind {
             DjangoRelationKind::ForeignKey => self.get_related_manager_type(source_type),
             DjangoRelationKind::OneToOne => Some(source_type),
-            DjangoRelationKind::ManyToMany => self.get_manager_type(source_type),
+            DjangoRelationKind::ManyToMany => self.get_manager_type(
+                source_type,
+                self.django_through_type(field_call, source_class),
+            ),
         }
     }
 

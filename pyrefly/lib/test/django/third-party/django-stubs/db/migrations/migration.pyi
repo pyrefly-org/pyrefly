@@ -1,16 +1,15 @@
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import ClassVar, Self
 
 from django.db.backends.base.schema import BaseDatabaseSchemaEditor
 from django.db.migrations.operations.base import Operation
 from django.db.migrations.state import ProjectState
-from typing_extensions import Self
 
 class Migration:
-    operations: ClassVar[Sequence[Operation]]
-    dependencies: ClassVar[Sequence[tuple[str, str]]]
-    run_before: ClassVar[Sequence[tuple[str, str]]]
-    replaces: ClassVar[Sequence[tuple[str, str]]]
+    operations: Sequence[Operation]
+    dependencies: Sequence[tuple[str, str]]
+    run_before: Sequence[tuple[str, str]]
+    replaces: Sequence[tuple[str, str]]
     initial: ClassVar[bool | None]
     atomic: ClassVar[bool]
     name: str
@@ -23,6 +22,7 @@ class Migration:
     def unapply(
         self, project_state: ProjectState, schema_editor: BaseDatabaseSchemaEditor, collect_sql: bool = False
     ) -> ProjectState: ...
+    def suggest_name(self) -> str: ...
 
 class SwappableTuple(tuple[str, str]):
     setting: str

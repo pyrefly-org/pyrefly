@@ -1,13 +1,14 @@
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Literal
 
-from django.contrib.contenttypes.fields import GenericForeignKey
-from django.core import validators  # due to weird mypy.stubtest error
+from django.core.validators import _ValidatorCallable
 from django.db.models import NOT_PROVIDED, Field
 from django.db.models.base import Model
 from django.db.models.fields.reverse_related import ForeignObjectRel
+from django.db.models.options import _AnyField
 from django.utils.choices import _ChoicesInput
 from django.utils.functional import _StrOrPromise, cached_property
+from typing_extensions import override
 
 class AttributeSetter:
     def __init__(self, name: str, value: Any) -> None: ...
@@ -18,11 +19,12 @@ class CompositeAttribute:
     @property
     def attnames(self) -> list[str]: ...
     def __get__(self, instance: Model, cls: type[Model] | None = None) -> tuple[Any, ...]: ...
-    def __set__(self, instance: Model, values: list[Any] | tuple[Any] | None) -> None: ...
+    def __set__(self, instance: Model, values: list[Any] | tuple[Any, ...] | None) -> None: ...
 
-class CompositePrimaryKey(Field):
-    field_names: tuple[str]
+class CompositePrimaryKey(Field[list[Any] | tuple[Any, ...] | None, tuple[Any, ...]]):
+    field_names: tuple[str, ...]
     descriptor_class: type[CompositeAttribute]
+    column: None
     def __init__(
         self,
         *args: str,
@@ -46,7 +48,7 @@ class CompositePrimaryKey(Field):
         db_column: None = None,
         db_tablespace: str | None = None,
         auto_created: bool = False,
-        validators: Iterable[validators._ValidatorCallable] = (),
+        validators: Iterable[_ValidatorCallable] = (),
         error_messages: Mapping[str, _StrOrPromise] | None = None,
         db_comment: str | None = None,
         db_default: type[NOT_PROVIDED] = ...,
@@ -54,11 +56,14 @@ class CompositePrimaryKey(Field):
     @cached_property
     def fields(
         self,
-    ) -> tuple[Field | ForeignObjectRel | GenericForeignKey, ...]: ...
+    ) -> tuple[_AnyField, ...]: ...
     @cached_property
     def columns(self) -> tuple[str, ...]: ...
-    def __iter__(self) -> Iterator[Field | ForeignObjectRel | GenericForeignKey]: ...
+    def __iter__(self) -> Iterator[_AnyField]: ...
     def __len__(self) -> int: ...
-    def get_pk_value_on_save(self, instance: Model) -> tuple: ...  # actual type is tuple of field.value_from_object
+    @override
+    def get_pk_value_on_save(self, instance: Model) -> tuple[Any, ...]: ...
+    @override
+    def get_attname_column(self) -> tuple[str, None]: ...
 
-def unnest(fields: Iterable[Field[Any, Any]]) -> list[Field[Any, Any]]: ...
+def unnest(fields: Iterable[Field]) -> list[Field]: ...

@@ -237,6 +237,30 @@ assert_type(Transaction.custom.field.value_from_object(Transaction()), str | Non
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5975, with django-stubs' own `CharField`.
+django_testcase!(
+    test_non_generic_charfield_subclass_null,
+    r#"
+from typing import assert_type
+
+from django.db import models
+
+class TruncatingCharField(models.CharField):
+    pass
+
+class Transaction(models.Model):
+    plain = models.CharField(null=True)
+    custom = TruncatingCharField(null=True)
+
+def update(transaction: Transaction) -> None:
+    transaction.custom = None
+
+assert_type(Transaction().plain, str | None)
+assert_type(Transaction().custom, str | None)
+assert_type(Transaction.custom.field.value_from_object(Transaction()), str | None)
+"#,
+);
+
 // https://github.com/pyrefly-org/pyrefly/issues/5907
 // A file field reads as a file object on an instance, even when `null=True` and the database
 // holds `NULL`, while queries see the stored path. django-stubs 6.1.3 declares the first in
@@ -255,7 +279,7 @@ class StoredFile: ...
 
 class AttachmentField(models.Field[_ST_File_contra, _GT_File_co]):
     @overload
-    def __get__(self, instance: None, owner: Any) -> Self: ...  # E: inconsistent manner
+    def __get__(self, instance: None, owner: Any) -> Self: ...
     @overload
     def __get__(self, instance: models.Model, owner: Any) -> StoredFile: ...
     @overload
@@ -331,46 +355,9 @@ def update(record: Record) -> None:
 "#,
 );
 
-// django-stubs 6.1.4 uses a self-typed overload to distinguish non-null stored names.
-// Keep the test's newer file stubs isolated from tests that cover the legacy declarations.
-testcase!(
+// The stub's self-typed `__get__` overload distinguishes a non-null stored name.
+django_testcase!(
     test_file_field_stored_name_and_instance_read,
-    {
-        let mut env = django_env();
-        env.add_with_path(
-            "django.db.models.fields.files",
-            "django/db/models/fields/files.pyi",
-            r#"
-from typing import Any, Generic, Self, TypeVar, overload
-from django.db.models.base import Model
-from django.db.models.fields import Field
-
-Name = TypeVar("Name", covariant=True, default=str | None)
-Set = TypeVar("Set", contravariant=True, default=str | None)
-Get = TypeVar("Get", covariant=True, default=str)
-
-class FieldFile(Generic[Name]):
-    @property
-    def name(self) -> Name: ...
-
-class FileDescriptor: ...
-
-class FileField(Field[Set, Get]):
-    def __init__(self, *, null: bool = False) -> None: ...
-    @overload
-    def __get__(self, instance: None, owner: Any) -> FileDescriptor: ...  # E: inconsistent manner
-    @overload
-    def __get__(self: FileField[Any, str], instance: Model, owner: Any) -> FieldFile[str]: ...
-    @overload
-    def __get__(self, instance: Model, owner: Any) -> FieldFile: ...
-    @overload
-    def __get__(self, instance: Any, owner: Any) -> Self: ...
-
-class ImageField(FileField[Set, Get]): ...
-"#,
-        );
-        env
-    },
     r#"
 from typing import assert_type
 from django.db import models
@@ -398,7 +385,6 @@ django_testcase!(
 from typing import assert_type
 
 from django.db import models
-from django.db.models.expressions import Combinable
 from django.db.models.fields import _FieldDescriptor
 
 class Contact(models.Model):
@@ -406,10 +392,7 @@ class Contact(models.Model):
 
 contact = Contact(address="123 Fake St")
 assert_type(contact.address, str)
-assert_type(
-    Contact.address,
-    _FieldDescriptor[models.CharField[str | int | Combinable, str]],
-)
+assert_type(Contact.address, _FieldDescriptor[models.CharField[str | int, str]])
 assert_type(Contact.address.field.max_length, int | None)
 "#,
 );
@@ -444,11 +427,12 @@ def update(document: Document) -> None:
     assert_type(document.pdf, FieldFile)
     assert_type(document.pdf.path, str)
     assert_type(document.image, ImageFieldFile)
-    assert_type(document.attachment, FieldFile)
-    assert_type(document.thumbnail, ImageFieldFile)
-    assert_type(document.custom, CustomFieldFile)
+    assert_type(document.attachment, FieldFile[str])
+    assert_type(document.thumbnail, ImageFieldFile[str])
+    # The stub's `FileField.__get__` decides the read type and does not follow `attr_class`.
+    assert_type(document.custom, FieldFile[str])
     # `TypedFileField` does not pass its `_GT` to `Field`, so it is not the read type.
-    assert_type(document.typed, FieldFile)
+    assert_type(document.typed, FieldFile[str])
     assert_type(document.pages, int | None)
 
     document.pdf = None
@@ -889,7 +873,7 @@ class M(models.Model):
 def accept_manager(manager: models.Manager[M]) -> None: ...
 
 accept_manager(M.objects)
-assert_type(M.objects, models.Manager[M])
+assert_type(M.objects, models.Manager[M, Q])
 accept_manager(M.objects.db_manager())
 assert_type(M.objects.db_manager().active(), int)
 assert_type(M.objects.get(), M)
@@ -1008,7 +992,7 @@ class Child(Base):
 Child.records.second_method()
 
 class Parent(models.Model):
-    objects: int = 1  # E: overrides ClassVar of the same name in parent class `Model`
+    objects: int = 1
 
 class Invalid(Parent):
     objects: str = "bad"  # E: overrides parent class `Parent` in an inconsistent manner
@@ -1212,11 +1196,11 @@ class Base(models.Model):
 
 class Child(Base):
     def reset(self) -> None:
-        self.objects = Q.as_manager()  # E: Cannot set field `objects`
+        self.objects = Q.as_manager()  # E: is a read-only descriptor with no `__set__`
 
 class DefaultManager(models.Model):
     def reset(self) -> None:
-        self.objects = Q.as_manager()  # E: Cannot set field `objects`
+        self.objects = Q.as_manager()
 
 class Ordinary:
     records = Q.as_manager()
@@ -1284,7 +1268,7 @@ class Child(Base):
 assert_type(Child.objects.get(), Child)
 assert_type(Child.records.get(), Child)
 child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
+child.objects = Child.objects  # E: is a read-only descriptor with no `__set__`
 Child.records = Child.records  # E: Cannot set field `records`
 
 class GrandChild(Child):
@@ -1293,7 +1277,7 @@ class GrandChild(Child):
 
 assert_type(GrandChild.objects.get(), GrandChild)
 grandchild = GrandChild()
-grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+grandchild.objects = GrandChild.objects  # E: is a read-only descriptor with no `__set__`
 "#,
 );
 
@@ -1322,7 +1306,7 @@ assert_type(Child.records.active(), int)
 assert_type(Child.objects.get(), Child)
 assert_type(Child.locked.get(), Child)
 child = Child()
-child.objects = Child.objects  # E: Cannot set field `objects`
+child.objects = Child.objects  # E: is a read-only descriptor with no `__set__`
 Child.locked = Child.locked  # E: Cannot set field `locked`
 
 class GrandChild(Child):
@@ -1333,7 +1317,7 @@ class GrandChild(Child):
 assert_type(GrandChild.records.get(), GrandChild)
 assert_type(GrandChild.objects.get(), GrandChild)
 grandchild = GrandChild()
-grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+grandchild.objects = GrandChild.objects  # E: is a read-only descriptor with no `__set__`
 "#,
 );
 
@@ -1389,5 +1373,55 @@ assert_type(Record().value, Any)
 
 def update(record: Record) -> None:
     record.value = 1
+"#,
+);
+
+// A custom field's own type parameters keep what the constructor call solves them to, even when
+// its `__init__` names a parameter `to` like a relationship field does.
+django_testcase!(
+    test_custom_field_constructor_type_parameter,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+from django.db import models
+
+T = TypeVar("T")
+
+class CodecField(models.CharField[str, str], Generic[T]):
+    def __init__(self, to: T) -> None:
+        super().__init__(max_length=20)
+        self.to = to
+
+class Book(models.Model):
+    code = CodecField(int)
+
+assert_type(CodecField(int), CodecField[type[int]])
+assert_type(Book.code.field.to, type[int])
+assert_type(Book.code.field.to("42"), int)
+"#,
+);
+
+// A field's own type parameter may share its name with one of a many-to-many field's, and its read
+// type may take two arguments, like a many-to-many manager.
+django_testcase!(
+    test_custom_field_type_parameter_named_to,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+from django.db import models
+
+_To = TypeVar("_To")
+
+class MappingField(models.Field, Generic[_To]):
+    _pyi_private_get_type: dict[str, int]
+    _pyi_private_set_type: dict[str, int]
+    to: _To
+    def __init__(self, to: _To) -> None: ...
+
+class Book(models.Model):
+    counts = MappingField(b"")
+
+assert_type(Book().counts, dict[str, int])
+assert_type(Book.counts.field.to, bytes)
 "#,
 );

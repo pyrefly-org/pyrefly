@@ -4,23 +4,27 @@ from typing import Any, ClassVar, Literal
 from django.core.validators import _ValidatorCallable
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
-from django.db.models.expressions import Expression
+from django.db.models.expressions import Expression, F
 from django.db.models.fields import _ErrorMessagesMapping
+from django.db.models.query_utils import Q
 from django.db.models.sql import Query
-from django.utils.choices import _Choices
+from django.utils.choices import _ChoicesInput
 from django.utils.datastructures import DictWrapper
-from django.utils.functional import _StrOrPromise
+from django.utils.functional import _StrOrPromise, cached_property
+from typing_extensions import override
 
-class GeneratedField(models.Field):
+class GeneratedField(models.Field[Any, Any]):
     generated: ClassVar[Literal[True]]
     db_returning: Literal[True]
     _query: Query | None
+    expression: Q | F | Expression
     output_field: models.Field | None
+    db_persist: bool
 
     def __init__(
         self,
         *,
-        expression: Expression,
+        expression: Q | F | Expression,
         output_field: models.Field,
         db_persist: bool,
         verbose_name: _StrOrPromise | None = ...,
@@ -36,7 +40,7 @@ class GeneratedField(models.Field):
         unique_for_date: str | None = ...,
         unique_for_month: str | None = ...,
         unique_for_year: str | None = ...,
-        choices: _Choices | None = ...,
+        choices: _ChoicesInput | None = ...,
         help_text: _StrOrPromise = ...,
         db_column: str | None = ...,
         db_comment: str | None = ...,
@@ -46,6 +50,9 @@ class GeneratedField(models.Field):
         **kwargs: Any,
     ) -> None: ...
     def generated_sql(self, connection: BaseDatabaseWrapper) -> tuple[str, Any]: ...
-    def db_type_parameters(self, connection: BaseDatabaseWrapper) -> DictWrapper: ...
+    @cached_property
+    def referenced_fields(self) -> frozenset[models.Field]: ...
+    @override
+    def db_type_parameters(self, connection: BaseDatabaseWrapper) -> DictWrapper[Any]: ...
 
 __all__ = ["GeneratedField"]
