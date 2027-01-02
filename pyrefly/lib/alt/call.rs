@@ -1545,11 +1545,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
         let solver = self.for_constructor_probe();
         let attempt = |args: &[CallArg], keywords: &[CallKeyword], hint: Option<&Type>| {
-            solver.speculate(&call, || {
-                let mut result = construct(&solver, args, keywords, hint);
-                result.ty = self.solver().expand(result.ty, self);
-                result
-            })
+            solver.probe_constructor_attempt(&call, args, keywords, hint, &construct)
         };
         let unexpanded = select_constructor_hint(args, keywords, hints, &attempt);
         // Nested probes retain ordinary hint selection without recursively distributing inputs.
@@ -1628,6 +1624,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    fn probe_constructor_attempt(
+        &self,
+        call: &CallSpeculation,
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+        hint: Option<&Type>,
+        construct: &impl Fn(
+            &AnswersSolver<Ans>,
+            &[CallArg],
+            &[CallKeyword],
+            Option<&Type>,
+        ) -> ConstructedInstance,
+    ) -> Speculation<ConstructedInstance> {
+        self.speculate(call, || {
+            let mut result = construct(self, args, keywords, hint);
+            result.ty = self.solver().expand(result.ty, self);
+            if let Some(hint) = hint
+                && result.matched_hint
+                && !result.errors.has_hard()
+            {
+                // Constructor hint matching restores caller type variables and detaches class
+                // targs from them. Verify the constructed instance against the hint here so
+                // caller bounds and union-distribution probes observe its result.
+                let hint_vars = hint.collect_maybe_placeholder_vars();
+                let before_hint = self.solver().snapshot_exact_vars(&hint_vars);
+                let matched = self.is_subset_eq(&result.ty, hint);
+                result.matched_hint =
+                    matched && !self.solver().has_new_instantiation_errors(&before_hint);
+            }
+            result
+        })
+    }
+
     /// Join caller evidence, then validate all alternatives against that common caller state.
     fn match_constructor_batch(
         &self,
@@ -1642,11 +1671,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ) -> ConstructedInstance,
     ) -> Option<Vec<Speculation<ConstructedInstance>>> {
         let attempt = |args: &[CallArg], keywords: &[CallKeyword], hint: Option<&Type>| {
-            self.speculate(call, || {
-                let mut result = construct(self, args, keywords, hint);
-                result.ty = self.solver().expand(result.ty, self);
-                result
-            })
+            self.probe_constructor_attempt(call, args, keywords, hint, construct)
         };
         let probe_all = || {
             arg_lists
@@ -1837,6 +1862,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let instance = constructor_kind.instance_type(cls.clone(), self.heap);
             let matched_hint = self.is_subset_eq(&instance, hint);
             if infer_class_targs {
+                self.solver()
+                    .detach_class_targs_from_call_vars(cls.targs(), &vs, &call_vars);
                 self.solver().generalize_class_targs_for_constructor_hint(
                     cls.targs_mut(),
                     &SmallSet::new(),

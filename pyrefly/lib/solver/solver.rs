@@ -975,7 +975,8 @@ impl Solver {
                 )
             })
             .filter_map(|(var, _)| {
-                let ty = self.expand(Type::Var(*var), env);
+                let mut ty = Type::Var(*var);
+                self.expand_with_bounds(&mut ty, env);
                 (ty != Type::Var(*var) && !ty.may_contain_placeholder_var()).then_some((*var, ty))
             })
             .collect()
@@ -2873,6 +2874,49 @@ impl Solver {
                 }
             })
             .collect()
+    }
+
+    /// Detach fresh class type-argument variables that unified with an enclosing call's
+    /// `call_vars` during constructor hint matching, giving each its own `Variable::Quantified`
+    /// root with any bounds collected on the shared root.
+    pub(crate) fn detach_class_targs_from_call_vars(
+        &self,
+        targs: &TArgs,
+        vs: &QuantifiedHandle,
+        call_vars: &[Var],
+    ) {
+        if call_vars.is_empty() || vs.vars().is_empty() {
+            return;
+        }
+        let lock = self.variables.lock();
+        let call_roots: SmallSet<Var> = call_vars.iter().map(|v| lock.get_root(*v)).collect();
+        let mut restorations = Vec::new();
+        for (param, ty) in targs.iter_paired() {
+            if let Type::Var(v) = ty
+                && vs.vars().contains(v)
+            {
+                let root = lock.get_root(*v);
+                if call_roots.contains(&root)
+                    && let Variable::Quantified {
+                        quantified, bounds, ..
+                    } = &*lock.get(root)
+                    && (root != *v || *quantified != *param)
+                {
+                    restorations.push((*v, param.clone(), bounds.clone()));
+                }
+            }
+        }
+        for (var, param, bounds) in restorations {
+            *lock.get_node(var).borrow_mut() = VariableNode::Root(
+                Box::new(Variable::Quantified {
+                    quantified: param,
+                    bounds,
+                    bound_override: None,
+                    ignore_default: false,
+                }),
+                0,
+            );
+        }
     }
 
     fn generalize_class_targs_impl(
