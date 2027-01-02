@@ -755,7 +755,7 @@ impl DataclassMetadata {
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
 pub(crate) struct DjangoModelMetadata {
     /// The name of the field that has primary_key=True, if any.
-    /// If None, the model uses the default auto-generated `id` field.
+    /// If None and the model is concrete, it uses the default auto-generated `id` field.
     pub(crate) custom_primary_key_field: Option<Name>,
     /// Names of ForeignKey and OneToOneField fields.
     pub(crate) foreign_key_like_fields: Vec<Name>,

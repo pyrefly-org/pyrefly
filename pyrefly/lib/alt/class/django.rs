@@ -2599,11 +2599,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// whether the model has a custom primary key field defined.
     fn get_pk_field_type(&self, model: &Class) -> Option<(Type, bool)> {
         let metadata = self.get_metadata_for_class(model);
+        let django_metadata = metadata.django_model_metadata()?;
 
-        if let Some(pk_field_name) = metadata
-            .django_model_metadata()
-            .and_then(|dm| dm.custom_primary_key_field.as_ref())
-        {
+        if let Some(pk_field_name) = django_metadata.custom_primary_key_field.as_ref() {
             let instance_type = self.heap.mk_class_type(self.as_class_type_unchecked(model));
             let pk_type = self.attr_infer_for_type(
                 &instance_type,
@@ -2631,6 +2629,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 pk_type
             };
             Some((pk_type, true))
+        } else if django_metadata
+            .manager_meta
+            .as_ref()
+            .and_then(|m| m.is_abstract)
+            == Some(true)
+        {
+            // Abstract models without a custom primary key do not receive an
+            // automatic `id` field; subclasses may declare any primary key.
+            None
         } else {
             // No custom pk, use default AutoField type
             let auto_field_type =
@@ -2695,7 +2702,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::ClassType(cls) => Some(cls.class_object()),
             _ => None,
         })?;
-        let (pk_type, _) = self.get_pk_field_type(related_cls)?;
+        let pk_type = self
+            .get_pk_field_type(related_cls)
+            .map_or_else(|| self.heap.mk_any_implicit(), |(pk_type, _)| pk_type);
         if ty.as_unions().iter().any(Type::is_none) {
             Some(self.union(pk_type, self.heap.mk_none()))
         } else {
