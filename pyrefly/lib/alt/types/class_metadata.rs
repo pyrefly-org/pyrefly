@@ -41,6 +41,7 @@ use vec1::Vec1;
 use crate::alt::class::class_field::ClassField;
 use crate::alt::types::pydantic::PydanticMetadata;
 use crate::alt::types::pydantic::PydanticModelKind;
+use crate::binding::django::DjangoForeignKeyTargetField;
 use crate::binding::django::DjangoManagerMeta;
 use crate::binding::pydantic::PydanticConfigDict;
 use crate::error::collector::ErrorCollector;
@@ -759,6 +760,8 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) custom_primary_key_field: Option<Name>,
     /// Names of ForeignKey and OneToOneField fields.
     pub(crate) foreign_key_like_fields: Vec<Name>,
+    /// Explicit non-None `to_field=...` targets on ForeignKey / OneToOneField fields.
+    pub(crate) foreign_key_to_fields: SmallMap<Name, DjangoForeignKeyTargetField>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
