@@ -63,6 +63,7 @@ use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
+use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use starlark_map::unordered_map::UnorderedMap;
@@ -115,6 +116,7 @@ use crate::binding::expr::Usage;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::narrow::PatchSource;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
 use crate::binding::polars::polars_column_mutation;
 use crate::binding::raises::Op;
@@ -123,6 +125,7 @@ use crate::binding::raises::condition_raises;
 use crate::binding::raises::is_literal;
 use crate::binding::raises::iteration_cannot_raise;
 use crate::binding::raises::raise_flags;
+use crate::binding::scope::ActivePatch;
 use crate::binding::scope::FinallyWrites;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::LoopExit;
@@ -2539,6 +2542,7 @@ impl<'a> BindingsBuilder<'a> {
                 let mut entry = None;
                 let mut context_ranges = Vec::with_capacity(x.items.len());
                 let mut item_ranges = Vec::with_capacity(x.items.len());
+                let mut active_patches = Vec::new();
                 let in_class_body = self.scopes.in_class_body();
                 for mut item in x.items {
                     let item_range = item.range();
@@ -2546,6 +2550,16 @@ impl<'a> BindingsBuilder<'a> {
                     context_ranges.push(expr_range);
                     let mut context = self.declare_current_idx(Key::ContextExpr(expr_range));
                     self.ensure_expr(&mut item.context_expr, context.usage());
+                    let patch_subjects: Vec<_> = self
+                        .extract_unittest_patch_subjects(&item.context_expr)
+                        .into_iter()
+                        .map(|subject| {
+                            let pre_opt_value = self
+                                .scopes
+                                .current_flow_value_idx(Hashed::new(subject.name()));
+                            (subject, pre_opt_value)
+                        })
+                        .collect();
                     let context_idx = self.insert_binding_current(
                         context,
                         Binding::Expr(None, Box::new(item.context_expr)),
@@ -2581,11 +2595,27 @@ impl<'a> BindingsBuilder<'a> {
                             ),
                         );
                     }
+                    // Record patched targets active inside the `with` body unless `as <target>`
+                    // rebound the root name itself.
+                    for (subject, pre_opt_value) in patch_subjects {
+                        let current_value = self
+                            .scopes
+                            .current_flow_value_idx(Hashed::new(subject.name()));
+                        if current_value == pre_opt_value {
+                            active_patches.push(ActivePatch {
+                                subject,
+                                source: PatchSource::ContextExpr(context_idx),
+                                pre_value: current_value,
+                                item_range,
+                                body_range: with_range,
+                            });
+                        }
+                    }
                     item_ranges.push(item_range);
                 }
                 let entry = entry.expect("a `with` statement has a context manager");
                 let managers = context_ranges.len();
-                self.scopes.enter_with(managers);
+                self.scopes.enter_with(managers, active_patches);
                 self.stmts(x.body, parent);
                 self.scopes.exit_with();
                 let raises = self.scopes.exit_with_raise_regions(managers);

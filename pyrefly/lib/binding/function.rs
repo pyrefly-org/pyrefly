@@ -71,6 +71,7 @@ use crate::binding::binding::IsAsync;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
+use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyUndecoratedFunction;
@@ -89,8 +90,11 @@ use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
 use crate::binding::expr::TypeExpressionContext;
 use crate::binding::expr::Usage;
+use crate::binding::narrow::NarrowingSubject;
+use crate::binding::narrow::PatchSource;
 use crate::binding::pattern::match_case_always_matches;
 use crate::binding::raises::Op;
+use crate::binding::scope::ActivePatch;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::InstanceAttribute;
 use crate::binding::scope::MethodAttribute;
@@ -962,6 +966,7 @@ impl<'a> BindingsBuilder<'a> {
         has_receiver: bool,
         is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
+        decorator_patches: &[(NarrowingSubject, Idx<KeyDecorator>, TextRange)],
     ) -> (
         YieldsAndReturns,
         Option<SelfAssignments>,
@@ -993,6 +998,20 @@ impl<'a> BindingsBuilder<'a> {
             .def_paths
             .get(func_name.range)
             .expect("a function gets its path before its body is bound");
+        let patches: Vec<_> = decorator_patches
+            .iter()
+            .filter(|(subject, _, _)| !self.scopes.current_static_contains(subject.name()))
+            .map(|(subject, dec_idx, dec_range)| ActivePatch {
+                subject: subject.clone(),
+                source: PatchSource::Decorator(*dec_idx),
+                pre_value: None,
+                item_range: *dec_range,
+                body_range: range,
+            })
+            .collect();
+        if !patches.is_empty() {
+            self.scopes.set_decorator_patches(patches);
+        }
         self.stmts(
             body,
             &NestingContext::function(ShortIdentifier::new(func_name), index, parent.dupe()),
@@ -1314,6 +1333,7 @@ impl<'a> BindingsBuilder<'a> {
         parent: &NestingContext,
         undecorated_idx: Idx<KeyUndecoratedFunction>,
         class_key: Option<Idx<KeyClass>>,
+        decorator_patches: &[(NarrowingSubject, Idx<KeyDecorator>, TextRange)],
     ) -> (BodyKind, bool, bool, bool, Option<SelfAssignments>) {
         // If the first statement in the body is a docstring, remove it
         let body_no_docstring = if let Some(s) = body.first()
@@ -1419,6 +1439,7 @@ impl<'a> BindingsBuilder<'a> {
                     has_receiver,
                     is_sync_init,
                     override_func,
+                    decorator_patches,
                 );
             // A body bound only for the IDE contributes neither unused-name diagnostics nor
             // an inferred return type.
@@ -1520,8 +1541,27 @@ impl<'a> BindingsBuilder<'a> {
             matches!(&decorator.expression, Expr::Attribute(attr)
                 if matches!(attr.value.as_ref(), Expr::Name(name) if name.id == func_name.id))
         });
+        let decorator_patch_candidates: Vec<_> = x
+            .decorator_list
+            .iter()
+            .map(|dec| {
+                (
+                    self.extract_unittest_patch_subjects(&dec.expression),
+                    dec.range(),
+                )
+            })
+            .collect();
         let decorator_keys =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), def_idx.usage());
+        let decorator_patches: Vec<_> = decorator_patch_candidates
+            .into_iter()
+            .zip(decorator_keys.iter().copied())
+            .flat_map(|((subjects, range), key)| {
+                subjects
+                    .into_iter()
+                    .map(move |subject| (subject, key, range))
+            })
+            .collect();
         let is_decorated = !decorator_keys.is_empty();
         self.link_shared_parameters(
             &func_name,
@@ -1596,6 +1636,7 @@ impl<'a> BindingsBuilder<'a> {
             parent,
             undecorated_idx,
             class_key,
+            &decorator_patches,
         );
 
         self.track_classmethod_uses = previous_tracking;

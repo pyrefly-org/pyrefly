@@ -108,6 +108,9 @@ use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::narrow::NarrowingSubject;
+use crate::binding::narrow::PatchSource;
+use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::raises::Op;
 use crate::binding::raises::Raise;
 use crate::binding::raises::raise_flags;
@@ -2604,6 +2607,18 @@ fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
     visitor.0
 }
 
+/// A lexical `unittest.mock.patch` / `patch.object` overlay active inside a `with` body or
+/// decorated function body. Applied at runtime name reads rather than written into control flow,
+/// so exiting via `break`, `continue`, `finally`, or exceptions cannot leak the patch.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePatch {
+    pub(crate) subject: NarrowingSubject,
+    pub(crate) source: PatchSource,
+    pub(crate) pre_value: Option<FlowIdx>,
+    pub(crate) item_range: TextRange,
+    pub(crate) body_range: TextRange,
+}
+
 /// An active `with` body.
 #[derive(Clone, Debug)]
 struct WithBlock {
@@ -2612,6 +2627,8 @@ struct WithBlock {
     raise_regions_depth: usize,
     /// The number of the statement's managers, each with a region.
     managers: usize,
+    /// Active `unittest.mock.patch` overlays entered by this `with` statement, in entry order.
+    active_patches: Vec<ActivePatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -2653,6 +2670,8 @@ pub(crate) struct Scope {
     relations_start: TextSize,
     /// Stack of active `with` bodies. Resets in new function scopes.
     with_blocks: Vec<WithBlock>,
+    /// Active `unittest.mock.patch` overlays from decorators on the current function, in outer-to-inner order.
+    decorator_patches: Vec<ActivePatch>,
     /// Stack of active `try` bodies, recording the names bound by each one's `except`
     /// clauses. Resets in a new scope.
     try_fallbacks: Vec<SmallSet<Name>>,
@@ -2744,6 +2763,7 @@ impl Scope {
             finally_depth: 0,
             relations_start: TextSize::new(0),
             with_blocks: Vec::new(),
+            decorator_patches: Vec::new(),
             try_fallbacks: Vec::new(),
             finally_exits: Vec::new(),
             raise_regions: Vec::new(),
@@ -3573,7 +3593,7 @@ impl Scopes {
     }
 
     /// Enter a with block.
-    pub(crate) fn enter_with(&mut self, managers: usize) {
+    pub(crate) fn enter_with(&mut self, managers: usize, active_patches: Vec<ActivePatch>) {
         let scope = self.current_mut();
         let raise_regions_depth = scope.raise_regions.len() - managers;
         debug_assert!(
@@ -3585,6 +3605,7 @@ impl Scopes {
         scope.with_blocks.push(WithBlock {
             raise_regions_depth,
             managers,
+            active_patches,
         });
     }
 
@@ -3598,6 +3619,71 @@ impl Scopes {
             .pop()
             .expect("exit_with must match an active with body");
         self.raise_point_after_jump(Op::WithExit, block.raise_regions_depth + block.managers - 1);
+    }
+
+    pub(crate) fn set_decorator_patches(&mut self, patches: Vec<ActivePatch>) {
+        self.current_mut().decorator_patches = patches;
+    }
+
+    /// Return all active lexical `unittest.mock.patch` overlays targeting `name` in the current
+    /// scope, ordered outer-to-inner (function decorators first, then enclosing `with` blocks).
+    pub(crate) fn active_patches_for_name(&self, name: &Name) -> Vec<ActivePatch> {
+        let scope = self.current();
+        if scope.decorator_patches.is_empty()
+            && scope
+                .with_blocks
+                .iter()
+                .all(|block| block.active_patches.is_empty())
+        {
+            return Vec::new();
+        }
+        scope
+            .decorator_patches
+            .iter()
+            .chain(
+                scope
+                    .with_blocks
+                    .iter()
+                    .flat_map(|block| block.active_patches.iter()),
+            )
+            .filter(|patch| patch.subject.name() == name)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `target` (a facet store rooted at `root`) assigns to or beneath an active
+    /// `unittest.mock.patch` overlay on `root`.
+    pub(crate) fn has_active_patch_covering(&self, root: &Name, target: &Expr) -> bool {
+        let scope = self.current();
+        if scope.decorator_patches.is_empty()
+            && scope
+                .with_blocks
+                .iter()
+                .all(|block| block.active_patches.is_empty())
+        {
+            return false;
+        }
+        let target_facets = identifier_and_chain_for_expr(target).map(|(_, chain)| chain);
+        scope
+            .decorator_patches
+            .iter()
+            .chain(
+                scope
+                    .with_blocks
+                    .iter()
+                    .flat_map(|block| block.active_patches.iter()),
+            )
+            .any(|patch| match &patch.subject {
+                NarrowingSubject::Name(name) => name == root,
+                NarrowingSubject::Facets(name, patch_facets) if name == root => {
+                    target_facets.as_ref().is_some_and(|chain| {
+                        let prefix = patch_facets.chain.facets().as_slice();
+                        let full = chain.facets().as_slice();
+                        full.len() >= prefix.len() && full[..prefix.len()] == *prefix
+                    })
+                }
+                _ => false,
+            })
     }
 
     /// Enter a finally block (PEP 765).
@@ -4875,6 +4961,11 @@ impl Scopes {
     /// Check if we're currently in a comprehension scope (not a generator expression).
     pub(crate) fn in_comprehension(&self) -> bool {
         matches!(self.current().kind, ScopeKind::Comprehension)
+    }
+
+    /// Return the most recent value binding for `name` in the current scope's flow, if any.
+    pub(crate) fn current_flow_value_idx(&self, name: Hashed<&Name>) -> Option<FlowIdx> {
+        self.current().flow_value(name).map(|v| v.idx)
     }
 
     /// The entry of `name` in the current flow after its narrow `idx`. A narrow should result from
