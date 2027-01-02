@@ -6,6 +6,7 @@
  */
 
 use pyrefly_derive::TypeEq;
+use pyrefly_python::module_name::is_python_identifier;
 use ruff_python_ast::Expr;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::name::Name;
@@ -24,9 +25,11 @@ const PRIMARY_KEY: Name = Name::new_static("primary_key");
 const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
+const FOREIGN_OBJECT: Name = Name::new_static("ForeignObject");
 const CHOICES: Name = Name::new_static("choices");
 const META: Name = Name::new_static("Meta");
 const DEFAULT_MANAGER_NAME: Name = Name::new_static("default_manager_name");
+const NAME: Name = Name::new_static("name");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -71,7 +74,9 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields that may create reverse relationships.
     pub(crate) relation_fields: Vec<Name>,
-    /// Names of fields with choices=...
+    /// Valid Django field names (from `name=` or positional `name` when set, otherwise
+    /// the attribute name) for fields with `choices=...`, used to synthesize
+    /// `get_<name>_display()`.
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
     pub(crate) manager_meta: Option<DjangoManagerMeta>,
@@ -156,6 +161,7 @@ impl<'a> BindingsBuilder<'a> {
                 && let ExprOrBinding::Expr(e) = value.as_ref()
                 && let Some(call) = e.as_call_expr()
             {
+                let mut is_relation = false;
                 if let Some(constructor_name) = match &*call.func {
                     Expr::Name(name) => Some(name.id()),
                     Expr::Attribute(attr) => Some(attr.attr.id()),
@@ -164,11 +170,17 @@ impl<'a> BindingsBuilder<'a> {
                     if *constructor_name == FOREIGN_KEY || *constructor_name == ONE_TO_ONE_FIELD {
                         foreign_key_like_fields.push(name.clone());
                         relation_fields.push(name.clone());
+                        is_relation = true;
                     } else if *constructor_name == MANY_TO_MANY_FIELD {
                         relation_fields.push(name.clone());
+                        is_relation = true;
+                    } else if *constructor_name == FOREIGN_OBJECT {
+                        is_relation = true;
                     }
                 }
 
+                let mut has_choices = false;
+                let mut explicit_name = None;
                 for keyword in &call.arguments.keywords {
                     let Some(arg_name) = &keyword.arg else {
                         continue;
@@ -182,7 +194,43 @@ impl<'a> BindingsBuilder<'a> {
                             primary_key_field = Some(name.clone());
                         }
                     } else if *arg_name == CHOICES {
-                        fields_with_choices.push(name.clone());
+                        if !matches!(keyword.value, Expr::NoneLiteral(_)) {
+                            has_choices = true;
+                        }
+                    } else if *arg_name == NAME {
+                        explicit_name = Some(&keyword.value);
+                    }
+                }
+
+                if has_choices {
+                    // `Field.__init__(self, verbose_name=None, name=None, ...)` accepts `name` as
+                    // its second positional argument on standard fields; relation fields take `to`
+                    // and `on_delete`/`related_name` positionally and `name` by keyword only.
+                    let explicit_name = if is_relation {
+                        explicit_name
+                    } else {
+                        explicit_name.or_else(|| call.arguments.find_argument_value("name", 1))
+                    };
+                    // Django's Field.set_attributes_from_name sets `self.name = self.name or name`,
+                    // and contribute_to_class names the display method `get_<self.name>_display`.
+                    let display_field_name = match explicit_name {
+                        None | Some(Expr::NoneLiteral(_)) => Some(name.clone()),
+                        Some(Expr::StringLiteral(s)) => {
+                            let s = s.value.to_str();
+                            if s.is_empty() {
+                                Some(name.clone())
+                            } else if is_python_identifier(&format!("get_{s}_display")) {
+                                Some(Name::new(s))
+                            } else {
+                                None
+                            }
+                        }
+                        // Dynamic `name=` cannot be resolved statically; avoid synthesizing
+                        // under the attribute name, which would not match Django.
+                        Some(_) => None,
+                    };
+                    if let Some(display_field_name) = display_field_name {
+                        fields_with_choices.push(display_field_name);
                     }
                 }
             }
