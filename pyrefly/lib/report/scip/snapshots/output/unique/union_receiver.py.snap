@@ -1,0 +1,49 @@
+# < definition scip-python python snapshot-util 0.1 union_receiver/__init__:
+
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+class A:
+#     ^ definition  snapshot-util 0.1 union_receiver/A#
+    def method(self) -> int:
+#       ^^^^^^ definition  snapshot-util 0.1 union_receiver/A#method().
+#              ^^^^ definition  snapshot-util 0.1 union_receiver/A#method().(self)
+#                       ^^^ reference  python-stdlib 3.13 builtins/int#
+        return 1
+
+
+class B:
+#     ^ definition  snapshot-util 0.1 union_receiver/B#
+    def method(self) -> int:
+#       ^^^^^^ definition  snapshot-util 0.1 union_receiver/B#method().
+#              ^^^^ definition  snapshot-util 0.1 union_receiver/B#method().(self)
+#                       ^^^ reference  python-stdlib 3.13 builtins/int#
+        return 2
+
+
+def on_union(x: A | B) -> int:
+#   ^^^^^^^^ definition  snapshot-util 0.1 union_receiver/on_union().
+#            ^ definition  snapshot-util 0.1 union_receiver/on_union().(x)
+#               ^ reference  snapshot-util 0.1 union_receiver/A#
+#                   ^ reference  snapshot-util 0.1 union_receiver/B#
+#                         ^^^ reference  python-stdlib 3.13 builtins/int#
+    return x.method()
+#          ^ reference  snapshot-util 0.1 union_receiver/on_union().(x)
+#            ^^^^^^ reference  snapshot-util 0.1 union_receiver/A#method().
+#            ^^^^^^ reference  snapshot-util 0.1 union_receiver/B#method().
+
+
+def on_union_reversed(x: B | A) -> int:
+#   ^^^^^^^^^^^^^^^^^ definition  snapshot-util 0.1 union_receiver/on_union_reversed().
+#                     ^ definition  snapshot-util 0.1 union_receiver/on_union_reversed().(x)
+#                        ^ reference  snapshot-util 0.1 union_receiver/B#
+#                            ^ reference  snapshot-util 0.1 union_receiver/A#
+#                                  ^^^ reference  python-stdlib 3.13 builtins/int#
+    return x.method()
+#          ^ reference  snapshot-util 0.1 union_receiver/on_union_reversed().(x)
+#            ^^^^^^ reference  snapshot-util 0.1 union_receiver/A#method().
+#            ^^^^^^ reference  snapshot-util 0.1 union_receiver/B#method().
+
